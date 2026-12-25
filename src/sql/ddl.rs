@@ -2,7 +2,7 @@ use super::syntax::{self, Series, Sql};
 use crate::{
     engine::{Change, Command, MAX_COMMAND, Mutation, State},
     error::{Error, Result},
-    schema::{Column, Mapping, Projection, Role, Schema, View},
+    schema::{Column, Join, Mapping, Projection, Role, Schema, View},
     table::Filter,
     value::{Kind, Output},
 };
@@ -212,12 +212,11 @@ pub fn add_column(state: &State, db: &str, table: &str, column: Column) -> Resul
 pub fn create_view(state: &State, db: &str, v: View) -> Result<Command> {
     let d = state.database(db)?;
     let t = d.table(&v.table)?;
-    v.validate(&t.schema)?;
-    if d.views.contains_key(&v.name) {
-        return Err(Error::new("42P07", "measurement already exists"));
-    }
+    d.check_view(&v)?;
+    d.check_view_name(&v)?;
+    v.check_names(&t.schema)?;
     let tags = v.tags.iter().map(|m| m.idx).collect::<Vec<_>>();
-    if !tags.is_empty() {
+    if !tags.is_empty() && !t.schema.series {
         t.visit(&Filter::default(), &tags, |rows| {
             if rows
                 .iter()
@@ -266,25 +265,88 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
     let (tag, cmd) = match sql {
         Sql::CreateView(input) => {
             let s = &state.table(db, &input.table)?.schema;
-            let convert = |m: &[(String, String)]| {
-                m.iter()
-                    .map(|(k, alias)| {
-                        Ok(Mapping {
-                            idx: s.idx(k)?,
-                            alias: alias.clone(),
+            let lookup = match &input.join {
+                Some(j) => Some(&state.table(db, &j.table)?.schema),
+                None => None,
+            };
+            // The table of a column and its index. A plain name must be unique.
+            let find = |c: &syntax::Name| -> Result<(bool, usize)> {
+                let within = |t: &Schema| {
+                    c.table
+                        .as_ref()
+                        .is_none_or(|n| *n == t.name)
+                        .then(|| t.idx(&c.column).ok())
+                        .flatten()
+                };
+                match (within(s), lookup.and_then(|t| within(t))) {
+                    (Some(_), Some(_)) => Err(Error::new(
+                        "42702",
+                        format!("column reference {} is ambiguous", c.column),
+                    )),
+                    (Some(i), None) => Ok((false, i)),
+                    (None, Some(i)) => Ok((true, i)),
+                    (None, None) => Err(Error::column(&c.to_string())),
+                }
+            };
+            let (mut tags, mut fields, mut extra) = (vec![], vec![], vec![]);
+            for (c, alias) in &input.tags {
+                let (joined, idx) = find(c)?;
+                let list = if joined { &mut extra } else { &mut tags };
+                list.push(Mapping {
+                    idx,
+                    alias: alias.clone(),
+                });
+            }
+            for (c, alias) in &input.fields {
+                let (joined, idx) = find(c)?;
+                if joined {
+                    return Err(Error::unsupported(
+                        "lookup columns can only be tags, not fields",
+                    ));
+                }
+                fields.push(Mapping {
+                    idx,
+                    alias: alias.clone(),
+                });
+            }
+            let join = match &input.join {
+                Some(j) => Some(Join {
+                    table: j.table.clone(),
+                    on: j
+                        .on
+                        .iter()
+                        .map(|(a, b)| match (find(a)?, find(b)?) {
+                            ((false, a), (true, b)) | ((true, b), (false, a)) => Ok((a, b)),
+                            _ => Err(Error::invalid(
+                                "each join condition must compare a column of both tables",
+                            )),
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()
+                        .collect::<Result<_>>()?,
+                    inner: j.inner,
+                    tags: extra,
+                }),
+                None => None,
+            };
+            let time = match &input.time {
+                Some(c) => match find(c)? {
+                    (false, i) => i,
+                    _ => return Err(Error::invalid("time must come from the source table")),
+                },
+                None => s
+                    .time()
+                    .filter(|_| s.series)
+                    .ok_or_else(|| Error::syntax("expected TIME for a relational table"))?,
             };
             let view = View {
                 id: format!("view-{}", uuid::Uuid::new_v4().simple()),
                 revision: 1,
                 table: input.table.clone(),
                 name: input.name.clone(),
-                time: s.idx(&input.time)?,
-                tags: convert(&input.tags)?,
-                fields: convert(&input.fields)?,
+                time,
+                tags,
+                fields,
                 read_only: true,
+                join,
             };
             ("CREATE VIEW", create_view(state, db, view)?)
         }

@@ -18,19 +18,40 @@ pub struct Series {
     pub time: String,
     pub tags: Vec<String>,
 }
+/// A column with an optional table name.
 #[derive(Debug, Clone)]
-pub struct InfluxView {
+pub struct Name {
+    pub table: Option<String>,
+    pub column: String,
+}
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(t) = &self.table {
+            write!(f, "{t}.")?;
+        }
+        f.write_str(&self.column)
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Lookup {
+    pub table: String,
+    pub on: Vec<(Name, Name)>,
+    pub inner: bool,
+}
+#[derive(Debug, Clone)]
+pub struct Measurement {
     pub name: String,
     pub table: String,
-    pub time: String,
-    pub tags: Vec<(String, String)>,
-    pub fields: Vec<(String, String)>,
+    pub join: Option<Lookup>,
+    pub time: Option<Name>,
+    pub tags: Vec<(Name, String)>,
+    pub fields: Vec<(Name, String)>,
 }
 #[derive(Debug, Clone)]
 pub enum Sql {
     Standard(Box<Statement>),
     Series(Box<ast::CreateTable>, Series),
-    CreateView(InfluxView),
+    CreateView(Measurement),
     DropView(String),
 }
 impl Sql {
@@ -168,8 +189,14 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             let name = t.id()?;
             t.require("ON")?;
             let table = t.id()?;
-            t.require("TIME")?;
-            let time = t.id()?;
+            let join = t.lookup()?;
+            // A time series already has its time column.
+            let time = if join.is_some() && !eq(t.0.first(), "TIME") {
+                None
+            } else {
+                t.require("TIME")?;
+                Some(t.name()?)
+            };
             let tags = if t.accept("TAGS") {
                 t.mappings(true)?
             } else {
@@ -178,9 +205,10 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             t.require("FIELDS")?;
             let fields = t.mappings(true)?;
             t.end()?;
-            return Ok(Sql::CreateView(InfluxView {
+            return Ok(Sql::CreateView(Measurement {
                 name,
                 table,
+                join,
                 time,
                 tags,
                 fields,
@@ -202,7 +230,10 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             t.require("TIME")?;
             let time = t.id()?;
             let tags = if t.accept("TAGS") {
-                t.mappings(false)?.into_iter().map(|(k, _)| k).collect()
+                t.mappings(false)?
+                    .into_iter()
+                    .map(|(k, _)| k.column)
+                    .collect()
             } else {
                 vec![]
             };
@@ -359,18 +390,68 @@ impl Cursor<'_> {
             w.value.to_lowercase()
         })
     }
-    fn mappings(&mut self, aliases: bool) -> Result<Vec<(String, String)>> {
+    fn name(&mut self) -> Result<Name> {
+        let first = self.id()?;
+        if self.0.first() != Some(&Token::Period) {
+            return Ok(Name {
+                table: None,
+                column: first,
+            });
+        }
+        self.0 = &self.0[1..];
+        Ok(Name {
+            table: Some(first),
+            column: self.id()?,
+        })
+    }
+    fn lookup(&mut self) -> Result<Option<Lookup>> {
+        let inner = if self.accept("LEFT") {
+            self.accept("OUTER");
+            self.require("JOIN")?;
+            false
+        } else if self.accept("INNER") {
+            self.require("JOIN")?;
+            true
+        } else if self.accept("JOIN") {
+            true
+        } else {
+            return Ok(None);
+        };
+        let table = self.id()?;
+        self.require("ON")?;
+        let mut on = vec![];
+        loop {
+            let left = self.name()?;
+            if self.0.first() != Some(&Token::Eq) {
+                return Err(Error::syntax("expected = between the joined columns"));
+            }
+            self.0 = &self.0[1..];
+            on.push((left, self.name()?));
+            if !self.accept("AND") {
+                break;
+            }
+        }
+        Ok(Some(Lookup { table, on, inner }))
+    }
+    fn mappings(&mut self, aliases: bool) -> Result<Vec<(Name, String)>> {
         if self.0.first() != Some(&Token::LParen) {
             return Err(Error::syntax("expected ("));
         }
         self.0 = &self.0[1..];
         let mut v = vec![];
         while self.0.first() != Some(&Token::RParen) {
-            let id = self.id()?;
+            let id = if aliases {
+                self.name()?
+            } else {
+                Name {
+                    table: None,
+                    column: self.id()?,
+                }
+            };
             let alias = if aliases && self.accept("AS") {
                 self.id()?
             } else {
-                id.clone()
+                id.column.clone()
             };
             v.push((id, alias));
             if self.0.first() != Some(&Token::Comma) {

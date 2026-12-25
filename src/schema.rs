@@ -328,6 +328,21 @@ pub struct View {
     pub tags: Vec<Mapping>,
     pub fields: Vec<Mapping>,
     pub read_only: bool,
+    /// Stored only when present, so catalogs without joins keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<Join>,
+}
+/// Extra tags from the current row of a lookup table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    pub table: String,
+    /// Source and lookup columns. The lookup side is its whole primary key,
+    /// so a point never matches more than one row.
+    pub on: Vec<(usize, usize)>,
+    /// Hide points without a lookup row instead of omitting their tags.
+    pub inner: bool,
+    /// Column indices of the lookup table.
+    pub tags: Vec<Mapping>,
 }
 impl View {
     pub fn native(s: &Schema) -> Self {
@@ -349,12 +364,84 @@ impl View {
             tags: mappings(Role::Tag),
             fields: mappings(Role::Field),
             read_only: false,
+            join: None,
         }
     }
-    pub fn validate(&self, s: &Schema) -> Result<()> {
+    /// Tags from the source table. A joined time series keeps every tag, even
+    /// one added later, because two of its series may share all other labels.
+    pub fn source_tags(&self, s: &Schema) -> Vec<Mapping> {
+        let mut tags = self.tags.clone();
+        let Some(join) = self.join.as_ref().filter(|_| s.series) else {
+            return tags;
+        };
+        let mut names: HashSet<String> = self
+            .tags
+            .iter()
+            .chain(&self.fields)
+            .chain(&join.tags)
+            .map(|m| m.alias.clone())
+            .collect();
+        names.insert("time".into());
+        for idx in s.indices(Role::Tag) {
+            if self.tags.iter().any(|m| m.idx == idx) {
+                continue;
+            }
+            let mut alias = s.columns[idx].name.clone();
+            if !names.insert(alias.clone()) {
+                alias = format!("{}_{alias}", s.name);
+                while !names.insert(alias.clone()) {
+                    alias.push('_');
+                }
+            }
+            tags.push(Mapping { idx, alias });
+        }
+        tags
+    }
+    fn validate_join(&self, join: &Join, s: &Schema, lookup: &Schema) -> Result<()> {
+        if lookup.series || lookup.name != join.table || lookup.name == s.name {
+            return Err(Error::invalid(
+                "the lookup table must be another relational table",
+            ));
+        }
+        let keys: HashSet<_> = join.on.iter().map(|k| k.1).collect();
+        if keys.len() != join.on.len() || keys != lookup.primary.iter().copied().collect() {
+            return Err(Error::invalid(
+                "join the lookup table on each column of its primary key",
+            ));
+        }
+        for &(a, b) in &join.on {
+            if s.columns
+                .get(a)
+                .is_none_or(|c| c.kind != lookup.columns[b].kind)
+            {
+                return Err(Error::invalid(
+                    "joined columns must have the same data type",
+                ));
+            }
+        }
+        if join.tags.is_empty() {
+            return Err(Error::invalid("select at least one lookup column as a tag"));
+        }
+        if join.tags.iter().any(|m| {
+            lookup
+                .columns
+                .get(m.idx)
+                .is_none_or(|c| c.kind != Kind::Text)
+        }) {
+            return Err(Error::invalid("lookup tags must be TEXT columns"));
+        }
+        Ok(())
+    }
+    /// `lookup` is the schema of the joined table, if this view has one.
+    pub fn validate(&self, s: &Schema, lookup: Option<&Schema>) -> Result<()> {
         validate_name(&self.name)?;
-        if !self.read_only || s.series || self.table != s.name {
+        if !self.read_only || self.table != s.name || s.series && self.join.is_none() {
             return Err(Error::invalid("view requires a relational source"));
+        }
+        match (&self.join, lookup) {
+            (Some(join), Some(lookup)) => self.validate_join(join, s, lookup)?,
+            (None, None) => (),
+            _ => return Err(Error::invalid("missing lookup table")),
         }
         if s.columns
             .get(self.time)
@@ -368,17 +455,27 @@ impl View {
         let mut keys = HashSet::from([self.time]);
         let mut names = HashSet::from(["time"]);
         for mapping in &self.tags {
-            if s.columns
-                .get(mapping.idx)
-                .is_none_or(|c| c.kind != Kind::Text || c.nullable)
-                || !keys.insert(mapping.idx)
+            if s.columns.get(mapping.idx).is_none_or(|c| match s.series {
+                true => c.role != Role::Tag,
+                false => c.kind != Kind::Text || c.nullable,
+            }) || !keys.insert(mapping.idx)
             {
-                return Err(Error::invalid(
-                    "tags must be distinct TEXT NOT NULL columns",
-                ));
+                return Err(Error::invalid(if s.series {
+                    "tags must be distinct tag columns"
+                } else {
+                    "tags must be distinct TEXT NOT NULL columns"
+                }));
             }
         }
-        if !s.primary.iter().all(|i| keys.contains(i)) {
+        if s.series
+            && self
+                .fields
+                .iter()
+                .any(|m| s.columns.get(m.idx).is_none_or(|c| c.role != Role::Field))
+        {
+            return Err(Error::invalid("fields must be field columns"));
+        }
+        if !s.series && !s.primary.iter().all(|i| keys.contains(i)) {
             return Err(Error::invalid(
                 "time and tags must cover the entire primary key",
             ));
@@ -395,6 +492,26 @@ impl View {
                 return Err(Error::invalid(
                     "map a scalar projection, not a document or timestamp",
                 ));
+            }
+        }
+        for m in self.join.iter().flat_map(|j| &j.tags) {
+            validate_name(&m.alias)?;
+            if !names.insert(&m.alias) {
+                return Err(Error::invalid("duplicate or reserved measurement name"));
+            }
+        }
+        Ok(())
+    }
+    /// The names that `source_tags` had to change. Only checked on creation:
+    /// a later tag must not block writes.
+    pub fn check_names(&self, s: &Schema) -> Result<()> {
+        for m in self.source_tags(s).iter().skip(self.tags.len()) {
+            let name = &s.columns[m.idx].name;
+            if *name != m.alias {
+                return Err(Error::invalid(format!(
+                    "the name {name} is also a tag of {}, choose another one with AS",
+                    s.name
+                )));
             }
         }
         Ok(())

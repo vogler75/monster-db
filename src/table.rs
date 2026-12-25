@@ -103,7 +103,37 @@ pub struct Filter {
     /// Conjunctive predicates only. A missing label has the empty value
     /// for the Influx and Prometheus matchers.
     pub patterns: Vec<(usize, regex::Regex, bool)>,
+    /// Tags that must have one of the listed values.
+    pub sets: Vec<(usize, Arc<TagSet>)>,
     pub key: Option<Key>,
+}
+#[derive(Debug)]
+pub struct TagSet {
+    values: datafusion::common::HashSet<String>,
+    sorted: Vec<String>,
+}
+impl TagSet {
+    pub fn new<'a>(values: impl Iterator<Item = &'a str>) -> Self {
+        let values: datafusion::common::HashSet<_> = values.map(str::to_owned).collect();
+        let mut sorted: Vec<_> = values.iter().cloned().collect();
+        sorted.sort_unstable();
+        Self { values, sorted }
+    }
+    pub fn contains(&self, v: &str) -> bool {
+        self.values.contains(v)
+    }
+    /// Whether any value lies within the bounds of a Parquet column chunk.
+    pub fn overlaps(&self, min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
+        let first = min.map_or(0, |min| self.sorted.partition_point(|v| v.as_bytes() < min));
+        self.sorted
+            .get(first)
+            .is_some_and(|v| max.is_none_or(|max| v.as_bytes() <= max))
+    }
+}
+impl Filter {
+    pub fn by_tag(&self) -> bool {
+        !self.tags.is_empty() || !self.patterns.is_empty() || !self.sets.is_empty()
+    }
 }
 impl Default for Filter {
     fn default() -> Self {
@@ -112,6 +142,7 @@ impl Default for Filter {
             end: i64::MAX,
             tags: BTreeMap::new(),
             patterns: Vec::new(),
+            sets: Vec::new(),
             key: None,
         }
     }
@@ -145,6 +176,10 @@ impl Filter {
             && self.patterns.iter().all(|(i, re, positive)| {
                 re.is_match(tag(prefix, *i).unwrap_or_default()) == *positive
             })
+            && self
+                .sets
+                .iter()
+                .all(|(i, set)| tag(prefix, *i).is_some_and(|v| set.contains(v)))
     }
     fn series_range(&self, s: &Schema) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.tags.len() != s.indices(Role::Tag).count() {
@@ -418,7 +453,7 @@ impl Table {
             let by_series = self.schema.series
                 && !narrow
                 && bounds.is_none()
-                && (!filter.tags.is_empty() || !filter.patterns.is_empty())
+                && filter.by_tag()
                 && part.series.len().saturating_mul(4) < part.index.len();
             let range: Box<dyn Iterator<Item = (&SharedKey, &Entry)> + '_> =
                 if let Some((a, b)) = &bounds {

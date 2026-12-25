@@ -358,3 +358,109 @@ async fn time_limit_skips_unrelated_segments_and_preserves_ties() {
             .is_err()
     );
 }
+
+/// The same questions over sealed files, answered by the joined measurement
+/// and by a join written out in SQL.
+#[tokio::test]
+async fn joined_measurement_reads_sealed_files() {
+    use crate::sql::{ddl, syntax};
+    let (_dir, mut state) = fixture();
+    let table = &state.databases["lab"].tables["readings"];
+    table.build_tags().unwrap();
+    for sql in [
+        "CREATE TABLE sensors(name TEXT PRIMARY KEY, site TEXT)",
+        "CREATE MEASUREMENT plant ON readings LEFT JOIN sensors ON name=tag TAGS(site) FIELDS(value)",
+    ] {
+        let sql = syntax::one(sql).unwrap();
+        let cmd = ddl::prepare(&state, "lab", &sql).unwrap().1.unwrap();
+        let index = state.index + 1;
+        state.apply(&cmd, index).unwrap();
+    }
+    let sensors = state
+        .databases
+        .get_mut("lab")
+        .unwrap()
+        .tables
+        .get_mut("sensors")
+        .unwrap();
+    let row = vec![V::Text("B".into()), V::Text("north".into())];
+    let key = sensors.schema.key(&row).unwrap();
+    sensors.put(&key, Some(Arc::new(row)), 1000);
+    let db = state.database("lab").unwrap();
+    let join = "(SELECT r.*, s.site FROM readings r LEFT JOIN sensors s ON s.name=r.tag) q";
+    for (columns, rest) in [
+        ("count(*)", ""),
+        ("count(*), sum(value)", "WHERE site='north'"),
+        ("count(*), sum(value)", "WHERE site='south'"),
+        ("count(*), sum(value)", "WHERE site IS NULL AND tag<>'B'"),
+        (
+            "site, count(*), sum(value)",
+            "GROUP BY site ORDER BY site NULLS LAST",
+        ),
+        ("DISTINCT site", "ORDER BY site NULLS LAST"),
+        ("DISTINCT tag, site", "ORDER BY tag"),
+        ("DISTINCT tag", "ORDER BY tag"),
+        (
+            "time, tag, site, value",
+            "WHERE tag='B' ORDER BY time DESC, value LIMIT 3",
+        ),
+        (
+            "time, tag, site, value",
+            "WHERE site='north' ORDER BY time DESC, value LIMIT 3",
+        ),
+        (
+            "time, tag, site, value",
+            "ORDER BY time, value LIMIT 5 OFFSET 2",
+        ),
+    ] {
+        let ask = async |from: &str| {
+            select(db, &format!("SELECT {columns} FROM {from} {rest}"), 100)
+                .await
+                .unwrap()
+                .rows
+        };
+        assert_eq!(ask("plant").await, ask(join).await, "{columns} {rest}");
+    }
+    let id = crate::auth::Identity {
+        id: "test".into(),
+        role: crate::config::Access::Reader,
+        databases: vec!["lab".into()],
+    };
+    let query = async |q: &str| {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut out = crate::influx::execute(&state, &id, "lab", q, &cancel)
+            .await
+            .unwrap();
+        out.remove(0)
+            .into_iter()
+            .flat_map(|s| s.data.rows)
+            .collect::<Vec<_>>()
+    };
+    // The first file ends at 9, so the range cuts through the second one.
+    let site = r#"SHOW TAG VALUES FROM "plant" WITH KEY = "site""#;
+    assert_eq!(query(site).await.len(), 1);
+    assert_eq!(
+        query(&format!("{site} WHERE time < 103")).await.len(),
+        1,
+        "B has points in the first file"
+    );
+    assert!(
+        query(&format!("{site} WHERE time >= 101 AND time < 103"))
+            .await
+            .is_empty()
+    );
+    let tag = r#"SHOW TAG VALUES FROM "plant" WITH KEY = "tag" WHERE "site"='north'"#;
+    assert_eq!(query(tag).await[0][1], V::Text("B".into()));
+    // Newest rows never open an older file, as on the time series itself.
+    let old = &db.table("readings").unwrap().runs.values().next().unwrap();
+    std::fs::remove_file(&old.block.path).unwrap();
+    let rows = select(
+        db,
+        "SELECT time, tag, site FROM plant ORDER BY time DESC LIMIT 2",
+        9,
+    )
+    .await
+    .unwrap()
+    .rows;
+    assert_eq!(rows.len(), 2);
+}

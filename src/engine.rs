@@ -53,7 +53,28 @@ impl Database {
         let v = self.views.get(name).ok_or_else(|| Error::missing(name))?;
         Ok((v, self.table(&v.table)?))
     }
+    pub fn check_view(&self, v: &View) -> Result<()> {
+        let lookup = match &v.join {
+            Some(j) => Some(&*self.table(&j.table)?.schema),
+            None => None,
+        };
+        v.validate(&self.table(&v.table)?.schema, lookup)
+    }
+    /// Joined measurements share the namespace of tables, as SQL reads both.
+    pub fn check_view_name(&self, v: &View) -> Result<()> {
+        if self.views.contains_key(&v.name) {
+            return Err(Error::new("42P07", "measurement already exists"));
+        }
+        if v.join.is_some() && self.tables.contains_key(&v.name) {
+            return Err(Error::new("42P07", "a table with this name already exists"));
+        }
+        Ok(())
+    }
     pub fn check_view_tags(&self, table: &str, row: &Row) -> Result<()> {
+        // The tags of a time series may be absent.
+        if self.tables.get(table).is_some_and(|t| t.schema.series) {
+            return Ok(());
+        }
         for v in self.views.values().filter(|v| v.table == table) {
             v.check_tags(row)?
         }
@@ -453,7 +474,11 @@ impl State {
                         if expected.is_some() {
                             return Err(Error::conflict());
                         }
-                        if s.series && db.views.contains_key(&s.name) {
+                        if db
+                            .views
+                            .get(&s.name)
+                            .is_some_and(|v| s.series || v.join.is_some())
+                        {
                             return Err(Error::new("42P07", "measurement already exists"));
                         }
                         db.tables.insert(s.name.clone(), Table::new(s.clone()));
@@ -469,7 +494,10 @@ impl State {
                     if t.schema.id != *id || t.schema.revision != *revision {
                         return Err(Error::conflict());
                     }
-                    if db.views.values().any(|v| v.table == *name && v.read_only) {
+                    if db.views.values().any(|v| {
+                        v.table == *name && v.read_only
+                            || v.join.as_ref().is_some_and(|j| j.table == *name)
+                    }) {
                         return Err(Error::new(
                             "2BP01",
                             "remove the measurements of this table first",
@@ -482,12 +510,11 @@ impl State {
                     applied.resource = Some(id.clone());
                 }
                 Change::CreateView(v) => {
-                    if db.views.contains_key(&v.name) {
-                        return Err(Error::new("42P07", "measurement already exists"));
-                    }
+                    db.check_view_name(v)?;
+                    db.check_view(v)?;
                     let t = db.table(&v.table)?;
-                    v.validate(&t.schema)?;
-                    if t.last_write > cmd.base {
+                    // Only rows of a relational source had to be checked.
+                    if !t.schema.series && t.last_write > cmd.base {
                         return Err(Error::conflict());
                     }
                     db.views.insert(v.name.clone(), v.clone());
@@ -531,7 +558,11 @@ impl State {
                             for (c, v) in t.schema.columns.iter().zip(row.iter()) {
                                 c.check(v)?
                             }
-                            for v in db.views.values().filter(|v| v.table == *table) {
+                            for v in db
+                                .views
+                                .values()
+                                .filter(|v| v.table == *table && !t.schema.series)
+                            {
                                 v.check_tags(row)?
                             }
                         }

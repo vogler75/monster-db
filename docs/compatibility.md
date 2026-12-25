@@ -31,7 +31,7 @@ Use a normal driver, set the database and username explicitly, and configure ver
 
 | Area | Behavior |
 |---|---|
-| Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME` and `TAGS`. `CREATE DATABASE`, adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table. DDL requires autocommit. |
+| Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME` and `TAGS`. `CREATE DATABASE`, adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table, optionally [joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table). DDL requires autocommit. |
 | Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505`. |
 | Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets such as `date_bin`. External file and network table functions are disabled. |
 | Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. |

@@ -84,6 +84,14 @@ ORDER BY m.site;
 
 The result ties the **22 °C** average to the press in Hall A and **30 °C** to the pump in Hall B. This join uses each machine’s current site. If machines move and you need their location at measurement time, keep a location history.
 
+To use the site in Grafana or Prometheus as well, publish the join as a [measurement](docs/architecture.md#measurements-joined-with-a-lookup-table):
+
+```sql
+CREATE MEASUREMENT plant ON readings
+  LEFT JOIN machines ON machines.machine = readings.machine
+  TAGS (site) FIELDS (temperature, pressure);
+```
+
 ## Plot the same points in Grafana
 
 1. Add Grafana’s built-in **InfluxDB** data source, select **InfluxQL**, and use database `lab`. For Grafana running directly on the same host, set the URL to `http://127.0.0.1:8086`.

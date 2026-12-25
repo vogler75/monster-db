@@ -491,7 +491,7 @@ impl Table {
             .take_while(|(_, r)| r.meta.end >= f.start)
         {
             let time = f.start > r.meta.start || f.end < r.meta.end;
-            let tags = !f.tags.is_empty() || !f.patterns.is_empty();
+            let tags = f.by_tag();
             if cols.is_empty() && !time && !tags {
                 let options = RecordBatchOptions::new().with_row_count(Some(r.meta.segment.rows));
                 if !emit(
@@ -510,6 +510,7 @@ impl Table {
             }
             needed.extend(f.tags.keys().copied());
             needed.extend(f.patterns.iter().map(|p| p.0));
+            needed.extend(f.sets.iter().map(|s| s.0));
             needed.sort_unstable();
             needed.dedup();
             let groups = reader
@@ -534,6 +535,13 @@ impl Table {
                             return None;
                         }
                     }
+                    for (col, set) in &f.sets {
+                        if let Some(stat) = g.column(*col).statistics()
+                            && !set.overlaps(stat.min_bytes_opt(), stat.max_bytes_opt())
+                        {
+                            return None;
+                        }
+                    }
                     Some(i)
                 })
                 .collect();
@@ -548,28 +556,37 @@ impl Table {
             {
                 let mut b = batch.map_err(Error::internal)?;
                 if time || tags {
+                    let text = |i| {
+                        b.column(ix(i))
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap()
+                    };
+                    let sets = f
+                        .sets
+                        .iter()
+                        .map(|(i, set)| (text(*i), set))
+                        .collect::<Vec<_>>();
+                    let times = time.then(|| {
+                        b.column(ix(time_idx))
+                            .as_any()
+                            .downcast_ref::<TimestampNanosecondArray>()
+                            .unwrap()
+                    });
                     let keep = BooleanArray::from_iter((0..b.num_rows()).map(|j| {
                         let label = |i| {
-                            let a = b
-                                .column(ix(i))
-                                .as_any()
-                                .downcast_ref::<StringArray>()
-                                .unwrap();
+                            let a = text(i);
                             if a.is_null(j) { "" } else { a.value(j) }
                         };
                         Some(
-                            (!time
-                                || (f.start..=f.end).contains(
-                                    &b.column(ix(time_idx))
-                                        .as_any()
-                                        .downcast_ref::<TimestampNanosecondArray>()
-                                        .unwrap()
-                                        .value(j),
-                                ))
+                            times.is_none_or(|t| (f.start..=f.end).contains(&t.value(j)))
                                 && f.tags.iter().all(|(&i, v)| label(i) == v)
                                 && f.patterns
                                     .iter()
-                                    .all(|(i, re, positive)| re.is_match(label(*i)) == *positive),
+                                    .all(|(i, re, positive)| re.is_match(label(*i)) == *positive)
+                                && sets
+                                    .iter()
+                                    .all(|(a, set)| !a.is_null(j) && set.contains(a.value(j))),
                         )
                     }));
                     b = filter_record_batch(&b, &keep).map_err(Error::internal)?;

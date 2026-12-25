@@ -213,8 +213,96 @@ function defineTable(db, source, reload) {
   )
 }
 
-function publish(t, reload) {
-  const name = identifier("e.g. readings", t.name)
+// Tags of a time series always stay, so only its fields and the lookup are a choice.
+function lookupControl(t, tables) {
+  const choices = tables.filter((x) => x.kind === "RELATIONAL" && x.id !== t.id)
+  const series = t.kind === "TIME_SERIES"
+  if (!choices.length) {
+    if (series) throw Error("Create a relational lookup table first.")
+    return { value: () => null }
+  }
+  const picker = select(
+    [...(series ? [] : [["", "None"]]), ...choices.map((x) => [x.id, x.name])],
+    series ? choices[0].id : ""
+  )
+  const unmatched = select(
+    [
+      ["KEEP", "Show without lookup tags"],
+      ["DROP", "Hide"],
+    ],
+    "KEEP"
+  )
+  const details = div("lookup")
+  let chosen = null
+  async function load() {
+    const id = picker.value
+    chosen = null
+    details.replaceChildren()
+    if (!id) return
+    const { table: other } = await api("InspectTable", { id })
+    if (picker.value !== id || !other) return
+    other.id = id
+    const keys = other.primaryKey.map((key) => {
+      const c = other.columns.find((x) => x.id === key)
+      const same = t.columns.filter((x) => x.dataType === c.dataType)
+      const from = select(
+        same.map((x) => [x.id, x.name]),
+        (same.find((x) => x.name === c.name) || same.find((x) => x.role === "TAG") || same[0])?.id
+      )
+      from.required = true
+      return { c, from }
+    })
+    const tags = other.columns
+      .filter((c) => c.dataType === "TEXT" && !other.primaryKey.includes(c.id))
+      .map((c) => {
+        const alias = identifier("Alias", c.name)
+        const use = input({
+          type: "checkbox",
+          checked: true,
+          "aria-label": "Use " + c.name,
+          onchange: () => {
+            alias.disabled = !use.checked
+          },
+        })
+        alias.setAttribute("aria-label", "Alias for " + other.name + "." + c.name)
+        return { c, use, alias }
+      })
+    details.replaceChildren(
+      ...keys.map(({ c, from }) => field(t.name + " column for " + other.name + "." + c.name, from)),
+      field("Points without a lookup row", unmatched),
+      tags.length
+        ? table(
+            ["Lookup column", "Use as tag", "Measurement name"],
+            tags.map(({ c, use, alias }) => [mono(c.name), use, alias])
+          )
+        : note(other.name + " has no text columns outside its primary key.")
+    )
+    chosen = { other, keys, tags }
+  }
+  const failed = (e) => details.replaceChildren(note(e.message))
+  picker.addEventListener("change", () => load().catch(failed))
+  load().catch(failed)
+  return {
+    control: div("lookup", field("Lookup table", picker), details),
+    value: () => {
+      if (!picker.value) return null
+      if (!chosen) throw Error("The lookup table is still loading.")
+      return {
+        tableId: chosen.other.id,
+        expectedTableRevision: chosen.other.revision,
+        keepUnmatched: unmatched.value === "KEEP",
+        keys: chosen.keys.map(({ c, from }) => ({ columnId: from.value, lookupColumnId: c.id })),
+        tags: chosen.tags
+          .filter((x) => x.use.checked)
+          .map((x) => ({ columnId: x.c.id, alias: x.alias.value.trim() })),
+      }
+    },
+  }
+}
+function publish(t, tables, reload) {
+  const series = t.kind === "TIME_SERIES"
+  const lookup = lookupControl(t, tables)
+  const name = identifier("e.g. readings", series ? "" : t.name)
   const timeCols = t.columns.filter((c) => c.dataType === "TIMESTAMP_NS" && !c.nullable)
   if (!timeCols.length) throw Error("A measurement needs a non-null timestamp column.")
   const times = select(
@@ -229,8 +317,11 @@ function publish(t, reload) {
         ["HIDDEN", "Ignore"],
         ["FIELD", "Field"],
       ]
-      if (c.dataType === "TEXT" && !c.nullable) roles.push(["TAG", "Tag"])
-      const role = select(roles, t.primaryKey.includes(c.id) && c.dataType === "TEXT" ? "TAG" : "FIELD", {
+      const tag = series ? c.role === "TAG" : c.dataType === "TEXT" && !c.nullable
+      if (series && tag) roles.splice(0)
+      if (tag) roles.push(["TAG", "Tag"])
+      const key = series ? tag : t.primaryKey.includes(c.id) && c.dataType === "TEXT"
+      const role = select(roles, key ? "TAG" : "FIELD", {
         "aria-label": "Map " + c.name,
         onchange: (e) => {
           alias.disabled = e.target.value === "HIDDEN"
@@ -247,16 +338,25 @@ function publish(t, reload) {
     "Publish measurement",
     [
       note(
-        "Expose " +
-          t.name +
-          " as a measurement through a read-only view. Include each primary key column in the timestamp or tags."
+        series
+          ? "Add tags from a lookup table to the points of " +
+              t.name +
+              ". All points show the current lookup values."
+          : "Expose " +
+              t.name +
+              " as a measurement through a read-only view. Include each primary key column in the timestamp or tags."
       ),
       div("pair", field("Measurement name", name), field("Timestamp", times)),
       table(
         ["Source column", "Role", "Measurement name"],
         mapping.map(({ c, role, alias }) => [mono(c.name), role, alias])
       ),
-      note("Tags require non-null text. For document fields, add typed projections first."),
+      note(
+        series
+          ? "The tags of the time series always stay part of the measurement."
+          : "Tags require non-null text. For document fields, add typed projections first."
+      ),
+      lookup.control,
     ],
     {
       ok: "Publish measurement",
@@ -268,6 +368,7 @@ function publish(t, reload) {
           timeColumnId: times.value,
           tags: values("TAG"),
           fields: values("FIELD"),
+          lookup: lookup.value(),
         })
         toast("Measurement published")
         await reload()
@@ -308,7 +409,7 @@ function drop(item, reload) {
   )
 }
 
-async function inspect(target, db, summary, views, reload) {
+async function inspect(target, db, summary, views, tables, reload) {
   const { table: t } = await api("InspectTable", { id: summary.id })
   if (!t) throw Error("This table changed. Refresh the catalog and try again.")
   Object.assign(t, { id: summary.id, kind: summary.kind })
@@ -335,20 +436,31 @@ async function inspect(target, db, summary, views, reload) {
     i.columnIds.map(name).join(", "),
     pill(words(i.state), i.state === "READY" ? "green" : ""),
   ])
-  const mapped = views.filter((v) => v.tableId === t.id)
+  const mapped = views.filter((v) => v.tableId === t.id || v.lookup?.tableId === t.id)
+  const tableName = (id) => tables.find((x) => x.id === id)?.name ?? "Unknown"
   const mapping = (list) =>
     list
       .map((x) => (name(x.columnId) === x.alias ? x.alias : name(x.columnId) + " → " + x.alias))
       .join(", ") || "—"
+  // Column names of the other table are not loaded here, so only show aliases.
+  const aliases = (list) => list.map((x) => x.alias).join(", ") || "—"
   const viewRows = mapped.map((v) => [
     div(
       "",
       mono(v.measurement),
-      note(v.readOnly ? "Read-only · " + v.retentionPolicy : "Native · " + v.retentionPolicy)
+      note(v.readOnly ? "Read-only · " + v.retentionPolicy : "Native · " + v.retentionPolicy),
+      v.lookup &&
+        note(
+          v.tableId === t.id
+            ? "Joined with " + tableName(v.lookup.tableId)
+            : "Lookup for " + tableName(v.tableId)
+        )
     ),
-    name(v.timeColumnId),
-    mapping(v.tags),
-    mapping(v.fields),
+    v.tableId === t.id ? name(v.timeColumnId) : "—",
+    v.tableId === t.id
+      ? [mapping(v.tags), v.lookup && aliases(v.lookup.tags)].filter(Boolean).join(", ")
+      : mapping(v.lookup.tags),
+    v.tableId === t.id ? mapping(v.fields) : "—",
     v.readOnly &&
       droppable() &&
       tool("Remove measurement", () => drop(v, reload), "trash", "bare destructive"),
@@ -403,8 +515,12 @@ async function inspect(target, db, summary, views, reload) {
         ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows)
         : empty("No measurements published."),
       editable() &&
-        t.kind === "RELATIONAL" &&
-        button("Publish measurement", () => publish(t, reload), "link", "small")
+        button(
+          t.kind === "TIME_SERIES" ? "Join with lookup table" : "Publish measurement",
+          () => publish(t, tables, reload),
+          "link",
+          "small"
+        )
     ),
   ]
   target.replaceChildren(...sections.filter(Boolean))
@@ -469,7 +585,7 @@ export async function catalog(root, reload) {
     showTables()
     const next = div("stack")
     detail.replaceChildren(next)
-    await inspect(next, db, t, views, reload)
+    await inspect(next, db, t, views, tables, reload)
   }
   function showTables() {
     const visible = tables.filter((t) => t.name.toLowerCase().includes(search.trim().toLowerCase()))

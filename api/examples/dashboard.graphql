@@ -39,6 +39,7 @@ query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
       id revision measurement retentionPolicy tableId readOnly timeColumnId
       tags { alias columnId }
       fields { alias columnId }
+      lookup { tableId keepUnmatched keys { columnId lookupColumnId } tags { alias columnId } }
     }
     pageInfo { endCursor hasNextPage }
   }

@@ -99,6 +99,13 @@ fn context(db: &Database) -> Result<SessionContext> {
         ctx.register_table(TableReference::bare(name.clone()), Arc::new(Source::new(t)))
             .map_err(df_error)?;
     }
+    for v in db.joined() {
+        ctx.register_table(
+            TableReference::bare(v.name.clone()),
+            db.measurement(v)?.provider(),
+        )
+        .map_err(df_error)?;
+    }
     if let Some(a) = crate::archive::mounted(db) {
         ctx.register_table(
             TableReference::bare(a.catalog.schema.name.clone()),

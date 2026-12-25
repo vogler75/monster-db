@@ -321,7 +321,19 @@ type Measurement {
   timeColumnId: ID!
   tags: [ColumnMapping!]!
   fields: [ColumnMapping!]!
+  "Set if the measurement takes further tags from a lookup table."
+  lookup: MeasurementLookup
 }
+
+type MeasurementLookup {
+  tableId: ID!
+  "Whether points without a lookup row appear, without the lookup tags."
+  keepUnmatched: Boolean!
+  keys: [LookupKey!]!
+  tags: [ColumnMapping!]!
+}
+
+type LookupKey { columnId: ID!, lookupColumnId: ID! }
 
 type ColumnMapping { columnId: ID!, alias: String! }
 
@@ -367,7 +379,21 @@ input CreateMeasurement {
   timeColumnId: ID!
   tags: [MappingSpec!]! = []
   fields: [MappingSpec!]!
+  "Required for a time series, which has a measurement of its own already."
+  lookup: MeasurementLookupSpec
 }
+
+input MeasurementLookupSpec {
+  "A relational table in the same database."
+  tableId: ID!
+  expectedTableRevision: UInt64!
+  "Must cover the primary key of the lookup table."
+  keys: [LookupKeySpec!]!
+  tags: [MappingSpec!]!
+  keepUnmatched: Boolean! = true
+}
+
+input LookupKeySpec { columnId: ID!, lookupColumnId: ID! }
 
 input DropObject {
   requestId: ID!

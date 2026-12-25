@@ -259,6 +259,56 @@ await testLab(async (lab, leader) => {
   assert.equal((await call(a, "CancelExport", { id: started.id })).state, "SUCCEEDED")
   assert.deepEqual(await call(b, "ExportStatus", { id: started.id }), exported, "any node finds the export")
   console.info("Row counts, Parquet file details, download and time-range export passed")
+  const places = {
+    requestId: "req-places",
+    databaseId: otherDb.resourceId,
+    name: "places",
+    kind: "RELATIONAL",
+    primaryKey: ["machine"],
+    columns: ["machine", "site"].map((name) => ({ name, dataType: "TEXT", nullable: name === "site" })),
+  }
+  const revision = async () =>
+    (await call(a, "DatabaseList")).items.find((d) => d.name === "native").catalogRevision
+  const lookup = applied(
+    await call(a, "NewTable", { input: { ...places, expectedCatalogRevision: await revision() } })
+  )
+  const column = async (id, name) =>
+    (await call(b, "InspectTable", { id })).columns.find((c) => c.name === name).id
+  const machine = await column(native, "machine")
+  const temperature = await column(native, "temperature")
+  const joined = {
+    requestId: "req-joined",
+    tableId: native,
+    expectedTableRevision: (await call(a, "InspectTable", { id: native })).revision,
+    measurement: "plant",
+    timeColumnId: await column(native, "time"),
+    fields: [{ columnId: temperature, alias: "temperature" }],
+  }
+  const alone = await call(a, "PublishMeasurement", { input: { ...joined, requestId: "req-alone" } })
+  assert.equal(alone.state, "REJECTED", "a time series needs a lookup table")
+  joined.lookup = {
+    tableId: lookup.resourceId,
+    expectedTableRevision: lookup.revision,
+    keys: [{ columnId: machine, lookupColumnId: await column(lookup.resourceId, "machine") }],
+    tags: [{ columnId: await column(lookup.resourceId, "site"), alias: "site" }],
+  }
+  applied(await call(b, "PublishMeasurement", { input: joined }))
+  const listed = await call(b, "ExploreDatabase", { db: otherDb.resourceId })
+  const plant = listed.measurements.items.find((m) => m.measurement === "plant")
+  assert.deepEqual(plant.tags, [{ columnId: machine, alias: "machine" }])
+  const { expectedTableRevision, ...definition } = joined.lookup
+  assert.deepEqual(plant.lookup, { ...definition, keepUnmatched: true })
+  assert.equal(listed.measurements.items.find((m) => m.measurement === "readings").lookup, null)
+  const site = await b.pg("native")
+  await site.query("INSERT INTO places VALUES('M7','Hall 1')")
+  const placed = await a.influx("SELECT count(temperature) FROM plant GROUP BY site", "ms", "native")
+  assert.deepEqual(
+    placed.results[0].series.map((s) => [s.tags?.site, s.values[0][1]]),
+    [
+      [undefined, 1],
+      ["Hall 1", 3],
+    ]
+  )
   console.info("Mapped and native series agree across SQL, Grafana queries, PromQL and GraphQL")
   const telemetry = JSON.parse(await load("examples/telemetry.json"))
   telemetry.input.expectedCatalogRevision = (await call(a, "DatabaseList")).items.find(

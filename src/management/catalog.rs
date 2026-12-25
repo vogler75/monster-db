@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     engine::{Change, Command, Database},
-    schema::{Column, Mapping, Projection, Role, Schema, View},
+    schema::{Column, Join, Mapping, Projection, Role, Schema, View},
     sql::ddl,
     table::Table,
     value::Kind,
@@ -55,10 +55,20 @@ fn table(db: &Database, t: &Table) -> J {
 fn view(db: &Database, v: &View) -> Result<J> {
     let s = &db.table(&v.table)?.schema;
     let map = |m: &Mapping| json!({"columnId":s.column_id(m.idx),"alias":m.alias});
+    let lookup = match &v.join {
+        Some(j) => {
+            let t = &db.table(&j.table)?.schema;
+            json!({"tableId":t.id,"keepUnmatched":!j.inner,
+                "keys":j.on.iter().map(|&(a,b)|json!({"columnId":s.column_id(a),"lookupColumnId":t.column_id(b)})).collect::<Vec<_>>(),
+                "tags":j.tags.iter().map(|m|json!({"columnId":t.column_id(m.idx),"alias":m.alias})).collect::<Vec<_>>()})
+        }
+        None => J::Null,
+    };
     Ok(json!({
         "id":v.id,"revision":v.revision.to_string(),"tableId":s.id,"databaseId":db.id(),"measurement":v.name,
         "retentionPolicy":"autogen","readOnly":v.read_only,"timeColumnId":s.column_id(v.time),
-        "tags":v.tags.iter().map(map).collect::<Vec<_>>(),"fields":v.fields.iter().map(map).collect::<Vec<_>>()
+        "tags":v.source_tags(s).iter().map(map).collect::<Vec<_>>(),"fields":v.fields.iter().map(map).collect::<Vec<_>>(),
+        "lookup":lookup
     }))
 }
 pub(super) fn find_table<'a>(
@@ -287,16 +297,43 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
             {
                 return Err(Error::invalid("unknown retention policy"));
             }
-            let map = |key| {
-                items(input, key)?
+            let map = |from: &J, key, s: &Schema| {
+                items(from, key)?
                     .iter()
                     .map(|m| {
                         Ok(Mapping {
-                            idx: sc.index_id(str_field(m, "columnId")?)?,
+                            idx: s.index_id(str_field(m, "columnId")?)?,
                             alias: str_field(m, "alias")?.into(),
                         })
                     })
                     .collect::<Result<Vec<_>>>()
+            };
+            let join = &input["lookup"];
+            let join = if join.is_null() {
+                None
+            } else {
+                let (other, t) = find_table(s, id, str_field(join, "tableId")?)?;
+                if other.name != db.name {
+                    return Err(Error::invalid("both tables must be in the same database"));
+                }
+                let lookup = &t.schema;
+                if lookup.revision != uint(join, "expectedTableRevision")? {
+                    return Err(Error::conflict());
+                }
+                Some(Join {
+                    table: lookup.name.clone(),
+                    on: items(join, "keys")?
+                        .iter()
+                        .map(|k| {
+                            Ok((
+                                sc.index_id(str_field(k, "columnId")?)?,
+                                lookup.index_id(str_field(k, "lookupColumnId")?)?,
+                            ))
+                        })
+                        .collect::<Result<_>>()?,
+                    inner: !join["keepUnmatched"].as_bool().unwrap_or(true),
+                    tags: map(join, "tags", lookup)?,
+                })
             };
             ddl::create_view(
                 s,
@@ -307,9 +344,10 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
                     table: sc.name.clone(),
                     name: str_field(input, "measurement")?.into(),
                     time: sc.index_id(str_field(input, "timeColumnId")?)?,
-                    tags: map("tags")?,
-                    fields: map("fields")?,
+                    tags: map(input, "tags", sc)?,
+                    fields: map(input, "fields", sc)?,
                     read_only: true,
+                    join,
                 },
             )
         }

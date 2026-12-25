@@ -337,6 +337,7 @@ mod tests {
             end: 1735689630999999999,
             tags: BTreeMap::from([(1, "M7".into())]),
             patterns: vec![],
+            sets: vec![],
             key: None,
         };
         for s in [

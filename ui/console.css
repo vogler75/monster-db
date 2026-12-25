@@ -913,6 +913,7 @@ dialog form {
   display: grid;
   gap: 18px;
   grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
   overflow: auto;
   padding: 22px;
 }
@@ -922,6 +923,13 @@ dialog form {
 }
 .modal-body .scroll input {
   width: 150px;
+}
+.modal-body .scroll input[type="checkbox"] {
+  width: auto;
+}
+.lookup {
+  display: grid;
+  gap: 14px;
 }
 .modal-body > .button {
   justify-self: start;

@@ -1,7 +1,7 @@
 use super::parser::{Fill, Function as F, Item, Name};
 use crate::{
     error::{Error, Result},
-    table::Table,
+    sql::Measurement,
     value::{Field, Kind, Row, Value},
 };
 use std::collections::BTreeSet;
@@ -11,7 +11,8 @@ pub struct Select {
     pub func: F,
     pub field: Field,
 }
-pub fn columns(view: &crate::schema::View, t: &Table, items: &[Item]) -> Result<Vec<Select>> {
+pub fn columns(source: &Measurement, items: &[Item]) -> Result<Vec<Select>> {
+    let view = &source.view;
     let mut list = vec![];
     let mut names = BTreeSet::new();
     for item in items {
@@ -25,7 +26,7 @@ pub fn columns(view: &crate::schema::View, t: &Table, items: &[Item]) -> Result<
         let mut matched = false;
         for m in iter.filter(|m| item.column.matches(&m.alias)) {
             matched = true;
-            let source = t.schema.columns[m.idx].kind;
+            let source = source.schema.columns[m.idx].kind;
             if !source.numeric() && !matches!(func, F::Raw | F::First | F::Last | F::Count) {
                 if explicit {
                     return Err(Error::invalid(format!(

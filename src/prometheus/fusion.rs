@@ -2,10 +2,7 @@
 //! Only generated column IDs and validated integers enter internal SQL.
 //! Metric, label and matcher values always enter as DataFusion expressions.
 use super::*;
-use crate::sql::{
-    provider::Source,
-    query::{df_error, empty_context},
-};
+use crate::sql::query::{df_error, empty_context};
 use datafusion::{
     arrow::{array::Int64Array, record_batch::RecordBatch},
     common::{Column, ScalarValue},
@@ -64,6 +61,9 @@ fn input(
     let mut sources = BTreeMap::new();
     let mut tags = BTreeSet::new();
     for view in db.views.values() {
+        // Resolves joined tags, whose names must be valid labels as well.
+        let table = Arc::new(db.measurement(view)?);
+        let view = &table.view;
         if view
             .tags
             .iter()
@@ -71,7 +71,6 @@ fn input(
         {
             continue;
         }
-        let table = db.table(&view.table)?;
         for field in view
             .fields
             .iter()
@@ -88,7 +87,7 @@ fn input(
                 continue;
             }
             if sources
-                .insert(metric.clone(), (table, view, field.idx))
+                .insert(metric.clone(), (table.clone(), field.idx))
                 .is_some()
             {
                 return Err(Error::invalid(format!(
@@ -113,11 +112,12 @@ fn input(
     let lower = from.saturating_mul(MS);
     let upper = to.saturating_add(1).saturating_mul(MS).saturating_sub(1);
     let upper = if to >= i64::MAX / MS { i64::MAX } else { upper };
-    'metrics: for (metric, (t, view, field)) in sources {
+    'metrics: for (metric, (t, field)) in sources {
+        let view = &t.view;
         let col = |i: usize| D::Column(Column::from_name(t.schema.columns[i].name.clone()));
         let time = col(view.time);
         let x = col(field);
-        let mut df = ctx.read_table(Arc::new(Source::new(t))).map_err(df_error)?;
+        let mut df = ctx.read_table(t.provider()).map_err(df_error)?;
         for test in [
             time.clone().gt_eq(stamp(lower)),
             time.clone().lt_eq(stamp(upper)),

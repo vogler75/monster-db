@@ -89,13 +89,15 @@ fn ids(db: &Database) -> BTreeMap<String, i32> {
     let mut used = BTreeSet::new();
     db.tables
         .values()
-        .map(|t| {
-            let tag = Sha256::digest(t.schema.id.as_bytes());
+        .map(|t| (&t.schema.id, &t.schema.name))
+        .chain(db.joined().map(|v| (&v.id, &v.name)))
+        .map(|(id, name)| {
+            let tag = Sha256::digest(id.as_bytes());
             let mut id = (i32::from_be_bytes(tag[..4].try_into().unwrap()) & 0x3fff_fffe) + 65536;
             while !used.insert(id) {
                 id += 2;
             }
-            (t.schema.name.clone(), id)
+            (name.clone(), id)
         })
         .collect()
 }
@@ -205,6 +207,8 @@ struct Catalog<'a> {
     user: &'a str,
     expand_index: bool,
     ids: BTreeMap<String, i32>,
+    /// Joined measurements appear as views.
+    joined: Vec<Arc<Schema>>,
 }
 impl Catalog<'_> {
     fn table(&self, name: &str) -> Result<Option<Arc<MemTable>>> {
@@ -216,6 +220,7 @@ impl Catalog<'_> {
                 .values()
                 .map(|t| (&*t.schema, self.ids[&t.schema.name]))
         };
+        let views = || self.joined.iter().map(|s| (&**s, self.ids[&s.name]));
         let definition = match name {
             "pg_namespace" => {
                 rows.push(row![PUBLIC, "public", OWNER, Null]);
@@ -270,8 +275,10 @@ impl Catalog<'_> {
                 "oid:i typname typnamespace:i typowner:i typlen:i typtype typcategory typrelid:i typelem:i typarray:i typbasetype:i typreceive:i typnotnull:b typisdefined:b typalign typstorage typndims:i typtypmod:i typdefault typdefaultbin typbyval:b typinput:i typoutput:i typdelim typcollation:i typmodin:i typmodout:i"
             }
             "pg_class" => {
-                for t in db.tables.values() {
-                    let s = &t.schema;
+                let tables = db.tables.values().map(|t| (&t.schema, t.rows as i64, "r"));
+                // PostgreSQL reports -1 while the number of rows is unknown.
+                let views = self.joined.iter().map(|s| (s, -1, "v"));
+                for (s, count, kind) in tables.chain(views) {
                     let id = self.ids[&s.name];
                     for index in [false, true] {
                         if index && s.primary.is_empty() {
@@ -287,13 +294,13 @@ impl Catalog<'_> {
                             id + i32::from(index),
                             name,
                             PUBLIC,
-                            if index { "i" } else { "r" },
+                            if index { "i" } else { kind },
                             OWNER,
                             0,
                             0,
                             0,
                             0,
-                            t.rows as i64,
+                            count,
                             n as i32,
                             !index && !s.primary.is_empty(),
                             false,
@@ -323,7 +330,7 @@ impl Catalog<'_> {
                 "oid:i relname relnamespace:i relkind relowner:i relam:i reltablespace:i reltype:i reltoastrelid:i reltuples:l relnatts:i relhasindex:b relhasrules:b relhastriggers:b relhassubclass:b relrowsecurity:b relforcerowsecurity:b relispartition:b relhasoids:b relisshared:b relchecks:i relispopulated:b relpersistence relreplident reloptions relacl relpartbound relrewrite relhaspkey:b relpages:i relfilenode:i relallvisible:i reloftype:i"
             }
             "pg_attribute" => {
-                for (s, id) in schemas() {
+                for (s, id) in schemas().chain(views()) {
                     for (i, c) in s.columns.iter().enumerate() {
                         let ty = oid(c.kind);
                         let len = TYPES.iter().find(|t| t.0 == ty).map_or(-1, |t| t.2);
@@ -481,7 +488,12 @@ impl Catalog<'_> {
             "pg_publication_namespace" => "oid:i pnpubid:i pnnspid:i",
             "pg_collation" => "oid:i collname collnamespace:i collencoding:i collcollate collctype",
             "pg_extension" => "oid:i extname extowner:i extnamespace:i extversion",
-            "pg_views" => "schemaname viewname viewowner definition",
+            "pg_views" => {
+                for (s, _) in views() {
+                    rows.push(row!["public", s.name.clone(), self.user, Null]);
+                }
+                "schemaname viewname viewowner definition"
+            }
             "pg_matviews" => "schemaname matviewname matviewowner definition",
             "pg_foreign_table" => "ftrelid:i ftserver:i ftoptions",
             "pg_partitioned_table" => "partrelid:i partstrat partnatts:i partattrs partdefid:i",
@@ -543,10 +555,19 @@ impl Catalog<'_> {
                         if s.primary.is_empty() { "NO" } else { "YES" }
                     ]);
                 }
+                for (s, _) in views() {
+                    rows.push(row![
+                        db.name.clone(),
+                        "public",
+                        s.name.clone(),
+                        "VIEW",
+                        "NO"
+                    ]);
+                }
                 "table_catalog table_schema table_name table_type is_insertable_into"
             }
             "columns" => {
-                for (s, _) in schemas() {
+                for (s, _) in schemas().chain(views()) {
                     for (i, c) in s.columns.iter().enumerate() {
                         let (p, r) = match c.kind {
                             Kind::Decimal(p, s) => {
@@ -1208,6 +1229,10 @@ pub fn register(
         user,
         expand_index: rewrite.expand_index,
         ids: ids(db),
+        joined: db
+            .joined()
+            .map(|v| Ok(db.measurement(v)?.schema))
+            .collect::<Result<_>>()?,
     };
     let dc = ctx
         .catalog("monsterdb")

@@ -15,10 +15,9 @@ use datafusion::{
     prelude::{DataFrame, Expr, lit},
 };
 use futures::TryStreamExt;
-use std::sync::Arc;
 
-fn column(t: &Table, i: usize) -> Expr {
-    Expr::Column(Column::from_name(t.schema.columns[i].name.clone()))
+fn column(m: &Measurement, i: usize) -> Expr {
+    Expr::Column(Column::from_name(m.schema.columns[i].name.clone()))
 }
 fn stamp(ns: i64) -> Expr {
     lit(ScalarValue::TimestampNanosecond(
@@ -61,8 +60,8 @@ pub(super) fn bounds(q: &Query, now: i64) -> (i64, i64) {
     b
 }
 
-fn predicate(p: &Predicate, v: &View, t: &Table) -> Expr {
-    let expr = |x| predicate(x, v, t);
+fn predicate(p: &Predicate, m: &Measurement) -> Expr {
+    let expr = |x| predicate(x, m);
     match p {
         Predicate::And(xs) => xs
             .iter()
@@ -75,14 +74,14 @@ fn predicate(p: &Predicate, v: &View, t: &Table) -> Expr {
             .reduce(Expr::or)
             .unwrap_or_else(|| lit(false)),
         Predicate::Match(name, re, positive) => {
-            let Ok(i) = v.lookup(name) else {
+            let Ok(i) = m.view.lookup(name) else {
                 return lit(re.is_match("") == *positive);
             };
-            let c = &t.schema.columns[i];
+            let c = &m.schema.columns[i];
             if c.kind != Kind::Text {
                 return lit(re.is_match("") == *positive);
             }
-            let mut x = column(t, i);
+            let mut x = column(m, i);
             if c.nullable {
                 x = coalesce(vec![x, lit("")]);
             }
@@ -90,11 +89,11 @@ fn predicate(p: &Predicate, v: &View, t: &Table) -> Expr {
             if *positive { m } else { !m }
         }
         Predicate::Compare(name, op, value) => {
-            let Ok(i) = v.lookup(name) else {
+            let Ok(i) = m.view.lookup(name) else {
                 return lit(false);
             };
-            let kind = t.schema.columns[i].kind;
-            let x = column(t, i);
+            let kind = m.schema.columns[i].kind;
+            let x = column(m, i);
             let y = match value {
                 Value::Time(n) if kind == Kind::Time => stamp(*n),
                 Value::Text(s) if kind == Kind::Text => lit(s.clone()),
@@ -117,19 +116,17 @@ fn predicate(p: &Predicate, v: &View, t: &Table) -> Expr {
     }
 }
 
-fn frame(q: &Query, v: &View, t: &Table, discovery: bool) -> Result<DataFrame> {
-    let source = if discovery && !v.read_only && tag_predicate(&q.predicate, v) {
-        Source::discovery(t, bounds(q, i64::MAX))
+fn frame(q: &Query, m: &Measurement, discovery: bool) -> Result<DataFrame> {
+    let source = if discovery && tag_predicate(&q.predicate, &m.view) {
+        m.discovery(bounds(q, i64::MAX))
     } else {
-        Source::new(t)
+        m.provider()
     };
-    let df = empty_context()?
-        .read_table(Arc::new(source))
-        .map_err(df_error)?;
+    let df = empty_context()?.read_table(source).map_err(df_error)?;
     if matches!(&q.predicate, Predicate::And(xs) if xs.is_empty()) {
         return Ok(df);
     }
-    df.filter(predicate(&q.predicate, v, t)).map_err(df_error)
+    df.filter(predicate(&q.predicate, m)).map_err(df_error)
 }
 
 async fn stream(
@@ -154,14 +151,9 @@ async fn stream(
     }
 }
 
-pub(super) async fn exists(
-    q: &Query,
-    v: &View,
-    t: &Table,
-    budget: &mut Budget<'_>,
-) -> Result<bool> {
-    let df = frame(q, v, t, true)?
-        .select(vec![column(t, v.time)])
+pub(super) async fn exists(q: &Query, m: &Measurement, budget: &mut Budget<'_>) -> Result<bool> {
+    let df = frame(q, m, true)?
+        .select(vec![column(m, m.view.time)])
         .and_then(|d| d.limit(0, Some(1)))
         .map_err(df_error)?;
     let mut found = false;
@@ -175,21 +167,20 @@ pub(super) async fn exists(
 
 pub(super) async fn tag_values(
     q: &Query,
-    v: &View,
-    t: &Table,
+    m: &Measurement,
     keys: &Name,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<Row>> {
     let mut values = BTreeSet::new();
-    for m in v.tags.iter().filter(|m| keys.matches(&m.alias)) {
-        let df = frame(q, v, t, true)?
-            .select(vec![column(t, m.idx)])
+    for tag in m.view.tags.iter().filter(|t| keys.matches(&t.alias)) {
+        let df = frame(q, m, true)?
+            .select(vec![column(m, tag.idx)])
             .and_then(DataFrame::distinct)
             .map_err(df_error)?;
         stream(df, &[Kind::Text], budget, |mut row, budget| {
             if let Some(Value::Text(s)) = row.pop() {
-                budget.spend(128 + m.alias.len() + s.len())?;
-                values.insert((m.alias.clone(), s));
+                budget.spend(128 + tag.alias.len() + s.len())?;
+                values.insert((tag.alias.clone(), s));
                 if values.len() > MAX_ROWS {
                     return Err(Error::limit("too many tag values"));
                 }
@@ -204,8 +195,8 @@ pub(super) async fn tag_values(
         .collect())
 }
 
-fn aggregate_expr(c: &aggregate::Select, t: &Table, time: &Expr) -> Result<Expr> {
-    let x = column(t, c.col);
+fn aggregate_expr(c: &aggregate::Select, m: &Measurement, time: &Expr) -> Result<Expr> {
+    let x = column(m, c.col);
     let float = || cast(x.clone(), Kind::F64.arrow());
     Ok(match c.func {
         F::Count => count(x),
@@ -232,25 +223,24 @@ fn aggregate_expr(c: &aggregate::Select, t: &Table, time: &Expr) -> Result<Expr>
 
 pub(super) async fn select(
     q: &Query,
-    v: &View,
-    t: &Table,
+    m: &Measurement,
     cols: &[aggregate::Select],
     tags: &BTreeMap<String, usize>,
     bounds: (i64, i64),
     budget: &mut Budget<'_>,
 ) -> Result<BTreeMap<Tags, Group>> {
-    let time = column(t, v.time);
-    let mut df = frame(q, v, t, false)?;
+    let time = column(m, m.view.time);
+    let mut df = frame(q, m, false)?;
     if q.window.is_some() {
         df = df
             .filter(time.clone().lt_eq(stamp(bounds.1)))
             .map_err(df_error)?;
     }
-    if cols.iter().all(|c| t.schema.columns[c.col].nullable) {
+    if cols.iter().all(|c| m.schema.columns[c.col].nullable) {
         let selected = cols.iter().map(|c| c.col).collect::<BTreeSet<_>>();
         let present = selected
             .into_iter()
-            .map(|i| column(t, i).is_not_null())
+            .map(|i| column(m, i).is_not_null())
             .reduce(Expr::or)
             .ok_or_else(|| Error::invalid("no fields selected"))?;
         df = df.filter(present).map_err(df_error)?;
@@ -263,7 +253,7 @@ pub(super) async fn select(
     let mut by: Vec<_> = tags
         .values()
         .enumerate()
-        .map(|(j, &i)| column(t, i).alias(format!("__tag{j}")))
+        .map(|(j, &i)| column(m, i).alias(format!("__tag{j}")))
         .collect();
     let mut kinds = vec![Kind::Text; by.len()];
     if raw {
@@ -279,7 +269,7 @@ pub(super) async fn select(
         by.extend(
             cols.iter()
                 .enumerate()
-                .map(|(i, c)| column(t, c.col).alias(format!("__v{i}"))),
+                .map(|(i, c)| column(m, c.col).alias(format!("__v{i}"))),
         );
         df = df.select(by).map_err(df_error)?;
     } else {
@@ -302,7 +292,7 @@ pub(super) async fn select(
                 f => first_value(
                     time.clone(),
                     vec![
-                        column(t, cols[0].col).sort(f == F::Min, false),
+                        column(m, cols[0].col).sort(f == F::Min, false),
                         time.clone().sort(true, false),
                     ],
                 ),
@@ -311,7 +301,7 @@ pub(super) async fn select(
             kinds.push(Kind::Time);
         }
         for (i, c) in cols.iter().enumerate() {
-            aggs.push(aggregate_expr(c, t, &time)?.alias(format!("__v{i}")));
+            aggs.push(aggregate_expr(c, m, &time)?.alias(format!("__v{i}")));
         }
         if global {
             aggs.push(count(lit(1i64)).alias("__samples"));

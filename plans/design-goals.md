@@ -39,6 +39,8 @@ A SQL query can join measurements to a machine's current location. InfluxQL sees
 
 The [InfluxDB 1.8 and Grafana mapping](../docs/architecture.md#influxdb-18-and-grafana) shows the same data in Line Protocol and as a table row, the expected editor lists and a query that draws one curve per machine.
 
+A [joined measurement](../docs/architecture.md#measurements-joined-with-a-lookup-table) gives InfluxQL and PromQL the same current location as a tag.
+
 When a machine moves, a regular join also returns its current location for historical readings. To report its location at the time of each measurement, retain location history and look up the latest applicable entry. A temporal join like QuestDB's is a possible extension.
 
 ## Implementation

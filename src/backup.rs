@@ -165,7 +165,7 @@ fn extract(h: &Header, src: &mut File, dir: &Path) -> anyhow::Result<()> {
             )
         }
         for view in db.views.values().filter(|v| v.read_only) {
-            view.validate(&db.table(&view.table)?.schema)?;
+            db.check_view(view)?;
         }
     }
     state.fingerprint().context("verify all logical values")?;

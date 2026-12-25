@@ -45,6 +45,10 @@ cargo build --locked --release --manifest-path tests/cluster/Cargo.toml
 
 Create the parent `.local` directory first if needed. The management endpoints in this lab are `http://127.0.0.1:18083`, `http://127.0.0.1:18093` and `http://127.0.0.1:18103`. Append `/ui/` for the console. Use any active voter for reads or writes. A follower confirms a current read position through the leader and forwards write commands. There is no client-side write redirection.
 
+## Joined measurements and earlier versions
+
+Version 0.2.0 and earlier cannot open a database in which a [joined measurement](architecture.md#measurements-joined-with-a-lookup-table) was created. Take a [verified backup](#backup-and-restore) before the first one if you may need to go back. Update all nodes of a cluster first.
+
 ## Upgrading to 0.2
 
 Version 0.2.0 reads existing 0.1 data files without migration. Change these clients and settings before the upgrade.

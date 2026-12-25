@@ -141,6 +141,35 @@ This measurement is an alternative to the native measurement `readings`. The two
 
 Registration validates data types, unique external names, stable column IDs and nonempty tag values. The source must retain those properties after later changes. Initially support direct column mappings, including stored scalar projections from JSON. Keep whole JSON documents outside the measurement. Project time, text tags and fields without lossy conversions. Omit NULL fields and skip rows with no measured values. Source changes become visible from the SQL commit in the shared read snapshot. Prevent removal or incompatible changes to referenced columns while a view depends on them. Dropping the view leaves the SQL data intact.
 
+#### Measurements joined with a lookup table
+
+A lookup table can add tags to a time series. The result is a read-only measurement for InfluxQL, PromQL and SQL. It copies no data.
+
+```sql
+CREATE TABLE machines (id TEXT PRIMARY KEY, site TEXT, name TEXT);
+
+CREATE MEASUREMENT plant ON readings
+  LEFT JOIN machines ON machines.id = readings.machine
+  TAGS (machines.site, machines.name AS asset)
+  FIELDS (temperature, pressure);
+```
+
+| Interface | Example |
+|---|---|
+| InfluxQL | `SELECT mean(temperature) FROM plant WHERE site = 'Hall 1' GROUP BY time(5m), asset` |
+| PromQL | `avg by (site) (plant_temperature)` |
+| SQL | `SELECT time, asset, temperature FROM plant WHERE site = 'Hall 1'` |
+
+- **Current values.** Every point shows the lookup row of the current read snapshot, including points from before a change. After a machine moves, its history appears under the new site.
+- **One match at most.** The join must compare the whole primary key of the lookup table, with `AND` for several columns and equal data types. A point therefore never appears twice.
+- **Tags.** Lookup tags must be `TEXT` columns. An empty or NULL value means that the tag is absent. All tags of the time series stay part of the measurement, including those added later. A later tag whose name is already in use appears as `readings_<tag>`.
+- **Points without a lookup row.** `LEFT JOIN` keeps them without the lookup tags. `JOIN` hides them.
+- **Fields** come from the time series. Lookup columns cannot be fields.
+- **Relational sources** work too. Add `TIME column` before `TAGS`. The rules above for existing SQL tables still apply.
+- **Protection.** Neither table can be dropped before `DROP MEASUREMENT plant`. In SQL the measurement shares its namespace with tables.
+
+A query loads the lookup table first, up to 1,000,000 rows. A filter that requires a lookup value turns into the set of matching source tags, which narrows the scan of the time series. Tag lists and the newest rows with `ORDER BY time DESC LIMIT n` use the same shortcuts as the time series itself. The newest rows of one site still read the whole time range, so add a time filter there.
+
 ### Index strategy
 
 **Time-series queries have priority.** Each UTC partition has an ordered key map, series prefixes and a minute-to-key map. Full tag sets select a range directly. Partial tags and regex filters select matching prefixes. Short cross-series windows examine the corresponding minutes before applying exact boundaries. Both paths use the same Parquet files. The scanner resolves the visible row versions before batching offsets by file and reading projected columns. Parquet offset indexes and row selection skip unrelated pages when possible. The [priority tests](testing.md#time-series-queries) determine suitable sort order and block size.

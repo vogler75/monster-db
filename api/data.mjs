@@ -598,5 +598,94 @@ async function jsonTypes() {
   )
 }
 
-const cases = { mapped, transactions, documents, groupFilters, sessions, sparse, jsonTypes }
+// A lookup table adds tags to a time series, and every interface agrees on them.
+async function joined() {
+  await testLab(async (lab, node) => {
+    const writer = await node.pg()
+    const other = lab.nodes.find((n) => n !== node)
+    await node.lp(await fixture("readings.lp"))
+    await writer.query("CREATE TABLE machines(id TEXT PRIMARY KEY, site TEXT, name TEXT)")
+    await writer.query("INSERT INTO machines VALUES('M7','Hall 1','Press')")
+    await writer.query(`CREATE MEASUREMENT plant ON readings LEFT JOIN machines ON machines.id = readings.machine
+      TAGS (machines.site, machines.name AS asset) FIELDS (temperature, pressure)`)
+    await error(writer, "DROP TABLE machines", ["2BP01"])
+    await error(writer, "DROP TABLE readings", ["2BP01"])
+    const prom = async (n, path, args) => {
+      const r = await fetch(n.http + "/api/v1/" + path + "?" + new URLSearchParams(args))
+      const body = await r.json()
+      assert.equal(body.status, "success", JSON.stringify(body))
+      return body.data
+    }
+    const check = async (n, site, unmatched = true) => {
+      const c = await n.pg()
+      const both = unmatched
+        ? [
+            ["M7", site, 3],
+            ["M8", null, 1],
+          ]
+        : [
+            ["M7", site, 3],
+            ["M8", "Hall 2", 1],
+          ]
+      assert.deepEqual(
+        await query(c, "SELECT machine, site, count(temperature)::int FROM plant GROUP BY 1,2 ORDER BY 1"),
+        both
+      )
+      const r = await n.influx(
+        `SELECT mean(temperature) FROM plant WHERE site='${site}' AND time>=1735689600s AND time<1735689720s GROUP BY time(1m), asset`
+      )
+      assert.deepEqual(r.results[0].series, [
+        {
+          name: "plant",
+          tags: { asset: "Press" },
+          columns: ["time", "mean"],
+          values: [
+            [1735689600000, 21],
+            [1735689660000, 24],
+          ],
+        },
+      ])
+      const sites = await n.influx("SHOW TAG VALUES FROM plant WITH KEY = site")
+      const expected = unmatched ? [site] : [site, "Hall 2"].sort()
+      assert.deepEqual(
+        sites.results[0].series[0].values.map((v) => v[1]),
+        expected
+      )
+      const now = await prom(n, "query", { query: `plant_temperature{site="${site}"}`, time: 1735689660 })
+      assert.deepEqual(now.result, [
+        {
+          metric: { __name__: "plant_temperature", asset: "Press", machine: "M7", site },
+          value: [1735689660, "24"],
+        },
+      ])
+      const absent = await prom(n, "query", { query: 'plant_temperature{site=""}', time: 1735689600 })
+      assert.equal(absent.result.length, unmatched ? 1 : 0)
+      const label = { "match[]": "plant_temperature", start: 1735689600, end: 1735689660 }
+      assert.deepEqual(await prom(n, "label/site/values", label), expected)
+    }
+    for (const n of lab.nodes) await check(n, "Hall 1")
+    await persist(lab, node)
+    await check(other, "Hall 1")
+    await writer.query("BEGIN")
+    await writer.query("UPDATE machines SET site='Hall 3' WHERE id='M7'")
+    assert.deepEqual(await query(writer, "SELECT DISTINCT site FROM plant WHERE machine='M7'"), [["Hall 3"]])
+    await check(other, "Hall 1")
+    await writer.query("COMMIT")
+    await check(other, "Hall 3")
+    await writer.query("INSERT INTO machines VALUES('M8','Hall 2',NULL)")
+    await persist(lab, node, "compact")
+    const reboot = await restart(lab)
+    await equalState(lab, reboot.node)
+    for (const n of lab.live()) await check(n, "Hall 3", false)
+    const last = await reboot.node.pg()
+    await last.query("DROP MEASUREMENT plant")
+    await last.query("DROP TABLE machines")
+    assert.deepEqual(await query(last, "SELECT count(*) FROM readings"), [["4"]])
+    console.info(
+      "Passed joined measurements in SQL, InfluxQL and PromQL with updates, transactions, compaction and restart"
+    )
+  })
+}
+
+const cases = { mapped, joined, transactions, documents, groupFilters, sessions, sparse, jsonTypes }
 for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(cases)) await cases[name]()

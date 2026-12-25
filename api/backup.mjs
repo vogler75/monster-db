@@ -16,6 +16,11 @@ await testLab(async (source, leader) => {
   await pg.query("INSERT INTO equipment(id,payload) VALUES ('m','{\"t\":31.5,\"n\":9007199254740993}')")
   await leader.lp(await fixture("readings.lp"))
   await leader.lp("other,device=x counter=12i 1")
+  await pg.query("CREATE TABLE machines (id TEXT PRIMARY KEY, site TEXT)")
+  await pg.query("INSERT INTO machines VALUES ('M7','Hall 1')")
+  await pg.query(
+    "CREATE MEASUREMENT plant ON readings JOIN machines ON id = machine TAGS (site) FIELDS (temperature)"
+  )
   await leader.persist()
   await pg.query("INSERT INTO equipment(id,payload) VALUES ('deleted','{}')")
   await pg.query("DELETE FROM equipment WHERE id='deleted'")
@@ -58,6 +63,8 @@ await testLab(async (source, leader) => {
           const c = await n.pg()
           const rows = (await c.query("SELECT id, value, payload->>'n' AS n FROM equipment")).rows
           assert.deepEqual(rows, [{ id: "m", value: 31.5, n: "9007199254740993" }])
+          const joined = await c.query("SELECT site, count(temperature)::int AS n FROM plant GROUP BY site")
+          assert.deepEqual(joined.rows, [{ site: "Hall 1", n: 3 }])
           await c.end()
           assert.equal(
             (await n.influx((await fixture("rollup.influxql")).trim())).results[0].series[0].values[0][1],

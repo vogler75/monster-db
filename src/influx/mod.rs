@@ -9,7 +9,7 @@ use crate::{
     engine::{Database, State},
     error::{Error, Result},
     schema::View,
-    table::Table,
+    sql::Measurement,
     value::{self, Field, Kind, Output, Row, Value},
 };
 use aggregate::bucket;
@@ -107,12 +107,12 @@ const MAX_GROUPS: usize = 50_000;
 async fn select(
     q: &Query,
     items: &[Item],
-    view: &View,
-    t: &Table,
+    source: &Measurement,
     now: i64,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
-    let cols = aggregate::columns(view, t, items)?;
+    let view = &source.view;
+    let cols = aggregate::columns(source, items)?;
     let raw = cols[0].func == F::Raw;
     if q.window.is_some() && raw {
         return Err(Error::invalid("GROUP BY time requires an aggregate"));
@@ -129,7 +129,7 @@ async fn select(
         }
     }
     let bounds = fusion::bounds(q, now);
-    let groups = fusion::select(q, view, t, &cols, &group_cols, bounds, budget).await?;
+    let groups = fusion::select(q, source, &cols, &group_cols, bounds, budget).await?;
     let mut count: usize = groups.values().map(|g| g.buckets.len()).sum();
     let fields = std::iter::once(Field::new("time", Kind::Time))
         .chain(cols.iter().map(|c| c.field.clone()))
@@ -248,11 +248,13 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
         if !q.sources.is_empty() && !q.sources.iter().any(|m| m.matches(name)) {
             continue;
         }
-        let t = db.table(&v.table)?;
+        let m = &db.measurement(v)?;
+        let v = &m.view;
+        let kinds = &m.schema.columns;
         let series = match &q.action {
             Action::Measurements => {
                 if !matches!(&q.predicate,Predicate::And(xs) if xs.is_empty()) {
-                    if !fusion::exists(q, v, t, budget).await? {
+                    if !fusion::exists(q, m, budget).await? {
                         continue;
                     }
                 }
@@ -278,7 +280,7 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
                         .map(|m| {
                             vec![
                                 Value::Text(m.alias.clone()),
-                                Value::Text(field_type(t.schema.columns[m.idx].kind).to_owned()),
+                                Value::Text(field_type(kinds[m.idx].kind).to_owned()),
                             ]
                         })
                         .collect(),
@@ -287,10 +289,10 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
             Action::TagValues(keys) => Series::new(
                 name,
                 &[("key", Text), ("value", Text)],
-                take(fusion::tag_values(q, v, t, keys, budget).await?),
+                take(fusion::tag_values(q, m, keys, budget).await?),
             ),
             Action::Select(items) => {
-                out.extend(select(q, items, v, t, now, budget).await?);
+                out.extend(select(q, items, m, now, budget).await?);
                 continue;
             }
             _ => return Err(Error::syntax("invalid query")),

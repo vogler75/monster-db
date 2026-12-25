@@ -1,10 +1,11 @@
 //! DataFusion provider over one pinned read view. Each reader has a bounded
 //! channel and materializes only requested columns from the winning versions.
+use super::joined::Joined;
 use crate::{
     columnar::{array, arrow_field},
     error::Error,
     schema::Role,
-    table::{Filter, Table},
+    table::{Filter, Table, TagSet},
     value::{Kind, Value},
 };
 use datafusion::logical_expr::{
@@ -81,6 +82,13 @@ fn pattern(e: &Expr) -> Option<(&str, regex::Regex)> {
     Some((&c.name, re))
 }
 
+/// Restrictions on a scan that no DataFusion filter expresses.
+#[derive(Default)]
+pub(super) struct Scan {
+    pub limit: Option<usize>,
+    pub sets: Vec<(usize, Arc<TagSet>)>,
+}
+
 #[derive(Debug)]
 pub struct Source {
     discovery: Option<(i64, i64)>,
@@ -126,13 +134,20 @@ impl Source {
             return None;
         }
         let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
-        let source = provider.downcast_ref::<Source>()?;
+        let joined = provider.downcast_ref::<Joined>();
+        let source = match joined {
+            Some(j) => j.tag_rows()?,
+            None => provider.downcast_ref::<Source>()?,
+        };
         if source.table.directory.get()?.is_none() {
             return None;
         }
         for e in &p.expr {
             let Expr::Column(c) = e else { return None };
-            let i = source.table.schema.idx(&c.name).ok()?;
+            if joined.is_some_and(|j| j.lookup_column(&c.name)) {
+                continue;
+            }
+            let i = source.column(joined, &c.name)?;
             if source.table.schema.columns[i].role != Role::Tag {
                 return None;
             }
@@ -192,14 +207,18 @@ impl Source {
             }
         };
         let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
-        let source = provider.downcast_ref::<Source>()?;
+        let joined = provider.downcast_ref::<Joined>();
+        let source = match joined {
+            Some(j) => j.all_rows()?,
+            None => provider.downcast_ref::<Source>()?,
+        };
         let table = &source.table;
-        if table.runs.is_empty() || table.schema.columns[table.schema.time()?].name != c.name {
+        if table.runs.is_empty() || source.column(joined, &c.name) != table.schema.time() {
             return None;
         }
         let mut predicates = std::collections::BTreeMap::new();
         for (name, value) in tags {
-            let i = table.schema.idx(name).ok()?;
+            let i = source.column(joined, name)?;
             if table.schema.columns[i].role != Role::Tag
                 || predicates.insert(i, value.to_owned()).is_some()
             {
@@ -214,6 +233,16 @@ impl Source {
                 tags: predicates,
             })
             .ok()
+    }
+
+    fn column(&self, joined: Option<&Joined>, name: &str) -> Option<usize> {
+        match joined {
+            Some(j) => j.source_column(name),
+            None => self.table.schema.idx(name).ok(),
+        }
+    }
+    pub(super) fn table(&self) -> &Table {
+        &self.table
     }
 
     pub fn new(t: &Table) -> Self {
@@ -329,15 +358,31 @@ impl TableProvider for Source {
         let cols = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| self.table.columns());
+        let scan = Scan {
+            limit,
+            ..Scan::default()
+        };
+        self.plan(cols, filters, scan)
+    }
+}
+impl Source {
+    pub(super) fn plan(
+        &self,
+        cols: Vec<usize>,
+        filters: &[Expr],
+        Scan { limit, sets }: Scan,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = Arc::new(self.schema.project(&cols)?);
         // The pinned table counts live keys, including pending versions and
         // sealed history. A filtered or limited scan can have fewer rows.
         let cardinality_only = cols.is_empty()
             && filters.is_empty()
+            && sets.is_empty()
             && limit.is_none()
             && self.time_limit.get().is_none()
             && self.distinct_tags.get().is_none();
         let mut filter = self.filter(filters);
+        filter.sets = sets;
         if let Some((start, end)) = self.discovery {
             filter.start = start;
             filter.end = end;
@@ -428,6 +473,7 @@ impl ExecutionPlan for SnapshotRows {
         self.scan.execute(partition, ctx)
     }
 }
+
 #[derive(Clone, Debug)]
 struct ReadPartition {
     distinct_tags: bool,
