@@ -43,27 +43,81 @@ def ordinal(times, tags):
     return pa.array(labels)
 
 
-def ordered(data, time, tags, numbered):
-    order = [(name, "ascending") for name in [time, *tags]]
-    data = data.sort_by(order)
-    if not numbered and len(data) > 1:
-        same = None
-        for name, _ in order:
-            col = data[name]
-            if name in tags:
-                col = pc.fill_null(col, "")  # Empty tags are illegal.
-            equal = pc.equal(col[1:], col[:-1])
-            same = equal if same is None else pc.and_(same, equal)
-        if pc.any(same).as_py():
-            raise ValueError("Duplicate point keys. Specify --duplicate-tag NAME to preserve them")
-    return data
+def merge_fields(data, starts, ends, args):
+    # For each field, take the last present value within each key. Clamp the
+    # running index to the group start so all-NULL groups never inherit data.
+    dest = getattr(args, "dest", None)
+    sources = {}
+    if dest:
+        names = {c["id"]: c["name"] for c in dest.columns if "id" in c}
+        for c in dest.columns:
+            if c.get("generatedJson"):
+                sources[c["name"]] = names[c["generatedJson"]["sourceColumnId"]]
+    companions = {}
+    if args.preserve_nonfinite:
+        for field in data.schema:
+            label = field.name + "_nonfinite"
+            if pa.types.is_floating(field.type) and label in data.column_names and (
+                not dest or (label in dest.field_names and label not in sources)
+            ):
+                companions[field.name] = label
+                sources[label] = field.name
+
+    positions = pa.array(range(len(data)), type=pa.int64())
+    columns = []
+    for field in data.schema:
+        name = sources.get(field.name, field.name)
+        indices = ends
+        if data[name].null_count:
+            present = pc.is_valid(data[name])
+            if name in companions:
+                present = pc.or_(present, pc.is_valid(data[companions[name]]))
+            latest = pc.cumulative_max(pc.if_else(present, positions, -1))
+            indices = pc.max_element_wise(starts, pc.take(latest, ends))
+        columns.append(pc.take(data[field.name], indices))
+    return pa.Table.from_arrays(columns, schema=data.schema)
+
+
+def ordered(data, time, tags, args):
+    # Arrow's stable sort preserves file and row order among equal point keys.
+    keys = [time, *tags]
+    data = data.sort_by([(name, "ascending") for name in keys])
+    if args.duplicate_tag or len(data) < 2:
+        return data
+    same = None
+    for name in keys:
+        col = data[name]
+        if name in tags:
+            col = pc.fill_null(col, "")  # Empty tags are illegal.
+        equal = pc.equal(col[1:], col[:-1])
+        same = equal if same is None else pc.and_(same, equal)
+    duplicates = pc.sum(same).as_py()
+    if not duplicates:
+        return data
+    policy = getattr(args, "duplicate_policy", "last")
+    if policy == "reject":
+        raise ValueError("Duplicate point keys. Specify --duplicate-tag NAME to preserve them")
+    # Adjacent different keys mark the last row of one group and the first of the next.
+    boundaries = pc.cast(pc.indices_nonzero(pc.invert(same)), pa.int64())
+    starts = pa.concat_arrays([pa.array([0]), pc.add(boundaries, 1)])
+    ends = pa.concat_arrays([boundaries, pa.array([len(data) - 1])])
+    print(f"{duplicates} duplicate rows resolved with {policy}")
+    if policy == "merge":
+        return merge_fields(data, starts, ends, args)
+    if policy not in ("first", "last"):
+        raise ValueError(f"Unknown duplicate policy {policy}")
+    return data.take(starts if policy == "first" else ends)
 
 
 def prepare(table, args):
     dest = getattr(args, "dest", None)
     if dest:
         data = dest.prepare(table, args, ordinal)
-        return ordered(data, dest.time, dest.tags, args.duplicate_tag), None
+        data = ordered(data, dest.time, dest.tags, args)
+        for field in data.schema:
+            if not field.nullable and data[field.name].null_count:
+                raise ValueError(f"NULL in required column {field.name!r}")
+        return data, None
     names = [args.time, *args.tag, *args.field]
     tags = args.tag.copy()
     if args.duplicate_tag:
@@ -106,7 +160,7 @@ def prepare(table, args):
         fields.append(pa.field(name, dtype))
         types.append(typ)
     data = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
-    data = ordered(data, "time", tags, args.duplicate_tag)
+    data = ordered(data, "time", tags, args)
     definitions = sql.SQL(", ").join(sql.SQL("{} {}").format(sql.Identifier(f.name), sql.SQL(typ))
                                      for f, typ in zip(fields, types))
     clause = sql.SQL(" TAGS ({})").format(sql.SQL(", ").join(map(sql.Identifier, tags))) if tags else sql.SQL("")
@@ -226,7 +280,9 @@ def main():
     parser.add_argument("--epoch", choices=["s", "ms", "us", "ns"])
     parser.add_argument("--tag", action="append", default=[])
     parser.add_argument("--field", action="append", default=[])
-    parser.add_argument("--duplicate-tag")
+    parser.add_argument("--duplicate-policy", "--duplicates", choices=["last", "first", "merge", "reject", "preserve"],
+                        help="Resolve equal time and tags in input order (default: last). Merge keeps the last non-NULL per field.")
+    parser.add_argument("--duplicate-tag", help="Sequence tag for preserve (default: seq). Implies preserve.")
     parser.add_argument("--preserve-nonfinite", action="store_true",
                         help="Save nonfinite labels in <field>_nonfinite and store numeric NULL")
     parser.add_argument("--limit", required=True, type=int)
@@ -240,6 +296,13 @@ def main():
     parser.add_argument("--schema", type=Path, help="Saved destination table for offline dry runs")
     parser.add_argument("--save-schema", type=Path, help="Save the live destination table metadata")
     args = parser.parse_args()
+    if args.duplicate_tag is not None:
+        if not args.duplicate_tag or args.duplicate_policy not in (None, "preserve"):
+            parser.error("--duplicate-tag requires a name and only works with --duplicate-policy preserve")
+        args.duplicate_policy = "preserve"
+    args.duplicate_policy = args.duplicate_policy or "last"
+    if args.duplicate_policy == "preserve":
+        args.duplicate_tag = args.duplicate_tag or "seq"
     if args.limit < 1 or not 1 <= args.batch_rows <= 600000:
         parser.error("Use a positive limit and 1 to 600000 rows per batch")
     args.user = args.user or args.database

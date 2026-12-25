@@ -70,10 +70,32 @@ URL-encode database and table names. Both methods require a cluster administrato
 
 A file seals its entire inclusive time range across all tags, including gaps. Different bytes overlapping any sealed range or live point fail. New live points immediately outside the boundaries remain legal. Split the source into disjoint windows before loading. Changed data inside a sealed window requires a separate target.
 
+## Duplicate policies
+
+The loader groups rows by the destination TIME and every TAG after mapping and conversion. Without tags, equal timestamps are duplicates. Files are read in command-line order, then by row position within each file. A later row with a different tag is a separate point.
+
+| `--duplicate-policy` | Result per matching key |
+| --- | --- |
+| `last` (default) | Keep the entire last row, including its NULLs. |
+| `first` | Keep the entire first row. |
+| `merge` | Keep the last non-NULL value of each field. All-NULL fields stay NULL. |
+| `reject` | Fail the batch if a key repeats, even when both rows are identical. |
+| `preserve` | Keep every row by assigning a sequence tag starting at 1 per key. |
+
+For example, importing `(power=10, note='warm')` followed by `(power=12, note=NULL)` at the same time and tags produces `(12, NULL)` by default. With `--duplicate-policy merge` the result is `(12, 'warm')`. A document is one field. Its generated projections come from the same selected row, even if a projection is NULL. With `--preserve-nonfinite` a nonfinite label and its numeric field are selected together.
+
+```powershell
+python scripts/limited.py 512 import_parquet.py @load --resume --duplicate-policy merge --dry-run
+```
+
+`--duplicate-policy preserve` uses `seq` by default. Choose a different name with `--duplicate-tag occurrence`. Supplying `--duplicate-tag` alone still selects preserve. In create mode the loader adds the tag. For existing tables it must already be an unmapped text tag reserved for numbering. To keep sequence values already present in the input, map the tag normally and omit both preservation options.
+
+The loader reports resolved duplicates before upload. `--limit` counts input rows. The selected policy applies only to rows in this import, before payload splitting. It cannot replace committed data or reopen sealed ranges. Repeat the same policy for retries. Raw uploads still require unique point keys.
+
 ## Limits and ordering
 
 - The server accepts unsorted rows, 1–600,000 per file, up to 8 MiB per request, 128 MiB of uncompressed row groups and a 96 MiB key budget. Each encoded key is limited to 16 KiB.
-- Point identity uses the time and all present tags. Null tags are absent. Empty tag strings fail. Duplicate keys anywhere in one file fail, even across row groups.
+- Point identity uses the time and all present tags. Null tags are absent. Empty tag strings fail. The server rejects duplicate keys in a submitted Parquet payload, even across row groups.
 - Supply the loader with time-ordered files and compatible source types. It sorts each batch and carries its final timestamp across batch and file boundaries. Use `--duplicate-tag seq` to generate a text tag numbered from 1 per matching time and remaining tags in input order. See [both SCADA layouts](SCADA.md#generic-native-import).
 - The loader defaults to 50,000 input rows and splits oversized payloads only between timestamps, targeting at most 7 MiB compressed. A timestamp group exceeding `--batch-rows` requires a larger batch. A group that cannot fit a request must be reduced or repartitioned into separate tables. Choose a row limit ending at a complete timestamp if you plan to append later.
 

@@ -38,8 +38,11 @@ class ImportTests(unittest.TestCase):
         self.args.tag = []
         self.args.field = ["power"]
         duplicate = pa.table(dict(stamp=[1, 1], power=[1., 2.]))
+        self.assertEqual(prepare(duplicate, self.args)[0]["power"].to_pylist(), [2.])
+        self.args.duplicate_policy = "reject"
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             prepare(duplicate, self.args)
+        self.args.duplicate_policy = "preserve"
         self.args.duplicate_tag = "position"
         source = pa.table(dict(stamp=[1, 1], power=[1., float("inf")]))
         with self.assertRaisesRegex(ValueError, "Nonfinite"):
@@ -49,6 +52,48 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(data["position"].to_pylist(), ["1", "2"])
         self.assertEqual(data["power"].to_pylist(), [1., None])
         self.assertEqual(data["power_nonfinite"].to_pylist(), [None, "inf"])
+
+    def test_input_order_and_sparse_merge(self):
+        src = pa.table(dict(stamp=[2, 1, 1, 1, 1, 2], site=["a","b","a","b","b","a"],
+                            power=[None,1,7,3,None,None], ok=[None,True,None,None,False,None]))
+        for policy, values in [
+            ("first", [7,1,None]), ("last", [7,None,None]), ("merge", [7,3,None])
+        ]:
+            self.args.duplicate_policy = policy
+            data, _ = prepare(src, self.args)
+            self.assertEqual(data["power"].to_pylist(), values)
+            self.assertEqual(data["ok"].to_pylist(), [None, policy == "first", None])
+            self.assertEqual(data["site"].to_pylist(), ["a","b","a"])
+
+    def test_merge_nonfinite_pair(self):
+        self.args.duplicate_policy = "merge"
+        self.args.tag = []
+        self.args.field = ["power"]
+        self.args.preserve_nonfinite = True
+        src = pa.table(dict(stamp=[1,1,2,2,3,3], power=[1.,float("inf"),float("nan"),3.,4.,None]))
+        data, _ = prepare(src, self.args)
+        self.assertEqual(data["power"].to_pylist(), [None,3.,4.])
+        self.assertEqual(data["power_nonfinite"].to_pylist(), ["inf",None,None])
+
+    def test_merge_required_and_nullable_tags(self):
+        self.dest()
+        self.args.duplicate_policy = "merge"
+        source = pa.table(dict(stamp=[1,1,1], site=[None,"a",None], power=[4,5,None]))
+        self.assertEqual(prepare(source, self.args)[0]["total"].to_pylist(), [5,4])
+        with self.assertRaisesRegex(ValueError, "required"):
+            prepare(source.slice(1), self.args)
+
+    def test_file_order_and_retries(self):
+        self.args.limit = 4
+        with tempfile.TemporaryDirectory() as tmp:
+            self.args.files = [Path(tmp) / str(i) for i in [2,1]]
+            for path, ticks, powers in zip(self.args.files, ([1,2],[2,3]), ([1,5],[9,2])):
+                pq.write_table(pa.table(dict(stamp=ticks, site=["x","x"], power=powers, ok=[True,None])), path)
+            for policy, expected in [("first",5), ("last",9), ("merge",9)]:
+                self.args.duplicate_policy = policy
+                parts = list(chunks(self.args))
+                self.assertEqual([x for d,_,_ in parts for x in d["power"].to_pylist()], [1,expected,2])
+                self.assertEqual([raw for _,_,raw in parts], [raw for _,_,raw in chunks(self.args)])
 
     def test_reject_overlaps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,6 +134,7 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(data.column_names, ["total", "site", "at"])
         self.assertEqual(data["site"].null_count, 3)
         self.assertEqual(data["total"].to_pylist(), [2, 9, 1])
+        self.args.duplicate_policy = "reject"
         for site, reason in [([None, None], "Duplicate"), (["a", ""], "Empty tag")]:
             with self.assertRaisesRegex(ValueError, reason):
                 prepare(pa.table(dict(site=site, stamp=[1, 1], power=[3, 5])), self.args)

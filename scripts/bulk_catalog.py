@@ -132,6 +132,7 @@ class Destination:
         self.arrow = pa.schema([arrow_field(c) for c in self.columns])
         self.time, = [c["name"] for c in self.columns if c["role"] == "TIME"]
         self.tags = [c["name"] for c in self.columns if c["role"] == "TAG"]
+        self.field_names = {c["name"] for c in self.columns if c["role"] == "FIELD"}
         self.mapping = {}
         for pair in args.map:
             source, _, name = pair.partition("=")
@@ -195,6 +196,8 @@ class Destination:
             arrays[args.duplicate_tag] = ordinal(arrays[self.time],
                 [arrays[k] for k in self.tags if k != args.duplicate_tag])
         for f in self.arrow:
-            if not f.nullable and arrays[f.name].null_count:
+            # Merge can fill required fields from another row with the same key.
+            if (not f.nullable and arrays[f.name].null_count
+                    and (f.name not in self.field_names or getattr(args, "duplicate_policy", None) != "merge")):
                 raise ValueError(f"NULL in required column {f.name!r}")
         return pa.Table.from_arrays([arrays[f.name] for f in self.arrow], schema=self.arrow)

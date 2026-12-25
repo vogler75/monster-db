@@ -193,9 +193,42 @@ def exercise(n, root):
             (11,"1",1.,None), (11,"2",None,"inf"), (12,"1",2.,None)]
 
 
+def duplicate_policies(n, root):
+    path = root / "duplicates.parquet"
+    pq.write_table(pa.table(dict(at=[1,1,1], power=[1,2,3], note=["old","new",None])), path)
+    options = ["--time", "at", "--field", "power", "--field", "note"]
+    for policy, expected in [
+        ("last", [(3, None)]), ("first", [(1, "old")]), ("merge", [(3, "new")]),
+        ("preserve", [(1, "old"), (2, "new"), (3, None)]),
+    ]:
+        table = "policy_" + policy
+        flags = ["--duplicate-policy", policy]
+        n.load(table, path, *options, *([] if policy == "last" else flags))
+        runs = request(n.url(table))["runs"]
+        n.load(table, path, *options, "--resume", *flags)
+        assert request(n.url(table))["runs"] == runs
+        assert n.sql(f"SELECT power,note FROM {table} ORDER BY power") == expected
+    n.sql("CREATE TIMESERIES TABLE policy_reject (stamp TIMESTAMPTZ NOT NULL, power BIGINT) TIME stamp")
+    try:
+        n.load("policy_reject", path, "--resume", "--time", "at", "--duplicate-policy", "reject")
+    except ValueError as err:
+        assert "Duplicate" in str(err)
+    else:
+        raise AssertionError("reject accepted duplicate keys")
+    assert not request(n.url("policy_reject"))["runs"]
+
+    # A replacement document can legitimately clear a previously populated projection.
+    pq.write_table(pa.table(dict(at=[10,10,10], a=["x"]*3, d=["y"]*3,
+                                doc=['{"n":1}', '{}', None], amount=[1,None,None])), path)
+    n.load("events", path, "--time", "at", "--resume", "--duplicate-policy", "merge")
+    assert n.sql("SELECT doc,amount FROM events ORDER BY stamp DESC LIMIT 1") == [({},None)]
+    print("PASS all duplicate policies, retries and generated projections")
+
+
 def inventory(n):
     result = {}
     order = {"events": "i", "flags": "stamp", "original": "time,occurrence", "sample": "time,seq"}
+    order.update({"policy_" + mode: "power" for mode in ("first", "last", "merge", "preserve")})
     for table, sort in order.items():
         meta = request(n.url(table))
         result[table] = (meta["runs"], n.sql(f"SELECT * FROM {table} ORDER BY {sort}"))
@@ -215,6 +248,7 @@ def integration(root, port):
         lag = next(node for node in nodes if node != leader)
         lag.stop()
         exercise(leader, root)
+        duplicate_policies(leader, root)
         expected = inventory(leader)
         backup = root / "backup"
         leader.backup(backup)
