@@ -406,6 +406,26 @@ pub async fn http(
         .await
     }
 }
+async fn tag_indexes(node: Replica) -> std::io::Result<()> {
+    loop {
+        let tables = node
+            .store
+            .state
+            .load()
+            .databases
+            .values()
+            .flat_map(|db| db.tables.values())
+            .filter(|t| !t.runs.is_empty() && t.directory.get().is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        for table in tables {
+            if let Err(e) = tokio::task::spawn_blocking(move || table.build_tags()).await? {
+                tracing::warn!("tag index unavailable: {e}");
+            }
+        }
+        sleep(Duration::from_secs(5)).await;
+    }
+}
 async fn integrity(node: Replica) -> std::io::Result<()> {
     loop {
         // Avoid pinning a full generation for a day. Only retain a strong
@@ -549,6 +569,7 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
     ));
     services.spawn(maintenance(app));
     services.spawn(integrity(node.clone()));
+    services.spawn(tag_indexes(node.clone()));
     services.spawn(crate::management::monitor(node.clone()));
     let result = tokio::select! {
         result=services.join_next()=>result.expect("server task")?,

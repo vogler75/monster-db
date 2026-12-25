@@ -1,0 +1,240 @@
+//! Derived, node-local series directory for immutable bulk history. Never part
+//! of the replicated state. A missing or invalid directory costs a rebuild.
+use crate::{
+    error::{Error, Result},
+    storage,
+    table::{Filter, Table},
+    value::{Row, Value},
+};
+use datafusion::arrow::array::StringArray;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+type Series = [String; 3];
+pub(crate) type Directory = Arc<OnceLock<Option<Index>>>;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Index {
+    // Exact tag triples, plus the IDs present in each disjoint time segment.
+    series: Vec<Series>,
+    runs: Vec<(String, Vec<u32>)>,
+}
+
+const MAX_BYTES: usize = 64 << 20;
+
+fn load(path: &Path) -> Option<Index> {
+    if path.metadata().ok()?.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let (checksum, data) = bytes.split_at_checked(32)?;
+    if checksum != &Sha256::digest(data)[..] {
+        return None;
+    }
+    let index: Index = rmp_serde::from_slice(data).ok()?;
+    if index
+        .runs
+        .iter()
+        .any(|(_, ids)| ids.iter().any(|&i| i as usize >= index.series.len()))
+    {
+        return None;
+    }
+    Some(index)
+}
+impl Table {
+    pub(crate) fn build_tags(&self) -> Result<()> {
+        if self.runs.is_empty() || self.directory.get().is_some() {
+            return Ok(());
+        }
+        let dir = self
+            .runs
+            .values()
+            .next()
+            .unwrap()
+            .block
+            .path
+            .parent()
+            .unwrap();
+        let path = dir.join(format!(
+            "tags-v1-{}.idx",
+            storage::hex(&Sha256::digest(self.schema.id.as_bytes()))
+        ));
+        let mut index = load(&path).unwrap_or_default();
+        // Reuse only an exact prefix. A reordered backfill or replacement
+        // invalidates all postings and the union of series.
+        if index.runs.len() > self.runs.len()
+            || index
+                .runs
+                .iter()
+                .zip(self.runs.values())
+                .any(|((hash, _), run)| hash != &run.meta.segment.hash)
+        {
+            index = Index::default()
+        }
+        let cached = index.runs.len();
+        if cached < self.runs.len() {
+            let mut ids: BTreeMap<Series, u32> = index
+                .series
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.clone(), i as u32))
+                .collect();
+            let mut size = index
+                .series
+                .iter()
+                .map(|s| 192 + s.iter().map(String::len).sum::<usize>())
+                .sum::<usize>()
+                + index
+                    .runs
+                    .iter()
+                    .map(|(_, v)| 128 + 4 * v.len())
+                    .sum::<usize>();
+            for run in self.runs.values().skip(cached) {
+                let mut unique = BTreeSet::new();
+                let filter = Filter {
+                    start: run.meta.start,
+                    end: run.meta.end,
+                    ..Default::default()
+                };
+                self.bulk_batches(&filter, &[1, 2, 3], |b| {
+                    let [Some(a), Some(k), Some(o)] =
+                        [0, 1, 2].map(|i| b.column(i).as_any().downcast_ref::<StringArray>())
+                    else {
+                        return Err(Error::internal("bad tag type"));
+                    };
+                    let mut previous = None;
+                    for i in 0..b.num_rows() {
+                        let triple = [a.value(i), k.value(i), o.value(i)];
+                        if previous == Some(triple) {
+                            continue;
+                        }
+                        previous = Some(triple);
+                        let key = triple.map(str::to_owned);
+                        let id = *ids.entry(key.clone()).or_insert_with(|| {
+                            size += 192 + key.iter().map(String::len).sum::<usize>();
+                            let id = index.series.len() as u32;
+                            index.series.push(key);
+                            id
+                        });
+                        if unique.insert(id) {
+                            size += 4
+                        }
+                        if size > MAX_BYTES / 2 {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+                size += 128;
+                if size > MAX_BYTES / 2 {
+                    self.directory.set(None).ok();
+                    return Ok(());
+                }
+                index
+                    .runs
+                    .push((run.meta.segment.hash.clone(), unique.into_iter().collect()));
+            }
+            let bytes = rmp_serde::to_vec(&index).map_err(Error::internal)?;
+            if bytes.len() + 32 <= MAX_BYTES {
+                let save = || -> std::io::Result<()> {
+                    let mut tmp = storage::stage(dir)?;
+                    tmp.write_all(&Sha256::digest(&bytes))?;
+                    tmp.write_all(&bytes)?;
+                    tmp.as_file().sync_all()?;
+                    tmp.persist(&path)?;
+                    Ok(())
+                };
+                if let Err(e) = save() {
+                    tracing::warn!("tag cache write failed: {e}")
+                }
+            }
+        }
+        self.directory.set(Some(index)).ok();
+        Ok(())
+    }
+
+    /// Emit one representative per series for complete segments. For a time
+    /// range that cuts through a segment only actual matching points qualify.
+    /// Callers must still evaluate tag predicates and deduplicate, including
+    /// ordinary rows, against the same pinned snapshot.
+    pub(crate) fn visit_tags(
+        &self,
+        f: &Filter,
+        cols: &[usize],
+        mut emit: impl FnMut(Vec<Row>) -> Result<bool>,
+    ) -> Result<()> {
+        let Some(Some(index)) = self.directory.get() else {
+            return self.visit(f, cols, emit);
+        };
+        if cols.iter().any(|&i| i > 3) {
+            return self.visit(f, cols, emit);
+        }
+        if f.start > f.end {
+            return Ok(());
+        }
+        let all = f.start == i64::MIN && f.end == i64::MAX;
+        let mut present = vec![all; index.series.len()];
+        let mut stamp = f.start;
+        if !all {
+            let kinds = cols
+                .iter()
+                .map(|&i| self.schema.columns[i].kind)
+                .collect::<Vec<_>>();
+            for (run, (_, ids)) in self.runs.values().zip(&index.runs) {
+                if run.meta.start > f.end {
+                    break;
+                }
+                if run.meta.end < f.start {
+                    continue;
+                }
+                if run.meta.start >= f.start && run.meta.end <= f.end {
+                    stamp = run.meta.start;
+                    for &id in ids {
+                        present[id as usize] = true
+                    }
+                } else {
+                    let mut edge = f.clone();
+                    edge.start = edge.start.max(run.meta.start);
+                    edge.end = edge.end.min(run.meta.end);
+                    let mut more = true;
+                    self.bulk_batches(&edge, cols, |batch| {
+                        more = emit(crate::columnar::rows(&batch, &kinds)?)?;
+                        Ok(more)
+                    })?;
+                    if !more {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let mut batch = Vec::new();
+        for (s, include) in index.series.iter().zip(present) {
+            if include {
+                batch.push(
+                    cols.iter()
+                        .map(|&i| {
+                            if i == 0 {
+                                Value::Time(stamp)
+                            } else {
+                                Value::Text(s[i - 1].clone())
+                            }
+                        })
+                        .collect(),
+                );
+                if batch.len() == 512 && !emit(std::mem::take(&mut batch))? {
+                    return Ok(());
+                }
+            }
+        }
+        if !batch.is_empty() && !emit(batch)? {
+            return Ok(());
+        }
+        self.visit_regular(f, cols, emit)
+    }
+}

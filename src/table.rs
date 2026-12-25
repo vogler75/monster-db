@@ -57,6 +57,7 @@ pub struct Table {
     pub schema: Arc<Schema>,
     parts: OrdMap<i64, Arc<Partition>>,
     pub(crate) runs: OrdMap<i64, Arc<crate::bulk::Run>>,
+    pub(crate) directory: crate::tag_index::Directory,
     pub rows: u64,
     pub last_write: u64,
     // Conservative high-water marks bound variable-width query batches,
@@ -213,6 +214,7 @@ impl Table {
             schema: Arc::new(schema),
             parts: OrdMap::new(),
             runs: OrdMap::new(),
+            directory: Default::default(),
             rows: 0,
             last_write: 0,
         }

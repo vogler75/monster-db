@@ -82,8 +82,58 @@ pub struct Source {
     table: Table,
     schema: SchemaRef,
     time_limit: std::sync::OnceLock<TimeLimit>,
+    distinct_tags: std::sync::OnceLock<()>,
 }
 impl Source {
+    // Restrict substitution to duplicate-insensitive plans with one native
+    // relation and a projection of bare tag columns. DataFusion still handles
+    // DISTINCT, ordering, offsets and limits over the combined result.
+    pub(super) fn plan_distinct(plan: &LogicalPlan) -> Option<()> {
+        use LogicalPlan as L;
+        use datafusion::logical_expr::logical_plan::Distinct;
+        let mut node = plan;
+        if let L::Limit(l) = node {
+            node = &l.input
+        }
+        if let L::Sort(s) = node {
+            if !s.expr.iter().all(|e| matches!(e.expr, Expr::Column(_))) {
+                return None;
+            }
+            node = &s.input
+        }
+        let L::Distinct(Distinct::All(input)) = node else {
+            return None;
+        };
+        let L::Projection(p) = input.as_ref() else {
+            return None;
+        };
+        node = &p.input;
+        while let L::SubqueryAlias(a) = node {
+            if a.schema.fields() != a.input.schema().fields() {
+                return None;
+            }
+            node = &a.input;
+        }
+        let L::TableScan(scan) = node else {
+            return None;
+        };
+        if !scan.filters.is_empty() || scan.fetch.is_some() {
+            return None;
+        }
+        let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+        let source = provider.downcast_ref::<Source>()?;
+        if source.table.directory.get()?.is_none() {
+            return None;
+        }
+        for e in &p.expr {
+            let Expr::Column(c) = e else { return None };
+            let i = source.table.schema.idx(&c.name).ok()?;
+            if source.table.schema.columns[i].role != Role::Tag {
+                return None;
+            }
+        }
+        source.distinct_tags.set(()).ok()
+    }
     // The session context and its providers are private to this statement.
     // Only prune a single scan whose order and complete predicate are proven.
     pub(super) fn plan_time_limit(plan: &LogicalPlan) -> Option<()> {
@@ -164,6 +214,7 @@ impl Source {
     pub fn new(t: &Table) -> Self {
         Self {
             time_limit: Default::default(),
+            distinct_tags: Default::default(),
             table: t.clone(),
             schema: Arc::new(Schema::new(
                 t.schema
@@ -272,6 +323,7 @@ impl TableProvider for Source {
             schema: schema.clone(),
             filter: self.filter(filters),
             time_limit: self.time_limit.get().cloned(),
+            distinct_tags: self.distinct_tags.get().is_some() && filters.is_empty(),
         };
         Ok(Arc::new(StreamingTableExec::try_new(
             schema,
@@ -285,6 +337,7 @@ impl TableProvider for Source {
 }
 #[derive(Clone, Debug)]
 struct ReadPartition {
+    distinct_tags: bool,
     time_limit: Option<TimeLimit>,
     table: Table,
     cols: Vec<usize>,
@@ -305,6 +358,7 @@ impl PartitionStream for ReadPartition {
             schema,
             mut filter,
             time_limit,
+            distinct_tags,
         } = self.clone();
         stream.spawn_blocking(move || {
             if let Some(hint) = time_limit {
@@ -313,32 +367,38 @@ impl PartitionStream for ReadPartition {
                     .bound_time_scan(&mut filter, hint.rows, hint.ascending, || tx.is_closed())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
             }
-            table
-                .bulk_batches(&filter, &cols, |batch| {
-                    Ok(tx.blocking_send(Ok(batch)).is_ok())
-                })
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            table
-                .visit_regular(&filter, &cols, |rows| {
-                    if tx.is_closed() {
-                        return Ok(false);
-                    }
-                    let arrays = cols
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &source)| {
-                            array(
-                                table.schema.columns[source].kind,
-                                rows.iter().map(|r| &r[i]),
-                            )
-                        })
-                        .collect::<crate::error::Result<_>>()?;
-                    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
-                    let batch = RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
-                        .map_err(Error::internal)?;
-                    Ok(tx.blocking_send(Ok(batch)).is_ok())
-                })
-                .map_err(|e| DataFusionError::External(Box::new(e)))
+            if !distinct_tags {
+                table
+                    .bulk_batches(&filter, &cols, |batch| {
+                        Ok(tx.blocking_send(Ok(batch)).is_ok())
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
+            let emit = |rows: Vec<crate::value::Row>| {
+                if tx.is_closed() {
+                    return Ok(false);
+                }
+                let arrays = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &source)| {
+                        array(
+                            table.schema.columns[source].kind,
+                            rows.iter().map(|r| &r[i]),
+                        )
+                    })
+                    .collect::<crate::error::Result<_>>()?;
+                let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+                let batch = RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
+                    .map_err(Error::internal)?;
+                Ok(tx.blocking_send(Ok(batch)).is_ok())
+            };
+            if distinct_tags {
+                table.visit_tags(&filter, &cols, emit)
+            } else {
+                table.visit_regular(&filter, &cols, emit)
+            }
+            .map_err(|e| DataFusionError::External(Box::new(e)))
         });
         stream.build()
     }

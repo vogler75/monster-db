@@ -26,6 +26,26 @@ Run from the repository root with the Python client dependencies in [SCADA.md](S
 python scripts/limited.py 384 bench_scada.py --runs 7 --timeout 5000
 ```
 
+### Tag discovery over the full SCADA history
+
+The original SQL scan hit the five-second statement deadline. The InfluxQL value lookup reached the server's 30-second query deadline. Both now consult the same derived directory for the imported history. The directory occupied 4,593,296 bytes on disk. Building it took roughly four minutes including the server restart.
+
+| Column | Unique values | SQL DISTINCT | InfluxQL SHOW TAG VALUES |
+| --- | ---: | ---: | ---: |
+| tag | 277 | 1.82 ms | 16.16 ms |
+| type | 4 | 1.34 ms | 16.76 ms |
+| occurrence | 111 | 1.45 ms | 14.79 ms |
+
+These are seven-run medians after one warm-up, including response decoding. SQL reused a PostgreSQL connection. Each InfluxQL request used a separate local HTTP POST. The [tag benchmark](scripts/bench_tags.py) compares the complete sorted results across both interfaces. It also measured 33.28 ms for 105 tags in the last recorded hour. LAN-address GET requests were checked from the database host. These timings exclude the Grafana frontend.
+
+```powershell
+python scripts/limited.py 384 bench_tags.py
+```
+
+The directory stores actual tag combinations and their membership in each immutable segment. InfluxQL can use it for tag predicates and fully covered time segments. Partial segments still require reading the matching rows. SQL uses it for simple DISTINCT projections of tag columns, optionally sorted or limited. Regular writes are merged from the pinned live table. SQL filters, arbitrary expressions, field predicates and unsupported shapes retain normal scans.
+
+Each node builds its own checksummed cache in the background. Matching segment hashes allow reuse after restart and incremental extension on append. The cache is disposable. Missing or corrupt files trigger reconstruction. The reader falls back to scans while building or if the estimated directory exceeds its 32 MiB budget.
+
 ## Three-node synthetic tests
 
 Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.

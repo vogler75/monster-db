@@ -2,8 +2,7 @@ use super::*;
 use crate::{engine::State, schema::Column, sql::query::select, value::Value as V};
 use parquet::arrow::ArrowWriter;
 
-#[tokio::test]
-async fn time_limit_skips_unrelated_segments_and_preserves_ties() {
+fn fixture() -> (tempfile::TempDir, State) {
     let dir = tempfile::tempdir().unwrap();
     let schema = Schema::new(
         "readings",
@@ -58,7 +57,74 @@ async fn time_limit_skips_unrelated_segments_and_preserves_ties() {
     }
     let mut state = State::initial("lab");
     let db = state.databases.get_mut("lab").unwrap();
+    db.views
+        .insert("readings".into(), crate::schema::View::native(&t.schema));
     db.tables.insert("readings".into(), t);
+    (dir, state)
+}
+
+#[tokio::test]
+async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
+    let (_dir, mut state) = fixture();
+    let table = state
+        .databases
+        .get_mut("lab")
+        .unwrap()
+        .tables
+        .get_mut("readings")
+        .unwrap();
+    table.build_tags().unwrap();
+    table.directory = Default::default();
+    std::fs::remove_file(&table.runs.values().next().unwrap().block.path).unwrap();
+    table.build_tags().unwrap();
+    let db = state.database("lab").unwrap();
+    let rows = select(db, "select distinct tag from readings", 10)
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    let rows = select(
+        db,
+        "select distinct tag, occurrence from readings r order by tag limit 1",
+        10,
+    )
+    .await
+    .unwrap()
+    .rows;
+    assert_eq!(rows[0][0].text(), Some("A"));
+    let id = crate::auth::Identity {
+        id: "test".into(),
+        role: crate::config::Access::Reader,
+        databases: vec!["lab".into()],
+    };
+    let query = |q| {
+        crate::influx::execute(
+            &state,
+            &id,
+            "lab",
+            q,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap()
+    };
+    let values = query(r#"SHOW TAG VALUES FROM "readings" WITH KEY = "tag" WHERE "type" = 'x'"#);
+    assert_eq!(values[0][0].data.rows.len(), 2);
+    let values = query(
+        r#"SHOW TAG VALUES FROM "readings" WITH KEY = "tag" WHERE time >= 200 AND time < 203"#,
+    );
+    assert_eq!(values[0][0].data.rows.len(), 1);
+    assert_eq!(values[0][0].data.rows[0][1].text(), Some("A"));
+    assert!(
+        select(db, "select distinct value from readings", 10)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn time_limit_skips_unrelated_segments_and_preserves_ties() {
+    let (_dir, state) = fixture();
+    let db = state.database("lab").unwrap();
     let rows = select(
         db,
         "select * from readings order by time asc limit 2 offset 3",

@@ -262,6 +262,7 @@ impl Table {
         let n = meta.segment.rows as u64;
         self.rows += n;
         self.last_write = meta.version;
+        self.directory = Default::default();
         self.runs.insert(meta.start, Arc::new(Run { meta, block }));
         Ok(n)
     }

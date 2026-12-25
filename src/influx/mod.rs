@@ -269,6 +269,19 @@ fn select(
     }
     Ok(result)
 }
+fn tag_predicate(p: &Predicate, v: &View) -> bool {
+    match p {
+        Predicate::And(xs) => xs.iter().all(|x| tag_predicate(x, v)),
+        Predicate::Or(_) => false,
+        Predicate::Compare(col, op, Value::Time(_)) => {
+            v.lookup(col).ok() == Some(v.time)
+                && matches!(op.as_str(), "=" | "<" | ">" | "<=" | ">=")
+        }
+        Predicate::Compare(col, ..) | Predicate::Match(col, ..) => {
+            v.tags.iter().any(|m| m.alias == *col)
+        }
+    }
+}
 fn tag_values(
     q: &Query,
     v: &View,
@@ -287,7 +300,7 @@ fn tag_values(
         return Ok(vec![]);
     }
     let mut values = BTreeSet::new();
-    t.visit(&scan.filter, &scan.cols, |rows| {
+    let collect = |rows: Vec<Row>| {
         budget.spend(0)?;
         for row in rows.iter().filter(|r| scan.accept(r)) {
             for &(alias, i) in &selected {
@@ -302,7 +315,12 @@ fn tag_values(
             }
         }
         Ok(true)
-    })?;
+    };
+    if !v.read_only && tag_predicate(&q.predicate, v) {
+        t.visit_tags(&scan.filter, &scan.cols, collect)?;
+    } else {
+        t.visit(&scan.filter, &scan.cols, collect)?;
+    }
     Ok(values
         .into_iter()
         .map(|(k, v)| vec![Value::Text(k.clone()), Value::Text(v)])

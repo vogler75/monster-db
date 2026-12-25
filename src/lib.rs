@@ -24,6 +24,7 @@ pub mod settings;
 pub mod sql;
 pub mod storage;
 pub mod table;
+mod tag_index;
 pub mod tls;
 mod ui;
 pub mod value;
