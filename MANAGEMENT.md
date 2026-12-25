@@ -82,7 +82,7 @@ Input parameters and result cells of type `JSON` or `JSONB` carry serialized doc
 
 Restrict local test mode to loopback. External deployment requires authenticated, encrypted access and permission checks for each target resource. `viewer.permissions` guides the UI. The server also checks indirect access through views, query IDs and cursors. Log changes with identity, target and outcome. Keep sensitive parameters and secrets out of status and logs. Limit query depth, field count, result size, concurrent jobs and run time. See [GraphQL security practices](https://graphql.org/learn/security/).
 
-The [resolver layer](src/management/gql.rs) loads the schema via [async-graphql](https://github.com/async-graphql/async-graphql) and runs on Axum. [Live tests](api/live.mjs) compare server introspection with the checked-in contract. The [existing Edge API](../edge/internal/graphql/schema/schema.graphqls) is a local reference for dashboard integration. MonsterDB has a separate database contract.
+The [resolver layer](src/management/gql.rs) loads the schema via [async-graphql](https://github.com/async-graphql/async-graphql) and runs on Axum. [Live tests](api/live.mjs) compare server introspection with the checked-in contract. The [existing Edge API](https://github.com/vogler75/monster-mq-edge/blob/main/internal/graphql/schema/schema.graphqls) is a reference for dashboard integration. MonsterDB has a separate database contract.
 
 ## Acceptance
 
