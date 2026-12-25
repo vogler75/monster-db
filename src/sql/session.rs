@@ -5,6 +5,7 @@ use super::{
     syntax::{self, Sql},
 };
 use crate::{
+    auth::Identity,
     engine::{Applied, Change, Command, MAX_COMMAND, Mutation, State},
     error::{Error, Result},
     schema::Key,
@@ -95,6 +96,16 @@ impl Session {
             grants: Vec::new(),
             settings: Preferences::default(),
             tx: None,
+        }
+    }
+    /// Apply the role and database grants of an authenticated account.
+    pub fn for_identity(db: &str, id: &Identity) -> Self {
+        Self {
+            write: id.can_write(),
+            catalog: id.admin(),
+            drop_objects: id.admin(),
+            grants: id.databases.clone(),
+            ..Self::new(db, &id.id)
         }
     }
     pub fn in_tx(&self) -> bool {

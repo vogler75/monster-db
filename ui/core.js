@@ -286,7 +286,8 @@ export async function api(operationName, variables = {}) {
       redirect: "error",
       cache: "no-store",
       body: JSON.stringify({ query, operationName, variables }),
-      signal: AbortSignal.timeout(18000),
+      // A statement may use its whole time limit before the server answers.
+      signal: AbortSignal.timeout(Math.max(18000, (variables.input?.timeoutMs ?? 0) + 8000)),
     })
   } catch {
     throw Object.assign(Error("Could not reach the management API."), { code: "OFFLINE" })
@@ -331,7 +332,7 @@ export async function explore(db) {
 }
 export const issues = (errors) => errors.map((e) => e.code + " · " + e.message).join("\n")
 const pending = new Map()
-export async function change(name, body) {
+export async function change(name, body, { reload = true } = {}) {
   const canonical = JSON.stringify([name, body])
   const key = pending.get(canonical) || requestId()
   pending.set(canonical, key)
@@ -353,10 +354,10 @@ export async function change(name, body) {
     }
   }
   if (!receipt || receipt.state === "PENDING")
-    throw Error("Outcome unknown for " + key + ". Retry this unchanged form to reuse the request ID.")
+    throw Error("Outcome unknown for " + key + ". Retry without changes to reuse the request ID.")
   pending.delete(canonical)
   if (receipt.state === "REJECTED") {
-    const conflict = receipt.issues.some((e) => e.code === "REVISION_CONFLICT")
+    const conflict = reload && receipt.issues.some((e) => e.code === "REVISION_CONFLICT")
     if (conflict) window.dispatchEvent(new Event("reload-page"))
     throw Error(
       issues(receipt.issues) +

@@ -1,7 +1,8 @@
 import { div, el, span, svg, number, empty } from "./core.js"
 
 let nextChart = 0
-const colors = ["#078872", "#536bdb", "#d68127", "#9964c8", "#ce4e68", "#137baa", "#588337", "#a96447"]
+// Validated on the card color for contrast and color vision deficiencies. Keep the order.
+const colors = ["#12a587", "#cf7d1f", "#7a86f0", "#6f9f3a", "#b06fdc", "#b98a00", "#2b93d1", "#e0567a"]
 function pointLabel(stamp, spanMs) {
   const d = new Date(stamp).toISOString()
   if (spanMs > 2 * 86400000) return d.slice(5, 10) + " " + d.slice(11, 16)
@@ -98,7 +99,7 @@ export function lineChart(
       svg(
         "linearGradient",
         { id, x1: "0", x2: "0", y1: "0", y2: "1" },
-        svg("stop", { offset: "0%", "stop-color": colors[0], "stop-opacity": 0.18 }),
+        svg("stop", { offset: "0%", "stop-color": colors[0], "stop-opacity": 0.38 }),
         svg("stop", { offset: "100%", "stop-color": colors[0], "stop-opacity": 0.012 })
       )
     )
@@ -124,7 +125,7 @@ export function lineChart(
                 cy: Y(p.y),
                 r: 3.6,
                 fill: color,
-                stroke: "#fff",
+                class: "marker",
                 "stroke-width": 1.5,
               })
             )
@@ -164,7 +165,7 @@ export function lineChart(
             cy: Y(point.y),
             r: 4.5,
             fill: colors[i % colors.length],
-            stroke: "white",
+            class: "marker",
             "stroke-width": 1.5,
           })
         )

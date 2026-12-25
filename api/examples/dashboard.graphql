@@ -159,6 +159,12 @@ mutation Execute($input: StartQuery!) {
   startQuery(input: $input) { ...JobStatus }
 }
 
+mutation RunStatement($input: ExecuteStatement!) {
+  executeStatement(input: $input) {
+    state requestId commandTag commitIndex issues { code path message }
+  }
+}
+
 query RunningQueries($after: String) {
   activeQueries(after: $after) {
     items { ...JobStatus }

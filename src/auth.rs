@@ -67,6 +67,9 @@ impl Identity {
         if self.can_read() {
             p.extend(["CATALOG_READ", "DATA_READ"])
         }
+        if self.can_write() {
+            p.push("DATA_WRITE")
+        }
         if self.admin() {
             p.extend([
                 "CATALOG_WRITE",

@@ -69,7 +69,7 @@ Four lines produce three points. Within a measurement the key is **timestamp plu
 
 ## SQL inserts
 
-Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or a [supported driver](compatibility.md). The web SQL editor is read-only. Use autocommit for DDL and time-series inserts.
+Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or a [supported driver](compatibility.md). The [web SQL editor](management.md#changes-in-the-query-editor) runs single changes. Use autocommit for DDL and time-series inserts.
 
 **Skip this CREATE if you already wrote the Line Protocol batch.** Otherwise create the matching table once.
 

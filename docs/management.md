@@ -32,7 +32,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
-| Query editor | `Execute`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. |
+| Query editor | `Execute`, `RunStatement`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. [SQL changes](#changes-in-the-query-editor) after a confirmation. |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
 The embedded [console](../ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](operations.md) for operator tasks.
@@ -127,9 +127,25 @@ For live updates, connect to `/graphql` over WebSocket with `graphql-transport-w
 
 1. Select the database and read its revision. `NewTable` with [series.json](../api/examples/series.json) creates a native time series. It requires one timestamp column, optional text tags and at least one field. Tags and time determine the key.
 2. Alternatively create the relational table from [variables.json](../api/examples/variables.json). `InspectTable` returns stable column IDs. `PublishMeasurement` maps them according to the [Influx contract](architecture.md#existing-sql-tables-as-measurements). Both examples use the same measurement name, so run them in separate test databases.
-3. Write measurements using Line Protocol for the native series or PostgreSQL for the relational source. The GraphQL editor runs read-only queries. Typed mutations handle DDL. Bulk data uses the direct data interfaces.
+3. Write measurements using Line Protocol for the native series or PostgreSQL for the relational source. Typed mutations and `RunStatement` handle DDL. Bulk data uses the direct data interfaces.
 4. `startQuery` validates exactly one read-only statement at the plan level, binds typed parameters and pins a snapshot. Prevent file, network and write operations through SQL functions. The executing node owns the job. Route pages, status and cancellation there by job ID and check authorization on every call.
 5. On success `queryPage` returns columns and rows in matching order. Provide one cell per column and use null for missing values. Use strings for large integers and decimals and UTC nanosecond text for timestamps. Expose Influx tags as named columns for time charts. Bind cursors to user, job and snapshot. Indicate the result limit with `truncated`. For expired results or owner failure, explicitly ask the user to rerun the query.
+
+## Changes in the query editor
+
+The query editor also runs `INSERT`, `UPDATE`, `DELETE` and catalog statements such as `CREATE TABLE` or `DROP TABLE`. It shows the statement and asks for confirmation before anything runs.
+
+| Role | Allowed in the editor |
+|---|---|
+| `reader` | Queries |
+| `writer` | Queries, `INSERT`, `UPDATE` and `DELETE` |
+| `admin` | All of these and catalog statements |
+
+- Each run accepts one SQL statement in autocommit mode. Use a PostgreSQL client for transactions, session settings and `RETURNING`.
+- Changes cannot be cancelled. The server stops waiting after `timeoutMs`, at most 50 seconds.
+- API clients call `executeStatement`. Its `commandTag` matches PostgreSQL, for example `UPDATE 3`. The confirmation is part of the console, not the API.
+- After an unknown outcome, repeat the same input with the same `requestId` or check `operation`. The change is applied at most once.
+- `startQuery` stays read-only and fails with `25006` for a change.
 
 ## JSON in tables and results
 

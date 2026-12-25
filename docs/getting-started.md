@@ -43,7 +43,7 @@ FROM readings GROUP BY machine ORDER BY machine;
 | M7 | 3 | 22 |
 | M8 | 1 | 30 |
 
-Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GROUP BY machine`. The two averages should match. For relational data, JSONB projections and transactions, connect using a PostgreSQL driver and follow [JSON and SQL](json-sql.md). The web editor runs read-only queries. Catalog changes are available in the table editor.
+Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GROUP BY machine`. The two averages should match. For relational data, JSONB projections and transactions, connect using a PostgreSQL driver and follow [JSON and SQL](json-sql.md). The web editor also runs [single changes](management.md#changes-in-the-query-editor) after a confirmation.
 
 Stop the process with Ctrl+C. To keep the data, restart the same directory without `--bootstrap`.
 

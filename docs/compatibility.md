@@ -44,7 +44,7 @@ SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PREC
 
 ### Example
 
-Connect with a PostgreSQL client to an empty lab. The web query editor is read-only. Use a typed GraphQL mutation or SQL client for DDL.
+Connect with a PostgreSQL client to an empty lab. The [web query editor](management.md#changes-in-the-query-editor) runs DDL one statement at a time.
 
 ```sql
 CREATE TABLE machines (

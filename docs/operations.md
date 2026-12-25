@@ -99,7 +99,7 @@ See the [secure YAML configuration](../examples/production.yaml) and [configurat
 |---|---|
 | `monitor` | Diagnostics, cluster state and metrics |
 | `reader` | Monitoring and read-only queries on granted databases |
-| `writer` | Reader access, SQL DML and Line Protocol writes to granted databases, including measurement schema discovery |
+| `writer` | Reader access, SQL DML including the query editor, and Line Protocol writes to granted databases, including measurement schema discovery |
 | `admin` with a database list | Writer access, catalog changes and query administration within that list |
 | `admin` with an empty or omitted list | All databases, node and cluster configuration, membership and backup |
 

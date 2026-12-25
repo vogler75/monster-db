@@ -1,5 +1,6 @@
 //! Management API. The checked-in SDL builds the HTTP and WebSocket schema.
-//! Typed catalog commands and read-only job plans share the data path.
+//! Typed catalog commands, editor statements and read-only job plans share the
+//! data path.
 mod catalog;
 mod exports;
 mod files;
@@ -8,6 +9,7 @@ mod jobs;
 mod metrics;
 mod pagination;
 mod settings;
+mod statements;
 use crate::{
     auth::{self, Identity},
     engine::{self, State, Token},
@@ -165,8 +167,13 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "segment" => return files::describe(app, id, args).await,
         "startQuery" => return jobs::start(app, id, &args["input"]).await,
         "createDatabase" | "createTable" | "addColumn" | "createMeasurement"
-        | "dropMeasurement" | "dropTable" | "dropDatabase" | "applySettings" => {
-            let result = change(app, id, op, &args["input"]).await;
+        | "dropMeasurement" | "dropTable" | "dropDatabase" | "applySettings"
+        | "executeStatement" => {
+            let result = if op == "executeStatement" {
+                statements::execute(app, id, &args["input"]).await
+            } else {
+                change(app, id, op, &args["input"]).await
+            };
             // Use only server-generated resource IDs. Raw inputs, request IDs,
             // error messages, settings and query parameters can be sensitive.
             let resource = result.as_ref().ok().and_then(|r| r["resourceId"].as_str());
@@ -187,7 +194,8 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "settings" | "validateSettings" if id.cluster_admin() => {
             settings::query(&app.node, &s, op, args)
         }
-        "operation" if id.admin() => {
+        // Request IDs are scoped to the caller.
+        "operation" if id.can_write() => {
             let req = str_field(args, "requestId")?;
             let token = Token::new(&id.id, req, &[])?;
             Ok(s.receipts

@@ -239,7 +239,33 @@ try {
       await run("SELECT temp_c FROM telemetry WHERE machine=$1")
       await shown("30", at(".data"))
       await click("Remove parameter")
-      await run("DELETE FROM telemetry", "SQL", true)
+      const change = async (statement) => {
+        await label("Statement").fill(statement)
+        await click("Run query")
+        await dialog.getByText("Run this change?").waitFor()
+      }
+      const rowCount = async (table) =>
+        Number((await pg.query("SELECT COUNT(*) AS n FROM " + table)).rows[0].n)
+      await change("DELETE FROM telemetry")
+      await shown("There is no WHERE clause. This affects every row in the table.", dialog)
+      await snap("confirm-change")
+      await click("Cancel", dialog)
+      assert.equal(await rowCount("telemetry"), 4, "a cancelled change must not run")
+      await change("CREATE TABLE scratch (id INT PRIMARY KEY, name TEXT)")
+      await saved("Run change")
+      await shown("CREATE TABLE")
+      await change("INSERT INTO scratch VALUES (1,'a'),(2,'b')")
+      await saved("Run change")
+      await shown("INSERT 0 2")
+      await snap("change-applied")
+      assert.equal(await rowCount("scratch"), 2)
+      await change("INSERT INTO scratch VALUES (1,'again')")
+      await click("Run change", dialog)
+      await dialog.getByRole("alert").getByText("23505").waitFor()
+      await click("Close", dialog)
+      await change("DROP TABLE scratch")
+      await saved("Run change")
+      await run("BEGIN", "SQL", true)
       await run(await fixture("rollup.influxql"), "INFLUXQL")
       await shown("21", at(".data"))
       await shown("24", at(".data"))
@@ -362,6 +388,7 @@ try {
         "RemoveMeasurement",
         "RemoveTable",
         "Execute",
+        "RunStatement",
         "Poll",
         "Results",
         "RunningQueries",

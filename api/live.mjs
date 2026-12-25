@@ -368,6 +368,33 @@ await testLab(async (lab, leader) => {
     const denied = await execute(a, b, statement)
     assert.equal(denied.state, "FAILED", JSON.stringify(denied))
   }
+  const statement = (requestId, sql, parameters = []) =>
+    call(a, "RunStatement", { input: { requestId, databaseId: "db-lab", statement: sql, parameters } })
+  assert.equal(
+    (await statement("w-1", "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)")).state,
+    "APPLIED"
+  )
+  const values = [
+    { name: "1", dataType: "INT32", value: 1 },
+    { name: "2", dataType: "TEXT", value: "first" },
+  ]
+  const insert = "INSERT INTO notes VALUES ($1, $2)"
+  const written = await statement("w-2", insert, values)
+  assert.equal(written.commandTag, "INSERT 0 1", JSON.stringify(written))
+  const retry = await statement("w-2", insert, values)
+  assert.deepEqual([retry.state, retry.commitIndex], ["APPLIED", written.commitIndex])
+  assert.equal((await statement("w-2", "DELETE FROM notes")).issues[0].code, "23505")
+  assert.equal((await statement("w-3", insert, values)).state, "REJECTED")
+  assert.equal((await call(b, "CheckOperation", { requestId: "w-2" })).state, "APPLIED")
+  for (const sql of [
+    "SELECT 1",
+    "BEGIN",
+    "DELETE FROM notes; DELETE FROM notes",
+    "DELETE FROM notes RETURNING id",
+  ])
+    await assert.rejects(statement("w-4", sql), sql)
+  assert.deepEqual((await result(a, b, "SELECT id, body FROM notes")).rows, [[1, "first"]])
+  assert.equal((await statement("w-5", "DROP TABLE notes")).commandTag, "DROP TABLE")
   const busy = await call(a, "Execute", {
     input: {
       requestId: "req-busy",
@@ -425,6 +452,17 @@ await testLab(async (lab, leader) => {
   )
   assert.equal((await pg.query("SELECT COUNT(*) AS n FROM sensor_log")).rows[0].n, "4")
   applied(await call(b, "RemoveTable", { input: { ...variables.RemoveTable.input, id: created.resourceId } }))
+  const spare = (await call(b, "DatabaseList")).items.find((d) => d.name === "native")
+  applied(
+    await call(b, "RemoveDatabase", {
+      input: {
+        requestId: "req-drop-database",
+        id: spare.id,
+        expectedRevision: spare.catalogRevision,
+        confirmName: "native",
+      },
+    })
+  )
   const owned = await execute(a, b, "SELECT 1 AS one")
   await a.kill()
   const lost = await b.graphql(operation("Results"), { id: owned.id })

@@ -125,7 +125,7 @@ impl Jobs {
         }
     }
 }
-fn parameters(input: &J) -> Result<Vec<(Kind, Value)>> {
+pub(super) fn parameters(input: &J) -> Result<Vec<(Kind, Value)>> {
     let p = items(input, "parameters")?;
     let mut args = vec![None; p.len()];
     for v in p {
@@ -168,7 +168,12 @@ async fn run(
     if lang == "SQL" {
         let stmt = syntax::one(sql)?;
         if !stmt.read_only() {
-            return Err(Error::new("25006", "editor jobs are read-only"));
+            // The console offers executeStatement on this code.
+            super::statements::check(&stmt)?;
+            return Err(Error::new(
+                "25006",
+                "query jobs are read-only, changes need write access",
+            ));
         }
         if crate::sql::params::infer(&stmt, db, &[])?.len() != params.len() {
             return Err(Error::new("42P02", "parameter count mismatch"));

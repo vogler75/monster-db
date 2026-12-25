@@ -129,14 +129,10 @@ impl StartupHandler for Pg {
         identity.check(&db).map_err(fatal)?;
         let current = self.node.read().await.map_err(fatal)?;
         current.database(&db).map_err(fatal)?;
-        let mut session = Session::new(&db, &identity.id);
+        let mut session = Session::for_identity(&db, &identity);
         if let Some(name) = client.metadata().get("application_name") {
             session.set_application_name(name);
         }
-        session.write = identity.can_write();
-        session.catalog = identity.admin();
-        session.drop_objects = identity.admin();
-        session.grants.clone_from(&identity.databases);
         *self.session.lock().await = session;
         let (pid, secret) = self.generator.generate(client);
         client.set_pid_and_secret_key(pid, secret);

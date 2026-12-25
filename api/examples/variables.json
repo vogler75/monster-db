@@ -197,6 +197,18 @@
       "timeoutMs": 5000
     }
   },
+  "RunStatement": {
+    "input": {
+      "requestId": "req-statement",
+      "databaseId": "db-lab",
+      "statement": "UPDATE sensor_log SET temp_c = $1 WHERE device_id = $2",
+      "parameters": [
+        { "name": "1", "dataType": "FLOAT64", "value": "21.5" },
+        { "name": "2", "dataType": "TEXT", "value": "M7" }
+      ],
+      "timeoutMs": 5000
+    }
+  },
   "RunningQueries": {},
   "Poll": {
     "id": "job-1"

@@ -20,6 +20,8 @@ import {
   number,
   types,
   api,
+  can,
+  change,
   pages,
   databases,
   explore,
@@ -347,13 +349,27 @@ async function activeQueries() {
   ])
 }
 
+// Comments do not count. This only selects the wording, the server parses the statement.
+function impact(statement) {
+  const sql = statement.replace(/--.*|\/\*[\s\S]*?\*\//g, " ").trim()
+  const verb = sql.match(/^\w+/)?.[0].toUpperCase()
+  if (verb === "DROP")
+    return { danger: true, text: "This deletes the object and its data. This cannot be undone." }
+  if (["UPDATE", "DELETE"].includes(verb) && !/\bwhere\b/i.test(sql))
+    return { danger: true, text: "There is no WHERE clause. This affects every row in the table." }
+  if (verb === "DELETE")
+    return { danger: true, text: "The matching rows are deleted. This cannot be undone." }
+  return { danger: false, text: "This changes the database immediately." }
+}
+
 export async function editor(root, reload) {
-  const list = await databases()
+  let list = await databases()
   if (!state.db) {
     root.replaceChildren(title("Query editor"), empty("Create a database to run queries."))
     return
   }
   const db = state.db
+  const writable = can("DATA_WRITE")
   const picker = select(
     list.map((d) => [d.id, d.name]),
     db.id,
@@ -444,7 +460,7 @@ export async function editor(root, reload) {
   )
   const bar = div(
     "editor-tools",
-    div("actions", lang, picker, pill("Read only")),
+    div("actions", lang, picker, !writable && pill("Read only")),
     div("actions", button("Active queries", activeQueries, "pulse", "bare"))
   )
   const footer = div(
@@ -454,7 +470,12 @@ export async function editor(root, reload) {
   )
   const editorCard = div("card editor-card", bar, text, params.list, footer)
   root.replaceChildren(
-    title("Query editor", "Read a consistent snapshot using SQL, InfluxQL or PromQL."),
+    title(
+      "Query editor",
+      writable
+        ? "Query with SQL, InfluxQL or PromQL. SQL can also change data."
+        : "Read a consistent snapshot using SQL, InfluxQL or PromQL."
+    ),
     editorCard,
     results
   )
@@ -474,6 +495,36 @@ export async function editor(root, reload) {
         div("", el("strong", null, e.code || "Query failed"), note(e.message)),
         button("Run again", run, "undo")
       )
+    )
+  }
+  function confirmChange({ databaseId, statement, parameters, timeoutMs }) {
+    results.replaceChildren(empty("This statement changes the database. It has not run yet."))
+    const { danger, text: effect } = impact(statement)
+    dialog(
+      "Run this change?",
+      [note(effect), el("pre", { class: "statement" }, statement.trim()), note("Database " + db.name)],
+      {
+        ok: "Run change",
+        danger,
+        submit: async () => {
+          const body = { databaseId, statement, parameters, timeoutMs }
+          const receipt = await change("RunStatement", body, { reload: false })
+          const tag = receipt.commandTag
+          results.replaceChildren(
+            div(
+              "results-tools",
+              div("actions", el("h2", null, "Change applied"), tag && pill(tag, "green")),
+              receipt.commitIndex && span("muted", "Commit " + receipt.commitIndex)
+            )
+          )
+          toast("Change applied")
+          // Offer new databases and leave a dropped one.
+          list = await databases()
+          if (state.db?.id !== db.id) return reload()
+          picker.replaceChildren(...list.map((d) => el("option", { value: d.id }, d.name)))
+          picker.value = db.id
+        },
+      }
     )
   }
   async function run() {
@@ -513,6 +564,10 @@ export async function editor(root, reload) {
       }
       if (job.state === "CANCELLED") {
         results.replaceChildren(empty("Query cancelled."))
+        return
+      }
+      if (job.issue?.code === "25006" && writable) {
+        confirmChange(spec)
         return
       }
       if (job.state !== "SUCCEEDED") {

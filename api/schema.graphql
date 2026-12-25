@@ -63,6 +63,12 @@ type Mutation {
   """
   dropDatabase(input: DropObject!): Receipt!
   applySettings(input: ApplySettings!): Receipt!
+  """
+  Runs one SQL data or catalog change in autocommit mode. Requires DATA_WRITE, and
+  CATALOG_WRITE for tables, measurements and databases. Reuse the requestId only to
+  retry the same statement after an unknown outcome.
+  """
+  executeStatement(input: ExecuteStatement!): StatementReceipt!
   "Creates a bounded, read-only job. No DDL or data changes through this field."
   startQuery(input: StartQuery!): QueryJob!
   cancelQuery(id: ID!): QueryJob!
@@ -82,6 +88,8 @@ enum Permission {
   CATALOG_WRITE
   CATALOG_DROP
   DATA_READ
+  "Change rows with executeStatement."
+  DATA_WRITE
   CONFIG_READ
   CONFIG_WRITE
   QUERY_ADMIN
@@ -413,6 +421,23 @@ type Receipt {
   state: ReceiptState!
   resourceId: ID
   revision: UInt64
+  commitIndex: UInt64
+  issues: [Issue!]!
+}
+
+input ExecuteStatement {
+  requestId: ID!
+  databaseId: ID!
+  statement: String!
+  parameters: [Parameter!]! = []
+  "The server stops after 50 seconds even if more is requested."
+  timeoutMs: Int! = 10000
+}
+type StatementReceipt {
+  requestId: ID!
+  state: ReceiptState!
+  "PostgreSQL command tag, for example UPDATE 3. Null when a retry returns a stored outcome."
+  commandTag: String
   commitIndex: UInt64
   issues: [Issue!]!
 }

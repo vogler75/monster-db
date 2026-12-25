@@ -314,6 +314,26 @@ try {
     'mutation{createDatabase(input:{requestId:"no", name:"other"}){state}}'
   )
   assert.equal(noDdl.errors[0].extensions.code, "FORBIDDEN")
+  const edit = (user, requestId, statement) =>
+    gql(
+      a,
+      user,
+      "mutation($input:ExecuteStatement!){executeStatement(input:$input){state commandTag issues{code}}}",
+      { input: { requestId, databaseId: "db-lab", statement } }
+    )
+  const touch = "UPDATE documents SET payload = payload WHERE id = 'M7'"
+  assert.equal((await edit("ingest", "e1", touch)).data.executeStatement.commandTag, "UPDATE 1")
+  for (const [user, id, statement] of [
+    ["reader", "e2", touch],
+    ["second", "e3", touch],
+    ["ingest", "e4", "DROP TABLE documents"],
+    ["ingest", "e5", "CREATE TABLE denied (id INT PRIMARY KEY)"],
+    ["tenant", "e6", "CREATE DATABASE outside"],
+  ]) {
+    const denied = await edit(user, id, statement)
+    assert.equal(denied.errors?.[0].extensions.code, "FORBIDDEN", user + " " + statement)
+  }
+  console.info("PASS editor statements follow account roles and database grants")
   await leader.kill()
   const next = await lab.ready()
   assert.equal((await reader.query("SELECT COUNT(*) AS n FROM documents")).rows[0].n, "1")

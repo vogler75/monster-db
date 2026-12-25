@@ -28,7 +28,7 @@ On Linux or macOS, use `./target/release/monsterdb` and forward slashes. Choose 
 
 | Local endpoint | What to use |
 | --- | --- |
-| [Browser console](http://127.0.0.1:8089/ui/) | Browse tables, run read-only SQL and monitor the node |
+| [Browser console](http://127.0.0.1:8089/ui/) | Browse tables, run SQL and monitor the node |
 | `127.0.0.1:8087` | PostgreSQL clients, database `lab`, user `lab`, no password |
 | `http://127.0.0.1:8086` | Influx writes, InfluxQL and the supported Prometheus APIs |
 | `http://127.0.0.1:8089/graphql` | Manage schema, settings and queries through GraphQL |
@@ -61,7 +61,7 @@ Why four points? The last two lines report temperature and pressure for M7 at th
 
 ## Join readings to machines
 
-Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or another [supported PostgreSQL client](docs/compatibility.md). Use the client for table creation and inserts. The web SQL editor is read-only.
+Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or another [supported PostgreSQL client](docs/compatibility.md). Use the client for transactions and bulk inserts. The web SQL editor also runs single statements that create tables or change rows.
 
 ```sql
 CREATE TABLE machines (
