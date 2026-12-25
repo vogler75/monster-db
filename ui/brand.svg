@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 42" fill="none">
+  <title>MonsterDB</title>
+  <path fill="#66e5c4" d="M3 8a3 3 0 014-2.85l14 5.2 14-5.2A3 3 0 0139 8v19c0 3-2.1 5.7-5 6.5l-11 3a7 7 0 01-4 0l-11-3A6.8 6.8 0 013 27z"/>
+  <path fill="#0b2933" d="m9 14 12 4 12-4v8l-12 4-12-4z"/>
+  <path stroke="#0b2933" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="m10 28 11 3.5L32 28"/>
+  <circle cx="15" cy="20" r="2" fill="#ecfff9"/>
+  <circle cx="27" cy="20" r="2" fill="#ecfff9"/>
+</svg>

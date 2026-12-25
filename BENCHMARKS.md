@@ -1,0 +1,115 @@
+# MonsterDB benchmark results
+
+[Home](README.md) · [Test instructions](TESTING.md) · [Raw reports](tests/evidence/)
+
+Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.
+
+These synthetic, local results are useful for regression checks. Shared storage, short loopback paths, repeated values and warm operating-system caches affect timing and compression. A real network, separate hosts, persistent disks and production measurements require separate validation.
+
+## Time-series queries
+
+[The generator](api/bench-series.mjs) sent 1,000,000 points from 100 devices spanning 30 days, with two fields and 5% late data. SQL and InfluxQL outputs were checked against generated answers and a forced full scan before timing. The extra 100 rows in the join come from the machine table.
+
+Each latency triple gives p50 / p95 / p99 in milliseconds from 25 requests. The last column gives the median and range of the first call for each query shape across five process restarts. Queries ran in sequence after each restart, so later calls can reuse earlier reads. The OS page cache was left intact. With few samples the p99 is close to the observed maximum.
+
+| Query | Rows decoded | Full scan | Warm ms | During writes ms | After restart ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| sql-single | 334 | 1,000,000 | 7.66 / 9.34 / 9.67 | 7.92 / 8.91 / 9.53 | 11.20 (10.46–16.87) |
+| influx-single | 334 | 1,000,000 | 3.50 / 4.55 / 5.51 | 3.38 / 4.49 / 4.63 | 3.14 (2.92–4.56) |
+| sql-overview | 400 | 1,000,000 | 5.49 / 6.10 / 6.23 | 7.38 / 9.83 / 11.61 | 5.18 (4.45–6.71) |
+| influx-overview | 400 | 1,000,000 | 3.97 / 4.93 / 5.01 | 4.56 / 6.45 / 7.02 | 3.16 (2.87–4.18) |
+| sql-trend | 100,000 | 1,000,000 | 41.60 / 56.07 / 57.23 | 47.46 / 68.69 / 69.20 | 35.09 (33.86–39.04) |
+| influx-trend | 100,000 | 1,000,000 | 42.53 / 51.16 / 53.92 | 54.62 / 66.82 / 68.11 | 35.12 (34.34–48.81) |
+| sql-lookup | 1 | 100 | 1.98 / 2.25 / 2.34 | 3.65 / 4.79 / 5.59 | 2.81 (2.55–3.03) |
+| sql-join | 200 | 1,000,100 | 5.07 / 6.29 / 7.00 | 8.15 / 9.88 / 10.54 | 5.58 (5.22–6.61) |
+
+A single series covers one day with minute buckets. The overview reads the last point per device over 15 minutes. The trend computes hourly summaries over 30 days for ten devices. Background inserts use a separate table to keep the tested input stable. Their acknowledgment times for 100 points were 6.83 / 10.03 / 24.90 ms without readers and 7.64 / 10.38 / 12.00 ms during queries. The test accounted for 72,200 background points. Cluster restart time was 1,434.51 (1,370.68–1,573.46) ms.
+
+## Storage and write cost
+
+The initial ingest used 68,999,001 protocol bytes and 1,000-point requests. It reached 54,929 acknowledged points/s with 16.73 / 24.06 / 46.16 ms per request. This dataset uses a small repeating value set. The separate file experiment below includes more varied inputs.
+
+Values below are MiB after compaction. The log and manifest are live payloads inside the allocated redb file. Index payload approximates in-memory data without allocator overhead. It is rebuilt from the stored data. The sum of file lengths includes all files under each data directory.
+
+| Node | Parquet | Log | Metadata bytes | redb | Index payload | Directory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.52 | 2.67 | 5,589 | 22.75 | 92.63 | 23.27 |
+| 2 | 0.52 | 2.67 | 5,589 | 20.75 | 92.63 | 21.27 |
+| 3 | 0.52 | 2.67 | 5,589 | 20.75 | 92.63 | 21.27 |
+
+Total directory size was 65.81 MiB across replicas. Peaks use periodic samples approximately 200 ms apart and can miss brief spikes. CPU time sums the three processes. Process I/O counters include filesystem effects and are distinct from the server's own byte counters.
+
+| Phase | Elapsed s | CPU s | Peak RSS MiB | Peak disk MiB | Process writes MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Load | 19.34 | 29.22 | 1,099.30 | 66.10 | 475.14 |
+| Compact | 2.26 | 4.81 | 1,093.49 | 67.57 | 1.62 |
+
+Per-node application writes divided by input bytes were 1.29×, 1.29×, 1.29×. This counts appended log data and Parquet output. Parquet bytes written divided by final Parquet size were 2.19×, 2.19×, 2.18×.
+
+## JSONB
+
+[The document test](api/bench-json.mjs) writes documents with small and large extra fields. It compares tables with and without a stored temperature column. For the stored case it reads the same snapshot both ways, checks equal aggregates, verifies which column was decoded and repeats after restart. Read bytes measure requests to the Parquet reader. They exclude OS cache effects. The [JSONB report](tests/evidence/bench-json.json) contains every case.
+
+| Rows | Padding bytes | Stored | Read column | Parquet bytes | Rows/s written | Bytes read | Warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 128 | No | payload | 1,066,234 | 12,499 | 1,008,540 | 20.15 / 21.64 / 23.53 |
+| 10,000 | 128 | Yes | payload | 1,067,176 | 12,521 | 1,008,540 | 19.72 / 23.34 / 24.28 |
+| 10,000 | 128 | Yes | temp_c | 1,067,176 | 12,521 | 662 | 4.79 / 5.02 / 5.12 |
+| 3,000 | 4,096 | No | payload | 9,347,197 | 4,042 | 9,327,623 | 58.52 / 65.42 / 68.26 |
+| 3,000 | 4,096 | Yes | payload | 9,347,977 | 3,750 | 9,327,623 | 51.33 / 54.16 / 57.05 |
+| 3,000 | 4,096 | Yes | temp_c | 9,347,977 | 3,750 | 504 | 3.23 / 3.84 / 4.08 |
+
+## Acknowledgment and recovery
+
+[The write ledger](api/bench-ledger.mjs) exercises one outstanding request at a time in each throughput run. The point rate is the median and range of five repetitions. All modes require a durable majority. [Raw results](tests/evidence/bench-ledger.json) include the outcomes and failed attempts.
+
+| Batch | Requests | Points/s | Acknowledgment ms |
+| --- | ---: | ---: | ---: |
+| 1 | 250 | 134 (96–162) | 7.11 / 10.80 / 27.84 |
+| 100 | 250 | 13,436 (9,384–15,191) | 7.53 / 11.17 / 13.65 |
+| 1,000 | 250 | 64,063 (52,729–73,658) | 14.68 / 22.03 / 33.16 |
+
+Across five forced leader stops, the first acknowledged retry took 2,322.42 (2,303.73–2,337.96) ms. A new write succeeded after 2,333.55 (2,317.26–2,347.33) ms. The ledger contains 765 successful responses, 2 explicit rejections and 20 inconclusive attempts. Retrying uses the same request ID and payload. The test recorded 760 distinct successful requests. It checked 275,755 points on each of three nodes, including after a full restart, with zero missing acknowledged points. A repeated request after restart produced no extra commit. This exercises process failure on one machine. It cannot certify independent disk or power failure behavior.
+
+## Parquet encoding
+
+[The file benchmark](examples/parquet_bench.rs) uses seed 42. Each of five datasets contains one million points. The normal case uses 100 devices with 10,000 readings each. Short series use 10,000 devices. The sparse case has 32 measurement fields. Late writes put 5% of points in a separate delta. Every ordering, codec and group size has five runs. The first run verifies the keys and columns and repeat runs check identical output. The [200 measurements](tests/evidence/parquet-tuned.jsonl) include sort, write, CPU, RSS and read timings.
+
+The table reports median file size in MiB. The last column is the write time in milliseconds for device-first Zstandard with 16,384-row groups. The server uses this layout to preserve efficient series access and limit group size for narrow queries. The isolated file workload differs from the 30-day cluster data above.
+
+### Zstandard
+
+| Input | Device 16K | Time 16K | Device 128K | Time 128K | Write ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| regular | 2.11 | 2.20 | 2.01 | 2.01 | 832.61 (766.09–1,363.16) |
+| events | 3.15 | 3.78 | 3.05 | 3.68 | 1,028.16 (961.03–1,213.04) |
+| late | 2.22 | 2.28 | 2.11 | 2.10 | 845.29 (702.22–1,011.22) |
+| short | 2.23 | 3.50 | 2.05 | 2.87 | 562.17 (493.70–686.09) |
+| sparse | 2.55 | 4.00 | 2.16 | 2.51 | 2,200.70 (1,981.98–2,422.00) |
+
+### Snappy
+
+| Input | Device 16K | Time 16K | Device 128K | Time 128K |
+| --- | ---: | ---: | ---: | ---: |
+| regular | 2.54 | 2.53 | 2.34 | 2.30 |
+| events | 4.39 | 4.14 | 4.19 | 4.06 |
+| late | 2.78 | 2.66 | 2.56 | 2.43 |
+| short | 2.77 | 6.38 | 2.55 | 3.99 |
+| sparse | 2.98 | 4.74 | 2.45 | 3.02 |
+
+The early device-first layout repeated the live key in every row. It used 11,463,194 bytes for the regular dataset. Reconstructing live keys from tags and timestamps, using delta encoding for time and changing the column encodings reduced that to 2,214,257 bytes (80.7% smaller) with the same codec and group size. The earlier run predates this code and serves as a historical comparison.
+
+## Reproduce
+
+Run from the repository root with the [test prerequisites](TESTING.md#run-the-suites). The following PowerShell sequence builds the instrumented binary into its own target directory. The long file test produces 200 measurements. The three server workloads run sequentially. Run each with the host otherwise idle.
+
+~~~powershell
+cargo build --locked --release --features test-controls --bin monsterdb --example parquet_bench --target-dir target/measure
+$env:MONSTERDB_BIN = (Resolve-Path target/measure/release/monsterdb.exe).Path
+New-Item -ItemType Directory -Force -Path .local | Out-Null
+.\target\measure\release\examples\parquet_bench.exe > .local/parquet-tuned.jsonl
+node api/suite.mjs bench
+node api/report.mjs --preview
+~~~
+
+Use `node api/suite.mjs quick` for a smaller smoke test. Use `node api/report.mjs --check` to validate this document against the committed measurements. To replace the report and its four data files with a new full run, use `node api/report.mjs --capture` and review the changes. The individual request ledger remains in `.local`.

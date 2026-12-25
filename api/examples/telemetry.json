@@ -1,0 +1,25 @@
+{
+  "input": {
+    "requestId": "req-telemetry",
+    "databaseId": "db-lab",
+    "expectedCatalogRevision": "1",
+    "name": "telemetry",
+    "kind": "RELATIONAL",
+    "columns": [
+      { "name": "machine", "dataType": "TEXT", "nullable": false },
+      { "name": "recorded_at", "dataType": "TIMESTAMP_NS", "nullable": false },
+      { "name": "payload", "dataType": "JSONB", "nullable": false },
+      {
+        "name": "temp_c",
+        "dataType": "FLOAT64",
+        "generatedJson": {
+          "sourceColumn": "payload",
+          "path": "$.data.temperature",
+          "onEmpty": "NULL_VALUE",
+          "onError": "NULL_VALUE"
+        }
+      }
+    ],
+    "primaryKey": ["machine", "recorded_at"]
+  }
+}

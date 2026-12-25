@@ -1,0 +1,618 @@
+//! Deterministic state machine shared by SQL, Line Protocol and management.
+//! No wall clock, parsing of SQL, file I/O or generated expressions during apply.
+use crate::{
+    error::{Error, Result},
+    schema::{Key, Schema, View, validate_name},
+    storage::{Block, Segment, hex},
+    table::{Table, TableImage},
+    value::{self, Row, Value},
+};
+use imbl::OrdMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+pub const REQUEST_RETENTION: i64 = 86_400;
+pub const MAX_COMMAND: usize = 16 << 20;
+pub const MAX_MUTATIONS: usize = 100_000;
+
+#[derive(Debug, Clone)]
+pub struct Database {
+    pub name: String,
+    pub revision: u64,
+    pub tables: BTreeMap<String, Table>,
+    pub views: BTreeMap<String, View>,
+}
+impl Database {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            revision: 1,
+            tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+        }
+    }
+    pub fn id(&self) -> String {
+        format!("db-{}", self.name)
+    }
+    pub fn table(&self, name: &str) -> Result<&Table> {
+        self.tables.get(name).ok_or_else(|| Error::missing(name))
+    }
+    pub fn view(&self, name: &str) -> Result<(&View, &Table)> {
+        let v = self.views.get(name).ok_or_else(|| Error::missing(name))?;
+        Ok((v, self.table(&v.table)?))
+    }
+    pub fn check_view_tags(&self, table: &str, row: &Row) -> Result<()> {
+        for v in self.views.values().filter(|v| v.table == table) {
+            v.check_tags(row)?
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Settings {
+    pub revision: u64,
+    pub entries: BTreeMap<String, u64>,
+}
+impl Settings {
+    pub fn initial() -> Self {
+        Self {
+            revision: 1,
+            ..Default::default()
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Token {
+    pub key: String,
+    pub fingerprint: String,
+}
+impl Token {
+    pub fn new(user: &str, id: &str, body: &[u8]) -> Result<Self> {
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            return Err(Error::invalid("invalid request ID"));
+        }
+        Ok(Self {
+            key: format!("{}:{user}{id}", user.len()),
+            fingerprint: hex(&Sha256::digest(body)),
+        })
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Applied {
+    pub index: u64,
+    pub resource: Option<String>,
+    pub revision: Option<u64>,
+    pub affected: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Receipt {
+    pub fingerprint: String,
+    pub expires: i64,
+    pub outcome: Result<Applied>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Mutation {
+    pub key: Key,
+    pub row: Option<Arc<Row>>,
+}
+impl Mutation {
+    pub fn bytes(&self) -> usize {
+        self.key.bytes.len()
+            + 32
+            + self
+                .row
+                .as_ref()
+                .map_or(0, |r| r.iter().map(Value::bytes).sum())
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Change {
+    CreateDatabase,
+    Schema {
+        schema: Schema,
+        expected: Option<u64>,
+        guard_data: bool,
+    },
+    DropTable {
+        name: String,
+        id: String,
+        revision: u64,
+    },
+    CreateView(View),
+    DropView {
+        name: String,
+        id: String,
+        revision: u64,
+    },
+    Write {
+        table: String,
+        id: String,
+        revision: u64,
+        rows: Vec<Mutation>,
+    },
+    Configure {
+        node: u64,
+        expected: u64,
+        entries: BTreeMap<String, u64>,
+    },
+    /// Remember a rejected management operation for idempotent retries.
+    Reject(Error),
+    Bulk(crate::bulk::Import),
+}
+impl Change {
+    pub fn write(schema: &Schema, rows: Vec<Mutation>) -> Self {
+        Self::Write {
+            table: schema.name.clone(),
+            id: schema.id.clone(),
+            revision: schema.revision,
+            rows,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Command {
+    pub db: String,
+    pub base: u64,
+    pub catalog: Option<u64>,
+    pub changes: Vec<Change>,
+    pub token: Option<Token>,
+    pub issued: i64,
+}
+// Raft diagnostic output must never include user documents or retry tokens.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Command")
+            .field("base", &self.base)
+            .field("catalog", &self.catalog)
+            .field("change_count", &self.changes.len())
+            .finish_non_exhaustive()
+    }
+}
+impl Command {
+    pub fn new(db: &str, base: u64, changes: Vec<Change>) -> Self {
+        Self {
+            db: db.into(),
+            base,
+            catalog: None,
+            changes,
+            token: None,
+            issued: value::now(),
+        }
+    }
+    pub fn ddl(db: &Database, base: u64, change: Change) -> Self {
+        Self {
+            catalog: Some(db.revision),
+            ..Self::new(&db.name, base, vec![change])
+        }
+    }
+    pub fn check_size(&self) -> Result<usize> {
+        let mut count = 0;
+        let mut size = 0;
+        for c in &self.changes {
+            if let Change::Write { rows, .. } = c {
+                count += rows.len();
+                size += rows.iter().map(Mutation::bytes).sum::<usize>();
+            } else if let Change::Bulk(b) = c {
+                size += b.data.len() + 1024;
+            } else {
+                size += rmp_serde::to_vec(c).map_err(Error::internal)?.len()
+            }
+        }
+        if size > MAX_COMMAND || count > MAX_MUTATIONS {
+            return Err(Error::limit("commit too large"));
+        }
+        Ok(size)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub index: u64,
+    pub databases: BTreeMap<String, Database>,
+    pub receipts: crate::receipts::Ledger,
+    pub settings: BTreeMap<u64, Settings>,
+    pub pending_bytes: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DatabaseImage {
+    pub name: String,
+    pub revision: u64,
+    pub tables: Vec<TableImage>,
+    pub views: BTreeMap<String, View>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Image {
+    pub index: u64,
+    pub databases: Vec<DatabaseImage>,
+    pub receipts: OrdMap<String, Receipt>,
+    pub settings: BTreeMap<u64, Settings>,
+    #[serde(default)]
+    pub retry_pages: crate::receipts::Pages,
+}
+impl Image {
+    pub fn files(&self) -> impl Iterator<Item = &Segment> {
+        self.databases
+            .iter()
+            .flat_map(|d| &d.tables)
+            .flat_map(|t| t.parts.values())
+            .flatten()
+            .chain(
+                self.databases
+                    .iter()
+                    .flat_map(|d| &d.tables)
+                    .flat_map(|t| t.runs.iter().map(|r| &r.segment)),
+            )
+            .chain(&self.retry_pages.blocks)
+    }
+    pub fn load(&self, dir: &Path) -> Result<State> {
+        let mut state = State {
+            index: self.index,
+            receipts: crate::receipts::Ledger::load(
+                dir,
+                &self.receipts,
+                &self.retry_pages,
+                self.index,
+            )?,
+            settings: self.settings.clone(),
+            ..State::default()
+        };
+        for db in &self.databases {
+            let mut d = Database::new(&db.name);
+            d.views = db.views.clone();
+            d.revision = db.revision;
+            for t in &db.tables {
+                d.tables
+                    .insert(t.schema.name.clone(), Table::load(dir, t, self.index)?);
+            }
+            state.databases.insert(db.name.clone(), d);
+        }
+        Ok(state)
+    }
+}
+
+impl State {
+    pub fn initial(db: &str) -> Self {
+        let mut state = Self::default();
+        state.databases.insert(db.into(), Database::new(db));
+        state
+    }
+    pub fn database(&self, name: &str) -> Result<&Database> {
+        self.databases
+            .get(name)
+            .ok_or_else(|| Error::new("3D000", format!("unknown database {name}")))
+    }
+    pub fn table(&self, db: &str, name: &str) -> Result<&Table> {
+        self.database(db)?.table(name)
+    }
+    pub fn settings_for(&self, node: u64) -> Settings {
+        self.settings
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(Settings::initial)
+    }
+    pub fn setting(&self, node: u64, key: &str, default: u64) -> u64 {
+        [node, 0]
+            .into_iter()
+            .find_map(|n| self.settings.get(&n)?.entries.get(key).copied())
+            .unwrap_or(default)
+    }
+    pub fn receipt(&self, token: &Token, at: i64) -> Option<Result<Applied>> {
+        let stored = self.receipts.get(&token.key)?;
+        if at >= stored.expires {
+            return None;
+        }
+        Some(if stored.fingerprint == token.fingerprint {
+            stored.outcome.clone()
+        } else {
+            Err(Error::new(
+                "23505",
+                "request ID reused with different content",
+            ))
+        })
+    }
+    /// Even a rejected command advances the applied index. Only an entirely
+    /// valid batch replaces the old logical state.
+    pub fn apply(&mut self, cmd: &Command, index: u64) -> Result<Applied> {
+        if index <= self.index {
+            return Err(Error::internal("non-increasing log index"));
+        }
+        self.index = index;
+        self.receipts.advance(cmd.issued);
+        if let Some(t) = &cmd.token
+            && let Some(previous) = self.receipt(t, cmd.issued)
+        {
+            return previous;
+        }
+        let mut next = self.clone();
+        let result = next.execute(cmd);
+        if result.is_ok() {
+            *self = next
+        }
+        if let Some(t) = &cmd.token {
+            self.receipts.record(t, index, result.clone());
+        }
+        result
+    }
+    fn execute(&mut self, cmd: &Command) -> Result<Applied> {
+        if cmd.base >= self.index {
+            return Err(Error::conflict());
+        }
+        if let Some(v) = cmd.catalog
+            && self.database(&cmd.db)?.revision != v
+        {
+            return Err(Error::conflict());
+        }
+        let mut applied = Applied {
+            index: self.index,
+            ..Default::default()
+        };
+        let size = cmd.check_size()?;
+        if !matches!(&cmd.changes[..], [Change::Bulk(_)]) {
+            self.pending_bytes += size as u64;
+        }
+        for c in &cmd.changes {
+            if let Change::Reject(e) = c {
+                return Err(e.clone());
+            }
+            if matches!(c, Change::CreateDatabase) {
+                validate_name(&cmd.db)?;
+                if self.databases.contains_key(&cmd.db) {
+                    return Err(Error::new("42P04", "database already exists"));
+                }
+                let db = Database::new(&cmd.db);
+                applied.resource = Some(db.id());
+                applied.revision = Some(db.revision);
+                self.databases.insert(cmd.db.clone(), db);
+                continue;
+            }
+            if let Change::Configure {
+                node,
+                expected,
+                entries,
+            } = c
+            {
+                crate::settings::validate(*node, entries)?;
+                let cfg = self.settings.entry(*node).or_insert_with(Settings::initial);
+                if cfg.revision != *expected {
+                    return Err(Error::conflict());
+                }
+                cfg.entries.extend(entries.clone());
+                cfg.revision += 1;
+                applied.resource = Some(format!("settings-{node}"));
+                applied.revision = Some(cfg.revision);
+                continue;
+            }
+            let db = self
+                .databases
+                .get_mut(&cmd.db)
+                .ok_or_else(|| Error::new("3D000", "unknown database"))?;
+            match c {
+                Change::CreateDatabase | Change::Configure { .. } | Change::Reject(_) => {
+                    unreachable!()
+                }
+                Change::Bulk(b) => {
+                    let t = db.tables.get_mut(&b.table).ok_or_else(Error::conflict)?;
+                    if t.schema.id != b.id || t.schema.revision != b.revision {
+                        return Err(Error::conflict());
+                    }
+                    let mut meta = b.meta.clone();
+                    meta.version = self.index;
+                    applied.affected += t.attach(
+                        meta,
+                        b.block
+                            .clone()
+                            .ok_or_else(|| Error::internal("missing local segment"))?,
+                    )?;
+                    continue;
+                }
+                Change::Schema {
+                    schema,
+                    expected,
+                    guard_data,
+                } => {
+                    let mut s = schema.clone();
+                    s.validate()?;
+                    if let Some(old) = db.tables.get_mut(&s.name) {
+                        if expected.is_none() {
+                            return Err(Error::new("42P07", "table already exists"));
+                        }
+                        if Some(old.schema.revision) != *expected
+                            || old.schema.id != s.id
+                            || old.schema.revision + 1 != s.revision
+                            || *guard_data && old.last_write > cmd.base
+                        {
+                            return Err(Error::conflict());
+                        }
+                        if !s.columns.starts_with(&old.schema.columns)
+                            || old.schema.series != s.series
+                            || (!s.series && old.schema.primary != s.primary)
+                        {
+                            return Err(Error::unsupported(
+                                "only additive schema changes are supported",
+                            ));
+                        }
+                        if !old.runs.is_empty() {
+                            return Err(Error::unsupported("cannot alter bulk series schema"));
+                        }
+                        old.schema = Arc::new(s.clone());
+                    } else {
+                        if expected.is_some() {
+                            return Err(Error::conflict());
+                        }
+                        if s.series && db.views.contains_key(&s.name) {
+                            return Err(Error::new("42P07", "measurement already exists"));
+                        }
+                        db.tables.insert(s.name.clone(), Table::new(s.clone()));
+                    }
+                    if s.series {
+                        db.views.insert(s.name.clone(), View::native(&s));
+                    }
+                    applied.resource = Some(s.id);
+                    applied.revision = Some(s.revision);
+                }
+                Change::DropTable { name, id, revision } => {
+                    let t = db.table(name)?;
+                    if t.schema.id != *id || t.schema.revision != *revision {
+                        return Err(Error::conflict());
+                    }
+                    if db.views.values().any(|v| v.table == *name && v.read_only) {
+                        return Err(Error::new("2BP01", "drop dependent Influx views first"));
+                    }
+                    if t.schema.series {
+                        db.views.remove(name);
+                    }
+                    db.tables.remove(name);
+                    applied.resource = Some(id.clone());
+                }
+                Change::CreateView(v) => {
+                    if db.views.contains_key(&v.name) {
+                        return Err(Error::new("42P07", "measurement already exists"));
+                    }
+                    let t = db.table(&v.table)?;
+                    v.validate(&t.schema)?;
+                    if t.last_write > cmd.base {
+                        return Err(Error::conflict());
+                    }
+                    db.views.insert(v.name.clone(), v.clone());
+                    applied.resource = Some(v.id.clone());
+                    applied.revision = Some(v.revision);
+                }
+                Change::DropView { name, id, revision } => {
+                    let v = db.views.get(name).ok_or_else(|| Error::missing(name))?;
+                    if !v.read_only {
+                        return Err(Error::unsupported(
+                            "native measurement belongs to its table",
+                        ));
+                    }
+                    if v.id != *id || v.revision != *revision {
+                        return Err(Error::conflict());
+                    }
+                    db.views.remove(name);
+                    applied.resource = Some(id.clone());
+                }
+                Change::Write {
+                    table,
+                    id,
+                    revision,
+                    rows,
+                } => {
+                    let t = db.tables.get_mut(table).ok_or_else(Error::conflict)?;
+                    if t.schema.id != *id || t.schema.revision != *revision {
+                        return Err(Error::conflict());
+                    }
+                    for m in rows {
+                        if t.sealed(&m.key) {
+                            return Err(Error::unsupported("overlapping write to sealed history"));
+                        }
+                        if t.version(&m.key) > cmd.base {
+                            return Err(Error::conflict());
+                        }
+                        if let Some(row) = &m.row {
+                            if row.len() != t.schema.columns.len() || t.schema.key(row)? != m.key {
+                                return Err(Error::internal("invalid materialized key"));
+                            }
+                            for (c, v) in t.schema.columns.iter().zip(row.iter()) {
+                                c.check(v)?
+                            }
+                            for v in db.views.values().filter(|v| v.table == *table) {
+                                v.check_tags(row)?
+                            }
+                        }
+                        t.put(&m.key, m.row.clone(), self.index);
+                        applied.affected += 1;
+                    }
+                    continue;
+                }
+            }
+            db.revision += 1;
+        }
+        Ok(applied)
+    }
+    pub fn files(&self) -> impl Iterator<Item = &Arc<Block>> {
+        self.databases
+            .values()
+            .flat_map(|db| db.tables.values())
+            .flat_map(Table::files)
+            .chain(self.receipts.files())
+    }
+    pub fn checkpoint(&self, dir: &Path, compact: bool) -> Result<(Self, Image)> {
+        self.checkpoint_with_workers(dir, compact, 1)
+    }
+    pub fn checkpoint_with_workers(
+        &self,
+        dir: &Path,
+        compact: bool,
+        workers: usize,
+    ) -> Result<(Self, Image)> {
+        use rayon::prelude::*;
+        let mut persisted = self.clone();
+        let tables = persisted
+            .databases
+            .values_mut()
+            .flat_map(|d| d.tables.values_mut())
+            .collect::<Vec<_>>();
+        let flush = |t: &mut Table| -> Result<()> {
+            *t = t.checkpoint(dir, compact)?;
+            Ok(())
+        };
+        if tables.len() > 1 && workers > 1 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers.min(tables.len()))
+                .build()
+                .map_err(Error::internal)?;
+            pool.install(|| tables.into_par_iter().try_for_each(flush))?;
+        } else {
+            tables.into_iter().try_for_each(flush)?;
+        }
+        persisted.pending_bytes = 0;
+        let (receipts, retry_pages) = persisted.receipts.checkpoint(dir)?;
+        let image = Image {
+            index: self.index,
+            receipts,
+            retry_pages,
+            settings: self.settings.clone(),
+            databases: persisted
+                .databases
+                .values()
+                .map(|db| DatabaseImage {
+                    name: db.name.clone(),
+                    revision: db.revision,
+                    views: db.views.clone(),
+                    tables: db.tables.values().map(Table::image).collect(),
+                })
+                .collect(),
+        };
+        Ok((persisted, image))
+    }
+    pub fn adopt(&mut self, persisted: &Self, flushed: u64) {
+        self.receipts.adopt(&persisted.receipts, persisted.index);
+        for (name, db) in &mut self.databases {
+            if let Some(old) = persisted.databases.get(name) {
+                for (n, t) in &mut db.tables {
+                    if let Some(p) = old.tables.get(n) {
+                        t.adopt(p, persisted.index)
+                    }
+                }
+            }
+        }
+        self.pending_bytes = self.pending_bytes.saturating_sub(flushed);
+    }
+    /// Compare logical states at one barrier independent of file layout.
+    pub fn fingerprint(&self) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(rmp_serde::to_vec(&(self.index, &self.settings)).map_err(Error::internal)?);
+        self.receipts.hash_into(&mut hash)?;
+        for db in self.databases.values() {
+            hash.update(
+                rmp_serde::to_vec(&(&db.name, db.revision, &db.views)).map_err(Error::internal)?,
+            );
+            for t in db.tables.values() {
+                t.hash_into(&mut hash)?;
+            }
+        }
+        Ok(hex(&hash.finalize()))
+    }
+}

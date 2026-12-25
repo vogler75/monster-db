@@ -1,0 +1,308 @@
+use super::{
+    Error, Identity, J, Result, State, database, items, json, pagination, str_field, uint,
+};
+use crate::{
+    engine::{Change, Command, Database},
+    schema::{Column, Mapping, Projection, Role, Schema, View},
+    sql::ddl,
+    table::Table,
+    value::Kind,
+};
+
+fn col(s: &Schema, i: usize) -> J {
+    let c = &s.columns[i];
+    let role = match c.role {
+        Role::Attribute => "ATTRIBUTE",
+        Role::Time => "TIME",
+        Role::Tag => "TAG",
+        Role::Field => "FIELD",
+    };
+    let policy = |b: bool| if b { "ERROR" } else { "NULL_VALUE" };
+    json!({"id":s.column_id(i),"name":c.name,"role":role,"dataType":c.kind.api(),"nullable":c.nullable,
+        "generatedJson":c.generated.as_ref().map(|p|json!({
+            "sourceColumnId":s.column_id(p.source),"path":p.path,"onEmpty":policy(p.error_on_empty),"onError":policy(p.error_on_error)
+        }))
+    })
+}
+fn table(db: &Database, t: &Table) -> J {
+    let s = &t.schema;
+    let archived = crate::archive::mounted(db).filter(|a| a.catalog.schema.id == s.id);
+    let primary = s
+        .primary
+        .iter()
+        .map(|&i| s.column_id(i))
+        .collect::<Vec<_>>();
+    let mut result = json!({
+        "id":s.id,"databaseId":db.id(),"name":s.name,"kind":if s.series{"TIME_SERIES"}else{"RELATIONAL"},
+        "revision":s.revision.to_string(),"primaryKey":primary,
+        "columns":(0..s.columns.len()).map(|i|col(s,i)).collect::<Vec<_>>(),
+        "indexes":[{"name":format!("{}_{}",s.name,if s.series{"series_time"}else{"pkey"}),
+            "kind":if s.series{"SERIES_TIME"}else{"PRIMARY_KEY"},"columnIds":primary,"state":"READY"}],
+        "estimatedRows":t.rows.to_string(),"parquetBytes":t.bytes().to_string(),"partitionCount":t.partitions().to_string(),
+    });
+    if let Some(a) = archived {
+        result["indexes"] = json!([]);
+        result["parquetBytes"] = json!(a.bytes.to_string());
+        result["partitionCount"] = json!(a.files.to_string());
+    }
+    result
+}
+fn view(db: &Database, v: &View) -> Result<J> {
+    let s = &db.table(&v.table)?.schema;
+    let map = |m: &Mapping| json!({"columnId":s.column_id(m.idx),"alias":m.alias});
+    Ok(json!({
+        "id":v.id,"revision":v.revision.to_string(),"tableId":s.id,"databaseId":db.id(),"measurement":v.name,
+        "retentionPolicy":"autogen","readOnly":v.read_only,"timeColumnId":s.column_id(v.time),
+        "tags":v.tags.iter().map(map).collect::<Vec<_>>(),"fields":v.fields.iter().map(map).collect::<Vec<_>>()
+    }))
+}
+fn find_table<'a>(s: &'a State, id: &Identity, raw: &str) -> Result<(&'a Database, &'a Table)> {
+    s.databases
+        .values()
+        .filter(|d| id.visible(&d.name))
+        .find_map(|d| {
+            d.tables
+                .values()
+                .chain(crate::archive::mounted(d).map(|a| &a.catalog))
+                .find(|t| t.schema.id == raw)
+                .map(|t| (d, t))
+        })
+        .ok_or_else(|| Error::missing(raw))
+}
+pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
+    if !id.can_read() {
+        return Err(Error::forbidden());
+    }
+    match op {
+        "databases" => {
+            let list=s.databases.values().filter(|d|id.visible(&d.name)).map(|d|json!({
+                "id":d.id(),"name":d.name,"catalogRevision":d.revision.to_string(),"defaultRetentionPolicy":"autogen"
+            })).collect::<Vec<_>>();
+            pagination::list(id, &format!("databases/{}", list.len()), args, list)
+        }
+        "table" => {
+            Ok(find_table(s, id, str_field(args, "id")?).map_or(J::Null, |(d, t)| table(d, t)))
+        }
+        "tables" | "influxViews" => {
+            let d = database(s, id, str_field(args, "databaseId")?)?;
+            let scope = format!("{op}/{}/{}", d.id(), d.revision);
+            let len = if op == "tables" {
+                d.tables.len() + usize::from(crate::archive::mounted(d).is_some())
+            } else {
+                d.views.len()
+            };
+            let (r, info) = pagination::page(id, &scope, len, args, None)?;
+            let list = if op == "tables" {
+                d.tables
+                    .values()
+                    .chain(crate::archive::mounted(d).map(|a| &a.catalog))
+                    .skip(r.start)
+                    .take(r.len())
+                    .map(|t| table(d, t))
+                    .collect::<Vec<_>>()
+            } else {
+                d.views
+                    .values()
+                    .skip(r.start)
+                    .take(r.len())
+                    .map(|v| view(d, v))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            Ok(json!({"items":list,"pageInfo":info}))
+        }
+        _ => Err(Error::unsupported("unknown catalog query")),
+    }
+}
+fn column(spec: &J, names: &[&str]) -> Result<Column> {
+    let role = match spec["role"].as_str().unwrap_or("ATTRIBUTE") {
+        "ATTRIBUTE" => Role::Attribute,
+        "TIME" => Role::Time,
+        "TAG" => Role::Tag,
+        "FIELD" => Role::Field,
+        _ => return Err(Error::invalid("invalid column role")),
+    };
+    let mut c = Column::new(
+        str_field(spec, "name")?,
+        Kind::from_name(str_field(spec, "dataType")?)?,
+        role,
+    );
+    c.nullable = spec["nullable"].as_bool().unwrap_or(true);
+    let g = &spec["generatedJson"];
+    if !g.is_null() {
+        let src = str_field(g, "sourceColumn")?;
+        c.generated = Some(Projection {
+            source: names
+                .iter()
+                .position(|&n| n == src)
+                .ok_or_else(|| Error::column(src))?,
+            path: str_field(g, "path")?.to_owned(),
+            error_on_empty: g["onEmpty"] == "ERROR",
+            error_on_error: g["onError"] == "ERROR",
+        });
+    }
+    Ok(c)
+}
+fn make_schema(input: &J) -> Result<Schema> {
+    let series = str_field(input, "kind")? == "TIME_SERIES";
+    let specs = items(input, "columns")?;
+    let names = specs
+        .iter()
+        .map(|v| str_field(v, "name"))
+        .collect::<Result<Vec<_>>>()?;
+    let cols = specs
+        .iter()
+        .map(|v| column(v, &names))
+        .collect::<Result<Vec<_>>>()?;
+    let pk = items(input, "primaryKey")?
+        .iter()
+        .map(|v| {
+            let name = v
+                .as_str()
+                .ok_or_else(|| Error::invalid("expected primary key name"))?;
+            let i = names
+                .iter()
+                .position(|&n| n == name)
+                .ok_or_else(|| Error::column(name))?;
+            if cols[i].nullable {
+                return Err(Error::invalid("primary keys must be non-null"));
+            }
+            Ok(i)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if series && !pk.is_empty() {
+        return Err(Error::invalid(
+            "time-series keys are derived from tags and time",
+        ));
+    }
+    Schema::new(str_field(input, "name")?, series, cols, pk)
+}
+fn confirm(input: &J, name: &str, rev: u64) -> Result<()> {
+    if uint(input, "expectedRevision")? != rev {
+        return Err(Error::conflict());
+    }
+    if str_field(input, "confirmName")? != name {
+        return Err(Error::invalid("name confirmation does not match"));
+    }
+    Ok(())
+}
+pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<Command> {
+    if !id.admin() {
+        return Err(Error::forbidden());
+    }
+    match op {
+        "createDatabase" => {
+            let name = str_field(input, "name")?;
+            if !id.visible(name) {
+                return Err(Error::forbidden());
+            }
+            Ok(Command::new(name, s.index, vec![Change::CreateDatabase]))
+        }
+        "createTable" => {
+            let db = database(s, id, str_field(input, "databaseId")?)?;
+            if db.revision != uint(input, "expectedCatalogRevision")? {
+                return Err(Error::conflict());
+            }
+            ddl::create(s, &db.name, make_schema(input)?)
+        }
+        "addColumn" | "createInfluxView" => {
+            let (db, t) = find_table(s, id, str_field(input, "tableId")?)?;
+            let sc = &t.schema;
+            if sc.revision != uint(input, "expectedTableRevision")? {
+                return Err(Error::conflict());
+            }
+            if op == "addColumn" {
+                let names = sc
+                    .columns
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>();
+                return ddl::add_column(s, &db.name, &sc.name, column(&input["column"], &names)?);
+            }
+            if input["retentionPolicy"]
+                .as_str()
+                .is_some_and(|s| s != "autogen")
+            {
+                return Err(Error::invalid("unknown retention policy"));
+            }
+            let map = |key| {
+                items(input, key)?
+                    .iter()
+                    .map(|m| {
+                        Ok(Mapping {
+                            idx: sc.index_id(str_field(m, "columnId")?)?,
+                            alias: str_field(m, "alias")?.into(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
+            ddl::create_view(
+                s,
+                &db.name,
+                View {
+                    id: format!("view-{}", uuid::Uuid::new_v4().simple()),
+                    revision: 1,
+                    table: sc.name.clone(),
+                    name: str_field(input, "measurement")?.into(),
+                    time: sc.index_id(str_field(input, "timeColumnId")?)?,
+                    tags: map("tags")?,
+                    fields: map("fields")?,
+                    read_only: true,
+                },
+            )
+        }
+        "dropTable" => {
+            let (db, t) = find_table(s, id, str_field(input, "id")?)?;
+            confirm(input, &t.schema.name, t.schema.revision)?;
+            ddl::drop_table(s, &db.name, &t.schema.name)
+        }
+        "dropInfluxView" => {
+            let raw = str_field(input, "id")?;
+            let (d, v) = s
+                .databases
+                .values()
+                .filter(|d| id.visible(&d.name))
+                .find_map(|d| d.views.values().find(|v| v.id == raw).map(|v| (d, v)))
+                .ok_or_else(|| Error::missing(raw))?;
+            confirm(input, &v.name, v.revision)?;
+            ddl::drop_view(s, &d.name, &v.name)
+        }
+        _ => Err(Error::unsupported("unknown catalog command")),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Access;
+    #[test]
+    fn contract_examples() -> Result<()> {
+        for spec in [
+            include_str!("../../api/examples/telemetry.json"),
+            include_str!("../../api/examples/series.json"),
+        ] {
+            let v: J = serde_json::from_str(spec).unwrap();
+            let id = Identity {
+                id: "lab".into(),
+                role: Access::Admin,
+                databases: vec![],
+            };
+            let mut s = State::initial("lab");
+            let input = &v["input"];
+            let cmd = command(&s, &id, "createTable", input)?;
+            let info = s.apply(&cmd, 1)?;
+            let entry = query(&s, &id, "table", &json!({"id":info.resource}))?;
+            assert_eq!(entry["name"], input["name"]);
+            assert_eq!(entry["columns"][3]["dataType"], "FLOAT64");
+            if entry["kind"] == "RELATIONAL" {
+                assert_eq!(
+                    entry["columns"][3]["generatedJson"]["sourceColumnId"],
+                    entry["columns"][2]["id"]
+                )
+            }
+            assert_eq!(
+                command(&s, &id, "createTable", input).unwrap_err().code,
+                "40001"
+            );
+        }
+        Ok(())
+    }
+}

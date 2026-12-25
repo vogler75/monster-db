@@ -1,0 +1,129 @@
+//! Credentials for the secure profile are high-entropy generated access tokens.
+//! Local test mode is constrained to loopback. LAN readers have one database and no writes.
+use crate::{
+    config::{Access, Config},
+    error::{Error, Result},
+    storage::hex,
+};
+use axum::http::{HeaderMap, header::AUTHORIZATION};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: String,
+    pub role: Access,
+    pub databases: Vec<String>,
+}
+impl Identity {
+    pub fn lan_reader(cfg: &Config) -> Result<Self> {
+        let lan = cfg.lan_reader.as_ref().ok_or_else(Error::forbidden)?;
+        Ok(Self {
+            id: cfg.database.clone(),
+            role: Access::Reader,
+            databases: vec![lan.database.clone()],
+        })
+    }
+    pub fn admin(&self) -> bool {
+        self.role == Access::Admin
+    }
+    pub fn cluster_admin(&self) -> bool {
+        self.admin() && self.databases.is_empty()
+    }
+    pub fn can_write(&self) -> bool {
+        matches!(self.role, Access::Writer | Access::Admin)
+    }
+    pub fn can_read(&self) -> bool {
+        self.role != Access::Monitor
+    }
+    pub fn visible(&self, db: &str) -> bool {
+        self.databases.iter().any(|d| d == db) || self.cluster_admin()
+    }
+    pub fn check(&self, db: &str) -> Result<()> {
+        if self.can_read() && self.visible(db) {
+            Ok(())
+        } else {
+            Err(Error::forbidden())
+        }
+    }
+    pub fn permissions(&self) -> Vec<&'static str> {
+        let mut p = vec!["MONITOR"];
+        if self.can_read() {
+            p.extend(["CATALOG_READ", "DATA_READ"])
+        }
+        if self.admin() {
+            p.extend(["CATALOG_WRITE", "CATALOG_DROP", "QUERY_ADMIN"])
+        }
+        if self.cluster_admin() {
+            p.extend(["CONFIG_READ", "CONFIG_WRITE"])
+        }
+        p
+    }
+}
+pub fn token_hash(token: &[u8]) -> String {
+    hex(&Sha256::digest(token))
+}
+pub fn generate() -> (String, String) {
+    let token = format!(
+        "mdb_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let hash = token_hash(token.as_bytes());
+    (token, hash)
+}
+pub fn login(cfg: &Config, user: Option<&str>, secret: &[u8]) -> Result<Identity> {
+    let denied = || Error::new("28000", "invalid credentials");
+    if cfg.local() {
+        if user.is_some_and(|s| s != cfg.database) {
+            return Err(denied());
+        }
+        return Ok(Identity {
+            id: cfg.database.clone(),
+            role: Access::Admin,
+            databases: vec![],
+        });
+    }
+    if secret.len() < 32 || secret.len() > 1024 {
+        return Err(denied());
+    }
+    let actual = token_hash(secret);
+    let account = cfg
+        .accounts
+        .iter()
+        .find(|a| {
+            bool::from(actual.as_bytes().ct_eq(a.token_hash.as_bytes()))
+                && user.is_none_or(|u| u == a.id)
+        })
+        .ok_or_else(denied)?;
+    Ok(Identity {
+        id: account.id.clone(),
+        role: account.role.clone(),
+        databases: account.databases.clone(),
+    })
+}
+pub fn authenticate(cfg: &Config, h: &HeaderMap) -> Result<Identity> {
+    if cfg.local() {
+        return login(cfg, None, &[]);
+    }
+    let unauthorized = || Error::new("28000", "authentication required");
+    let header = h
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(unauthorized)?;
+    let (scheme, credential) = header.split_once(' ').ok_or_else(unauthorized)?;
+    if scheme.eq_ignore_ascii_case("Bearer") || scheme.eq_ignore_ascii_case("Token") {
+        return login(cfg, None, credential.as_bytes());
+    }
+    if scheme.eq_ignore_ascii_case("Basic") {
+        let bytes = STANDARD.decode(credential).map_err(|_| unauthorized())?;
+        let (user, secret) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.split_once(':'))
+            .ok_or_else(unauthorized)?;
+        return login(cfg, Some(user), secret.as_bytes());
+    }
+    Err(unauthorized())
+}

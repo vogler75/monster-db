@@ -1,0 +1,132 @@
+![MonsterDB — SQL, JSON and time series](docs/monsterdb.svg)
+
+# MonsterDB
+
+**Write sensor readings with Influx Line Protocol. Join them to machine records with SQL. Plot them in Grafana.** All three use the same stored points.
+
+MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
+
+[Quick start](#start-a-local-database) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
+
+## Start a local database
+
+**Version 0.1.1** · Rust 1.95+ · Native compiler toolchain · CMake
+
+If you have the Windows ZIP, follow the [packaged quick start](START-HERE.md). To build from source, run these commands from the repository root in PowerShell. The console is embedded in the binary.
+
+```powershell
+cargo build --locked --release
+.\target\release\monsterdb.exe init --dir monsterdb-local
+.\target\release\monsterdb.exe serve --config .\monsterdb-local\node.json --bootstrap
+```
+
+On Linux or macOS, use `./target/release/monsterdb` and forward slashes. Choose an unused directory for `init`. **Use `--bootstrap` only once.** Stop with Ctrl+C and restart with the same `serve` command, omitting `--bootstrap`.
+
+| Local endpoint | What to use |
+| --- | --- |
+| [Browser console](http://127.0.0.1:8089/ui/) | Browse tables, run read-only SQL and monitor the node |
+| `127.0.0.1:8087` | PostgreSQL clients, database `lab`, user `lab`, no password |
+| `http://127.0.0.1:8086` | Influx writes, InfluxQL and the supported Prometheus APIs |
+| `http://127.0.0.1:8089/graphql` | Manage schema, settings and queries through GraphQL |
+
+The default lab binds to loopback. See [Operations](OPERATIONS.md) for authenticated TLS deployments.
+
+### Five writes, four points
+
+From a second PowerShell terminal in the repository root, send the [five-line fixture](tests/cluster/fixtures/readings.lp).
+
+```powershell
+Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8086/write?db=lab&precision=s' -InFile tests/cluster/fixtures/readings.lp -ContentType 'text/plain'
+```
+
+Open the [SQL editor](http://127.0.0.1:8089/ui/#query) and run this query.
+
+```sql
+SELECT machine, count(*) AS points, avg(temperature) AS mean_c
+FROM readings
+GROUP BY machine
+ORDER BY machine;
+```
+
+| machine | points | mean_c |
+| --- | ---: | ---: |
+| M7 | 3 | 22 |
+| M8 | 1 | 30 |
+
+Why four points? The last two lines report temperature and pressure for M7 at the same instant. MonsterDB identifies a point by its measurement, complete tag set and timestamp. The pressure write adds a field and preserves the temperature.
+
+## Join readings to machines
+
+Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or another [supported PostgreSQL client](COMPATIBILITY.md). Use the client for table creation and inserts. The web SQL editor is read-only.
+
+```sql
+CREATE TABLE machines (
+    machine TEXT PRIMARY KEY,
+    site TEXT NOT NULL,
+    properties JSONB
+);
+
+INSERT INTO machines VALUES
+    ('M7', 'Hall A', '{"model":"Press"}'),
+    ('M8', 'Hall B', '{"model":"Pump"}');
+
+SELECT m.site, m.properties->>'model' AS model,
+       avg(r.temperature) AS mean_c
+FROM machines AS m
+JOIN readings AS r ON r.machine = m.machine
+GROUP BY m.site, m.properties->>'model'
+ORDER BY m.site;
+```
+
+The result ties the **22 °C** average to the press in Hall A and **30 °C** to the pump in Hall B. This join uses each machine’s current site. If machines move and you need their location at measurement time, keep a location history.
+
+## Plot the same points in Grafana
+
+1. Add Grafana’s built-in **InfluxDB** data source, select **InfluxQL**, and use database `lab`. For Grafana running directly on the same host, set the URL to `http://127.0.0.1:8086`.
+2. Import the [example dashboard](tests/grafana/machines.json) and select the data source.
+3. Set the time range to **January 1, 2025, 00:00–00:02 UTC**. The fixture uses fixed timestamps, so a relative range such as “last hour” will appear empty.
+
+To check the InfluxQL endpoint directly, run this in PowerShell.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='lab'; q='SELECT mean(temperature) FROM readings GROUP BY machine'} | ConvertTo-Json -Depth 10
+```
+
+## Under the hood
+
+| Component | Role |
+| --- | --- |
+| **Apache Arrow + DataFusion** | Execute SQL over a consistent view of recent writes and Parquet segments. |
+| **Parquet + Zstandard** | Store compressed columns. Time bounds and tag filters help skip unrelated data. |
+| **OpenRaft** | Order committed changes and recover returning voters through log replay or snapshots. |
+| **GraphQL + embedded console** | Inspect replication, create tables, change settings and page through results. |
+
+Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [SCADA import guide](SCADA.md) describes a separate bulk path for large Parquet exports. Imported historical ranges are sealed against overlapping writes.
+
+## Test a failover
+
+Standalone mode keeps one copy. In a three-voter cluster, a write needs durable acknowledgment from two voters. Each node stores a full copy, so plan for the whole dataset on every node.
+
+After building the release binary, run the [cluster harness](tests/cluster/README.md) from the repository root. This example uses a fresh lab on a separate port range.
+
+```powershell
+cargo run --locked --manifest-path tests/cluster/Cargo.toml -- init .local/lab-check 18200
+cargo run --locked --manifest-path tests/cluster/Cargo.toml -- check .local/lab-check .\target\release\monsterdb.exe --prometheus
+```
+
+Three processes on one computer exercise elections and recovery. They share the same hardware failure risks. Test power loss, storage failures and representative workloads on independent machines before production use.
+
+## Documentation
+
+| I want to… | Read |
+| --- | --- |
+| Check SQL, driver, InfluxQL and PromQL support | [Compatibility](COMPATIBILITY.md) |
+| Work with JSON, JSONB and generated columns | [JSON and SQL](JSON_SQL.md) |
+| Import historical measurements | [SCADA import](SCADA.md) |
+| Automate the console or explore the API | [Management](MANAGEMENT.md) · [API files](api/) |
+| Operate, back up or restore a cluster | [Operations](OPERATIONS.md) |
+| Understand storage, indexing and consensus | [Architecture](ARCHITECTURE.md) · [Design goals](DESIGN.md) |
+| Reproduce tests and performance measurements | [Testing](TESTING.md) · [Benchmarks](BENCHMARKS.md) |
+| Explore implementation choices and dependencies | [Source guide](SOURCES.md) |
+
+For a first development check, run `cargo test --locked --lib`. The [test plan](TESTING.md) covers protocol clients, crash recovery, Grafana and cluster behavior.

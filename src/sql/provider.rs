@@ -1,0 +1,246 @@
+//! DataFusion provider over one pinned read view. Each reader has a bounded
+//! channel and materializes only requested columns from the winning versions.
+use crate::{
+    columnar::{array, arrow_field},
+    error::Error,
+    schema::Role,
+    table::{Filter, Table},
+    value::{Kind, Value},
+};
+use datafusion::{
+    arrow::{
+        array::{RecordBatch, RecordBatchOptions},
+        datatypes::{Schema, SchemaRef},
+    },
+    catalog::{Session, TableProvider},
+    common::{DataFusionError, Result, ScalarValue},
+    execution::TaskContext,
+    logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType},
+    physical_plan::{
+        ExecutionPlan, SendableRecordBatchStream,
+        stream::RecordBatchReceiverStream,
+        streaming::{PartitionStream, StreamingTableExec},
+    },
+};
+use std::sync::Arc;
+
+fn string_literal(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(v))
+            | ScalarValue::LargeUtf8(Some(v))
+            | ScalarValue::Utf8View(Some(v)),
+            _,
+        ) => Some(v),
+        _ => None,
+    }
+}
+/// An exact case-sensitive match over Unicode scalar values. Unsupported
+/// forms (collation, escapes, expressions) always retain the normal scan.
+fn pattern(e: &Expr) -> Option<(&str, regex::Regex)> {
+    let (column, expression) = match e {
+        Expr::Like(l) if l.escape_char.is_none() && !l.negated && !l.case_insensitive => {
+            let pat = string_literal(&l.pattern)?;
+            if pat.contains('\\') || pat.len() > 4096 {
+                return None;
+            }
+            let expr = regex::escape(pat).replace('%', ".*").replace('_', ".");
+            (&*l.expr, expr)
+        }
+        Expr::InList(l) if !l.negated && l.list.len() <= 1024 => {
+            let values = l
+                .list
+                .iter()
+                .map(|e| string_literal(e).map(regex::escape))
+                .collect::<Option<Vec<_>>>()?;
+            (&*l.expr, values.join("|"))
+        }
+        _ => return None,
+    };
+    let Expr::Column(c) = column else { return None };
+    let re = regex::RegexBuilder::new(&format!(r"\A(?:{expression})\z"))
+        .dot_matches_new_line(true)
+        .size_limit(1 << 20)
+        .build()
+        .ok()?;
+    Some((&c.name, re))
+}
+
+#[derive(Debug)]
+pub struct Source {
+    table: Table,
+    schema: SchemaRef,
+}
+impl Source {
+    pub fn new(t: &Table) -> Self {
+        Self {
+            table: t.clone(),
+            schema: Arc::new(Schema::new(
+                t.schema
+                    .columns
+                    .iter()
+                    .map(|c| arrow_field(c, false))
+                    .collect::<Vec<_>>(),
+            )),
+        }
+    }
+    fn filter(&self, filters: &[Expr]) -> Filter {
+        let schema = &self.table.schema;
+        let mut f = Filter::default();
+        let mut key = vec![Value::Null; schema.columns.len()];
+        for filter in filters {
+            if schema.series
+                && let Some((name, re)) = pattern(filter)
+                && let Ok(i) = schema.idx(name)
+                && schema.columns[i].role == Role::Tag
+            {
+                f.patterns.push((i, re, true));
+                continue;
+            }
+            let Expr::BinaryExpr(e) = filter else {
+                continue;
+            };
+            let (Expr::Column(c), Expr::Literal(v, _)) = (e.left.as_ref(), e.right.as_ref()) else {
+                continue;
+            };
+            let Ok(i) = schema.idx(&c.name) else { continue };
+            let col = &schema.columns[i];
+            let literal = match v {
+                ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s))
+                    if col.kind == Kind::Text =>
+                {
+                    Value::Text(s.clone())
+                }
+                ScalarValue::Int64(Some(n)) if col.kind == Kind::I64 => Value::Int(*n),
+                ScalarValue::Int32(Some(n)) if col.kind == Kind::I32 => Value::Int(*n as i64),
+                ScalarValue::UInt64(Some(n)) if col.kind == Kind::U64 => Value::Uint(*n),
+                ScalarValue::TimestampNanosecond(Some(n), _) if col.kind == Kind::Time => {
+                    Value::Time(*n)
+                }
+                _ => continue,
+            };
+            if col.role == Role::Time
+                && let Value::Time(t) = literal
+            {
+                match e.op {
+                    Operator::Gt => f.start = f.start.max(t.saturating_add(1)),
+                    Operator::GtEq => f.start = f.start.max(t),
+                    Operator::Lt => f.end = f.end.min(t.saturating_sub(1)),
+                    Operator::LtEq => f.end = f.end.min(t),
+                    Operator::Eq => {
+                        f.start = f.start.max(t);
+                        f.end = f.end.min(t);
+                    }
+                    _ => (),
+                }
+            }
+            if e.op == Operator::Eq {
+                if col.role == Role::Tag
+                    && let Value::Text(s) = &literal
+                {
+                    f.tags.insert(i, s.clone());
+                }
+                key[i] = literal;
+            }
+        }
+        if schema.primary.iter().all(|&i| key[i] != Value::Null) {
+            f.key = schema.key(&key).ok()
+        }
+        f
+    }
+}
+#[async_trait::async_trait]
+impl TableProvider for Source {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+    async fn scan(
+        &self,
+        _: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let cols = projection
+            .map(<[usize]>::to_vec)
+            .unwrap_or_else(|| self.table.columns());
+        let schema = Arc::new(self.schema.project(&cols)?);
+        let part = ReadPartition {
+            table: self.table.clone(),
+            cols,
+            schema: schema.clone(),
+            filter: self.filter(filters),
+        };
+        Ok(Arc::new(StreamingTableExec::try_new(
+            schema,
+            vec![Arc::new(part)],
+            None,
+            [],
+            false,
+            if filters.is_empty() { limit } else { None },
+        )?))
+    }
+}
+#[derive(Clone, Debug)]
+struct ReadPartition {
+    table: Table,
+    cols: Vec<usize>,
+    schema: SchemaRef,
+    filter: Filter,
+}
+
+impl PartitionStream for ReadPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let mut stream = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
+        let tx = stream.tx();
+        let Self {
+            table,
+            cols,
+            schema,
+            filter,
+        } = self.clone();
+        stream.spawn_blocking(move || {
+            table
+                .bulk_batches(&filter, &cols, |batch| {
+                    Ok(tx.blocking_send(Ok(batch)).is_ok())
+                })
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            table
+                .visit_regular(&filter, &cols, |rows| {
+                    if tx.is_closed() {
+                        return Ok(false);
+                    }
+                    let arrays = cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &source)| {
+                            array(
+                                table.schema.columns[source].kind,
+                                rows.iter().map(|r| &r[i]),
+                            )
+                        })
+                        .collect::<crate::error::Result<_>>()?;
+                    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+                    let batch = RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
+                        .map_err(Error::internal)?;
+                    Ok(tx.blocking_send(Ok(batch)).is_ok())
+                })
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        });
+        stream.build()
+    }
+}

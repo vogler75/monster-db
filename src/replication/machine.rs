@@ -1,0 +1,372 @@
+//! Raft state machine and atomic checkpoint publication.
+use super::{
+    LogId, Membership, Meta, Types,
+    log::{Disk, FORMAT, err},
+};
+use crate::{
+    engine::{Applied, Image, State},
+    storage::Block,
+};
+use arc_swap::ArcSwap;
+use futures::{Stream, StreamExt};
+use openraft::{
+    EntryPayload, OptionalSend, RaftSnapshotBuilder, Snapshot,
+    alias::SnapshotOf,
+    storage::{EntryResponder, RaftStateMachine},
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: u32,
+    pub id: String,
+    pub cluster: String,
+    pub meta: Meta,
+    pub image: Image,
+}
+impl Manifest {
+    pub fn check(&self, disk: &Disk) -> io::Result<()> {
+        if self.format != FORMAT
+            || self.cluster != disk.cluster
+            || self.meta.last_log_id.map_or(0, |v| v.index) != self.image.index
+        {
+            return Err(err("incompatible snapshot"));
+        }
+        Ok(())
+    }
+    pub fn load(self, disk: &Disk) -> io::Result<Package> {
+        self.check(disk)?;
+        let state = self.image.load(&disk.tables()).map_err(err)?;
+        Ok(Package {
+            manifest: Arc::new(self),
+            state: Arc::new(state),
+        })
+    }
+}
+/// Holding a Package pins the exact files for an ongoing snapshot or backup.
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub manifest: Arc<Manifest>,
+    pub state: Arc<State>,
+}
+impl Package {
+    fn snapshot(self) -> SnapshotOf<Types, Self> {
+        Snapshot {
+            meta: self.manifest.meta.clone(),
+            snapshot: self,
+        }
+    }
+}
+struct Header {
+    meta: Meta,
+    current: Option<Package>,
+    retired: HashMap<PathBuf, Vec<Weak<Block>>>,
+}
+pub struct Store {
+    pub disk: Arc<Disk>,
+    pub state: ArcSwap<State>,
+    header: Mutex<Header>,
+    pub serial: tokio::sync::Mutex<()>,
+    pub compaction_requested: AtomicU64,
+    pub compaction_published: AtomicU64,
+    /// Also protect already verified segments on the receiving side until
+    /// OpenRaft has finished accepting the snapshot.
+    pub incoming: Mutex<HashSet<PathBuf>>,
+    pub checkpoint: AtomicU64,
+    pub points: AtomicU64,
+    pub transfer_bytes: AtomicU64,
+    pub transfer_total: AtomicU64,
+    pub transfer_index: AtomicU64,
+}
+impl Store {
+    pub fn open(disk: Arc<Disk>, db: &str) -> io::Result<Arc<Self>> {
+        let current = disk
+            .read::<Manifest>("checkpoint")?
+            .map(|m| m.load(&disk))
+            .transpose()?;
+        let (meta, state) = current
+            .as_ref()
+            .map(|p| (p.manifest.meta.clone(), p.state.clone()))
+            .unwrap_or_else(|| (Meta::default(), Arc::new(State::initial(db))));
+        let height = state.index;
+        for file in state.files() {
+            file.protect(&disk.fault);
+        }
+        // Never install files by directory listing. An interrupted manifest
+        // switch can leave a verified, unreachable segment behind. Defer its
+        // reclamation until publication, so a resuming peer may still reuse it.
+        let live = state.files().map(|b| &b.path).collect::<HashSet<_>>();
+        let mut retired = HashMap::new();
+        for item in std::fs::read_dir(disk.tables())? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            let path = item.path();
+            if item
+                .file_name()
+                .to_str()
+                .is_some_and(crate::storage::is_stage)
+            {
+                std::fs::remove_file(path)?;
+            } else if !live.contains(&path) && crate::storage::is_segment(&path) {
+                retired.insert(path, vec![]);
+            }
+        }
+        Ok(Arc::new(Self {
+            disk,
+            state: ArcSwap::new(state),
+            header: Mutex::new(Header {
+                meta,
+                current,
+                retired,
+            }),
+            serial: tokio::sync::Mutex::new(()),
+            compaction_requested: AtomicU64::new(0),
+            compaction_published: AtomicU64::new(0),
+            incoming: Mutex::new(HashSet::new()),
+            checkpoint: AtomicU64::new(height),
+            points: AtomicU64::new(0),
+            transfer_bytes: AtomicU64::new(0),
+            transfer_total: AtomicU64::new(0),
+            transfer_index: AtomicU64::new(0),
+        }))
+    }
+    pub fn current(&self) -> Option<Package> {
+        self.header.lock().current.clone()
+    }
+    pub fn pin_incoming(&self, pins: HashSet<PathBuf>) {
+        let mut header = self.header.lock();
+        for path in &pins {
+            header.retired.entry(path.clone()).or_default();
+        }
+        *self.incoming.lock() = pins;
+    }
+    pub fn meta(&self) -> Meta {
+        self.header.lock().meta.clone()
+    }
+    fn publish(&self, p: Package, install: bool, flushed: u64) -> io::Result<()> {
+        p.manifest.check(&self.disk)?;
+        if self.disk.fault.get().is_some() {
+            return Err(err("refusing new checkpoint on damaged storage"));
+        }
+        for file in p.state.files() {
+            file.protect(&self.disk.fault);
+        }
+        let height = p.state.index;
+        if height < self.checkpoint.load(Ordering::Acquire) {
+            return Err(err("stale checkpoint"));
+        }
+        // All referenced file data and footers have been synced. This single
+        // immediate transaction is the durable generation switch.
+        #[cfg(feature = "test-controls")]
+        crate::faults::crash(crate::faults::MANIFEST);
+        self.disk.write("checkpoint", p.manifest.as_ref())?;
+        #[cfg(feature = "test-controls")]
+        crate::faults::crash(crate::faults::PUBLISHED);
+        let mut h = self.header.lock();
+        if install {
+            h.meta = p.manifest.meta.clone();
+            self.state.store(p.state.clone());
+        } else {
+            let mut active = self.state.load_full();
+            if active.index == height {
+                active = p.state.clone()
+            } else {
+                Arc::make_mut(&mut active).adopt(&p.state, flushed)
+            }
+            self.state.store(active);
+        }
+        self.checkpoint.store(height, Ordering::Release);
+        let live = p
+            .state
+            .files()
+            .map(|b| b.path.clone())
+            .collect::<HashSet<_>>();
+        if let Some(old) = h.current.replace(p) {
+            for b in old.state.files() {
+                let refs = h.retired.entry(b.path.clone()).or_default();
+                let reference = Arc::downgrade(b);
+                if !refs.iter().any(|r| r.ptr_eq(&reference)) {
+                    refs.push(reference)
+                }
+            }
+        }
+        let mut retired = std::mem::take(&mut h.retired);
+        drop(h);
+        // Keep a reader's file alive through its final row selection. Never
+        // remove an active file if a later identical checkpoint reuses its hash.
+        let incoming = self.incoming.lock();
+        retired.retain(|path, refs| {
+            refs.retain(|r| r.strong_count() > 0);
+            if !refs.is_empty() || incoming.contains(path) {
+                return true;
+            }
+            if live.contains(path) {
+                return false;
+            }
+            matches!(std::fs::remove_file(path),Err(e) if e.kind()!=io::ErrorKind::NotFound)
+        });
+        drop(incoming);
+        self.header.lock().retired.extend(retired);
+        Ok(())
+    }
+    pub async fn build(self: &Arc<Self>, force_compact: bool) -> io::Result<Package> {
+        let guard = self.serial.lock().await;
+        let request = self.compaction_requested.load(Ordering::Acquire);
+        let (meta, pinned) = {
+            let h = self.header.lock();
+            (h.meta.clone(), self.state.load_full())
+        };
+        let dir = self.disk.tables();
+        let workers = pinned.setting(self.disk.id, "COMPACTION_WORKERS", 1) as usize;
+        let compact = request > self.compaction_published.load(Ordering::Acquire) || force_compact;
+        let flushed = pinned.pending_bytes;
+        let cluster = self.disk.cluster.clone();
+        let p = tokio::task::spawn_blocking(move || -> io::Result<Package> {
+            let (persisted, image) = pinned
+                .checkpoint_with_workers(&dir, compact, workers)
+                .map_err(err)?;
+            let manifest = Manifest {
+                format: FORMAT,
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                cluster,
+                meta,
+                image,
+            };
+            Ok(Package {
+                state: Arc::new(persisted),
+                manifest: Arc::new(manifest),
+            })
+        })
+        .await
+        .map_err(err)??;
+        let store = self.clone();
+        let snapshot = p.clone();
+        tokio::task::spawn_blocking(move || store.publish(snapshot, false, flushed))
+            .await
+            .map_err(err)??;
+        self.compaction_published.store(request, Ordering::Release);
+        drop(guard);
+        Ok(p)
+    }
+}
+
+#[derive(Clone)]
+pub struct Machine(pub Arc<Store>);
+impl RaftSnapshotBuilder<Types> for Machine {
+    type SnapshotData = Package;
+    async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, Package>> {
+        Ok(self.0.build(false).await?.snapshot())
+    }
+}
+impl RaftStateMachine<Types> for Machine {
+    type SnapshotData = Package;
+    type SnapshotBuilder = Self;
+    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, Membership)> {
+        let meta = self.0.meta();
+        Ok((meta.last_log_id, meta.last_membership))
+    }
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
+    where
+        S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
+    {
+        while let Some(next) = entries.next().await {
+            let (mut entry, responder) = next?;
+            let mut _guard = None;
+            if let EntryPayload::Normal(cmd) = &mut entry.payload {
+                for change in &mut cmd.changes {
+                    if let crate::engine::Change::Bulk(b) = change {
+                        if _guard.is_none() {
+                            _guard = Some(self.0.serial.lock().await);
+                        }
+                        let disk = self.0.disk.clone();
+                        let data = b.data.clone();
+                        let segment = b.meta.segment.clone();
+                        b.block = Some(
+                            tokio::task::spawn_blocking(move || {
+                                use std::io::Write;
+                                let dir = disk.tables();
+                                let mut tmp = crate::storage::stage(&dir)?;
+                                tmp.write_all(&data)?;
+                                let path = segment.publish(tmp, &dir).map_err(err)?;
+                                let block = crate::storage::Block::verified_block(path, segment)
+                                    .map_err(err)?;
+                                block.protect(&disk.fault);
+                                Ok::<_, io::Error>(block)
+                            })
+                            .await
+                            .map_err(err)??,
+                        );
+                    }
+                }
+            }
+            let id = entry.log_id;
+            let response = {
+                let mut h = self.0.header.lock();
+                if let Some(last) = h.meta.last_log_id
+                    && last.index + 1 != id.index
+                {
+                    return Err(err("noncontiguous state machine application"));
+                }
+                let mut state = self.0.state.load_full();
+                let next = Arc::make_mut(&mut state);
+                let mut result = Ok(Applied {
+                    index: id.index,
+                    ..Default::default()
+                });
+                match entry.payload {
+                    EntryPayload::Blank => next.index = id.index,
+                    EntryPayload::Membership(m) => {
+                        h.meta.last_membership = Membership::new(Some(id), m);
+                        next.index = id.index
+                    }
+                    EntryPayload::Normal(cmd) => {
+                        result = next.apply(&cmd, id.index);
+                        if let Ok(ref applied) = result
+                            && applied.index == id.index
+                        {
+                            self.0.points.fetch_add(applied.affected, Ordering::Relaxed);
+                        }
+                    }
+                }
+                h.meta.last_log_id = Some(id);
+                self.0.state.store(state);
+                result
+            };
+            if let Some(r) = responder {
+                r.send(response)
+            }
+        }
+        Ok(())
+    }
+    async fn get_snapshot_builder(&mut self) -> Self {
+        self.clone()
+    }
+    async fn install_snapshot(&mut self, meta: &Meta, snapshot: Package) -> io::Result<()> {
+        if meta != &snapshot.manifest.meta {
+            return Err(err("snapshot metadata mismatch"));
+        }
+        let _guard = self.0.serial.lock().await;
+        if snapshot.state.index < self.0.state.load().index {
+            return Err(err("stale snapshot install"));
+        }
+        let s = self.0.clone();
+        tokio::task::spawn_blocking(move || s.publish(snapshot, true, 0))
+            .await
+            .map_err(err)?
+    }
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, Package>>> {
+        Ok(self.0.current().map(Package::snapshot))
+    }
+}

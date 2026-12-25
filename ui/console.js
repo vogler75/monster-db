@@ -1,0 +1,569 @@
+import {
+  $,
+  el,
+  div,
+  span,
+  note,
+  pill,
+  icon,
+  button,
+  tool,
+  input,
+  select,
+  field,
+  dialog,
+  title,
+  section,
+  table,
+  toast,
+  listen,
+  showError,
+  number,
+  bytes,
+  words,
+  time,
+  mono,
+  empty,
+  wait,
+  authenticate,
+  hasToken,
+  state,
+  can,
+  api,
+  change,
+  issues,
+} from "./core.js"
+import { lineChart } from "./charts.js"
+import { catalog } from "./catalog.js"
+import { editor } from "./editor.js"
+
+const content = $("#content")
+const routes = {
+  overview: { name: "Overview", icon: "grid", render: overview },
+  databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ" },
+  query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ" },
+  settings: { name: "Settings", icon: "settings", render: settings, permission: "CONFIG_READ" },
+}
+let inFlight = false,
+  active = true,
+  disconnected = false
+let selected = null,
+  minutes = 5,
+  metric = "pointsPerSecond",
+  scope = "CLUSTER"
+const metrics = {
+  pointsPerSecond: ["Ingest rate", " pts/s", number],
+  queryP95Ms: ["Query p95", " ms", number],
+  activeQueries: ["Active queries", "", number],
+  memoryBytes: ["Process memory", "", bytes],
+}
+function login(message) {
+  $("body").classList.add("signed-out")
+  const secret = input({
+    type: "password",
+    name: "token",
+    autocomplete: "current-password",
+    required: true,
+    autofocus: true,
+  })
+  const submit = button("Connect", null, "key", "primary", { type: "submit" })
+  const alert = div("error-box", message)
+  const form = el(
+    "form",
+    {
+      class: "login card",
+      onsubmit: async (ev) => {
+        ev.preventDefault()
+        await wait(submit, async () => {
+          authenticate(secret.value.trim())
+          secret.value = ""
+          try {
+            await connect()
+          } catch (e) {
+            authenticate("")
+            alert.textContent = e.message
+            secret.focus()
+          }
+        })
+      },
+    },
+    div("login-brand", el("img", { src: "brand.svg", width: 44, height: 44, alt: "" }), "MonsterDB"),
+    el("h1", null, "Connect to your node"),
+    note(location.host),
+    field("Access token", secret, "Stored in memory until you leave this page."),
+    alert,
+    submit
+  )
+  content.replaceChildren(form)
+  secret.focus()
+}
+async function connect() {
+  const status = await api("Dashboard")
+  state.status = status
+  disconnected = false
+  $("body").classList.remove("signed-out")
+  $("#account").replaceChildren(
+    div(
+      "identity",
+      span("avatar", status.viewer.displayName.slice(0, 2).toUpperCase()),
+      div(
+        "identity-copy",
+        el("strong", null, status.viewer.displayName),
+        span("muted", "v" + status.capabilities.serverVersion)
+      ),
+      hasToken() && tool("Sign out", () => location.reload(), "signout", "bare")
+    )
+  )
+  await render()
+}
+function chrome() {
+  const { cluster, localNode } = state.status
+  const valid = cluster.quorum === "AVAILABLE" && !disconnected
+  const healthy = valid && cluster.nodes.every((n) => n.health === "HEALTHY")
+  const label = disconnected ? "Disconnected" : healthy ? "Healthy" : valid ? "Degraded" : "No quorum"
+  $("#cluster-label").replaceChildren(
+    span("kicker", "Cluster"),
+    div("cluster-name", icon("network", 18), el("strong", { title: cluster.id }, cluster.id)),
+    span("health " + (healthy ? "good" : "warn"), span("dot"), label)
+  )
+  $("#navigation").replaceChildren(
+    ...Object.entries(routes)
+      .filter(([, r]) => !r.permission || can(r.permission))
+      .map(([id, r]) =>
+        el(
+          "a",
+          { href: "#" + id, "aria-current": id === state.route ? "page" : null },
+          icon(r.icon, 19),
+          r.name
+        )
+      )
+  )
+  const page = routes[state.route].name
+  document.title = page + " · MonsterDB"
+  $("#breadcrumbs").replaceChildren(
+    icon("server"),
+    span("", "Node " + localNode.id),
+    icon("next", 14),
+    el("strong", null, page)
+  )
+  $("#notice").replaceChildren(
+    ...(valid
+      ? []
+      : [
+          div(
+            "notice",
+            icon("alert"),
+            disconnected
+              ? "Connection lost. Showing the last known state. Reconnecting…"
+              : "Quorum is " +
+                  words(cluster.quorum).toLowerCase() +
+                  ". Only local diagnostics can be treated as current."
+          ),
+        ])
+  )
+  $("#tools").replaceChildren(
+    el(
+      "button",
+      {
+        class: "live " + (active && !disconnected ? "enabled" : ""),
+        type: "button",
+        title: active ? "Pause polling" : "Resume polling",
+        "aria-pressed": String(active),
+        onclick: async () => {
+          active = !active
+          chrome()
+          if (active) await refresh()
+        },
+      },
+      span("dot"),
+      active ? "Live" : "Paused"
+    ),
+    span("clock", time(cluster.observedAt) + " UTC"),
+    tool("Refresh data", () => refresh(true), "undo", "bare")
+  )
+}
+function currentRoute() {
+  const id = location.hash.slice(1).split("?")[0]
+  if (!Object.hasOwn(routes, id)) return "overview"
+  return routes[id].permission && !can(routes[id].permission) ? "overview" : id
+}
+async function render() {
+  if (!state.status) return
+  if (currentRoute() !== state.route) $("#toast").replaceChildren()
+  state.route = currentRoute()
+  chrome()
+  const generation = ++state.page
+  const root = div("page")
+  content.replaceChildren(root)
+  try {
+    await routes[state.route].render(root, render)
+  } catch (e) {
+    if (generation !== state.page) return
+    root.replaceChildren(
+      title(routes[state.route].name),
+      section("Could not load this page", empty(e.message, button("Try again", render, "undo")))
+    )
+  }
+}
+async function refresh(manual = false) {
+  if (!state.status || inFlight || (!manual && (!active || document.hidden))) return
+  inFlight = true
+  try {
+    state.status = await api("Dashboard")
+    disconnected = false
+    chrome()
+    if (state.route === "overview") await overview($(".page", content))
+    else if (manual && state.route !== "query") await render()
+  } catch (e) {
+    if (e.code === "AUTH") {
+      location.reload()
+      return
+    }
+    disconnected = true
+    chrome()
+    if (manual) showError(e)
+  } finally {
+    inFlight = false
+  }
+}
+function stat(label, value, info, symbol) {
+  return div(
+    "card stat",
+    div("stat-title", span("", label), icon(symbol, 18)),
+    el("strong", null, value),
+    span("stat-info", info)
+  )
+}
+function nodeTable(cluster) {
+  const latest = cluster.nodes.find((n) => n.id === cluster.leaderId)?.commitIndex
+  const rows = cluster.nodes.map((n) => {
+    const lag = latest != null && n.appliedIndex != null ? BigInt(latest) - BigInt(n.appliedIndex) : null
+    return [
+      button("Node " + n.id, () => nodeInfo(n), "server", "inline"),
+      pill(words(n.role), n.role === "LEADER" ? "blue" : ""),
+      span("health " + (n.health === "HEALTHY" ? "good" : "warn"), span("dot"), words(n.health)),
+      number(n.durableIndex),
+      number(n.appliedIndex),
+      lag == null ? "—" : number(lag < 0n ? 0n : lag),
+      number(n.checkpointIndex),
+      bytes(n.latest?.parquetBytes),
+      bytes(n.latest?.logBytes),
+      n.snapshot ? bytes(n.snapshot.transferredBytes) + " / " + bytes(n.snapshot.totalBytes) : "—",
+    ]
+  })
+  return section(
+    "Replication",
+    table(
+      [
+        "Node",
+        "Role",
+        "Health",
+        "Durable",
+        "Applied",
+        "Lag",
+        "Checkpoint",
+        "Parquet",
+        "Log",
+        "Snapshot transfer",
+      ],
+      rows
+    ),
+    span(
+      "muted",
+      "Term " +
+        number(cluster.term) +
+        " · " +
+        number(cluster.requiredDurableCopies) +
+        " durable " +
+        (cluster.requiredDurableCopies === 1 ? "copy" : "copies") +
+        " required"
+    )
+  )
+}
+function nodeInfo(n) {
+  const list = [
+    ["Member", n.voter ? "Voter" : "Learner"],
+    ["Readiness", n.ready == null ? "Unknown" : n.ready ? "Ready" : "Not ready"],
+    ["Last seen", n.lastSeenAt ?? "Unknown"],
+    ["Durable index", number(n.durableIndex)],
+    ["Commit index", number(n.commitIndex)],
+    ["Applied index", number(n.appliedIndex)],
+    ["Checkpoint index", number(n.checkpointIndex)],
+    ["Disk space available", bytes(n.latest?.freeBytes)],
+    ["Log sync p95", n.latest?.logFlushP95Ms == null ? "—" : number(n.latest.logFlushP95Ms) + " ms"],
+    [
+      "Snapshot",
+      n.snapshot
+        ? bytes(n.snapshot.transferredBytes) + " of " + bytes(n.snapshot.totalBytes)
+        : "No active transfer reported",
+    ],
+  ]
+  dialog("Node " + n.id + " · " + words(n.role), [table(["Property", "Observed value"], list)])
+}
+let overviewRun = 0
+async function overview(root) {
+  const revision = ++overviewRun
+  const { cluster: c, localNode } = state.status
+  if (!c.nodes.some((n) => n.id === selected)) selected = localNode.id
+  const node = c.nodes.find((n) => n.id === selected)
+  const info = node?.latest
+  const rate = info?.pointsPerSecond,
+    p95 = info?.queryP95Ms
+  const choices = select(
+    c.nodes.map((n) => [n.id, "Node " + n.id + (n.id === localNode.id ? " · Local" : "")]),
+    selected,
+    {
+      "aria-label": "Monitored node",
+      onchange: (e) => {
+        selected = e.target.value
+        return overview(root)
+      },
+    }
+  )
+  const period = select(
+    [
+      [5, "Last 5 minutes"],
+      [15, "Last 15 minutes"],
+      [60, "Last hour"],
+    ],
+    minutes,
+    {
+      "aria-label": "Metric interval",
+      onchange: (e) => {
+        minutes = Number(e.target.value)
+        return overview(root)
+      },
+    }
+  )
+  const picker = select(
+    Object.entries(metrics).map(([v, [s]]) => [v, s]),
+    metric,
+    {
+      "aria-label": "Metric",
+      onchange: (e) => {
+        metric = e.target.value
+        return overview(root)
+      },
+    }
+  )
+  const end = Date.parse(c.observedAt),
+    start = end - minutes * 60000
+  const history = await api("NodeHistory", {
+    id: selected,
+    from: new Date(start).toISOString(),
+    to: new Date(end).toISOString(),
+    step: minutes === 5 ? 1 : minutes === 15 ? 5 : 15,
+  }).catch(() => null)
+  if (overviewRun !== revision || !root.isConnected) return
+  const [name, unit, format] = metrics[metric]
+  const points = (history?.metrics || []).map((sample) => ({
+    x: Date.parse(sample.time),
+    y: sample[metric] == null ? null : Number(sample[metric]),
+  }))
+  const chart = history
+    ? lineChart([{ name, points }], {
+        unit,
+        format,
+        range: [start, end],
+        zero: true,
+        label: name + " on node " + selected,
+        legend: false,
+      })
+    : empty("Metric history is unavailable for node " + selected + ".")
+  const ready = c.nodes.filter((n) => n.ready).length
+  const used =
+    info?.parquetBytes != null && info.logBytes != null
+      ? bytes(BigInt(info.parquetBytes) + BigInt(info.logBytes))
+      : "—"
+  const focus = root.contains(document.activeElement)
+    ? document.activeElement.getAttribute("aria-label")
+    : null
+  const x = $(".scroll", root)?.scrollLeft || 0
+  root.replaceChildren(
+    title(
+      "Cluster overview",
+      "Health and activity across " + c.nodes.length + (c.nodes.length === 1 ? " node" : " nodes"),
+      choices,
+      can("DATA_READ") &&
+        button(
+          "Query editor",
+          () => {
+            location.hash = "query"
+          },
+          "console",
+          "primary"
+        )
+    ),
+    div(
+      "stats",
+      stat(
+        "Ready nodes",
+        ready + " / " + c.nodes.length,
+        c.leaderId ? "Leader · Node " + c.leaderId : "No confirmed leader",
+        "network"
+      ),
+      stat(
+        "Ingest rate",
+        rate != null ? number(rate) + " pts/s" : "—",
+        "Applied on node " + selected,
+        "pulse"
+      ),
+      stat(
+        "Query p95",
+        p95 != null ? number(p95) + " ms" : "—",
+        p95 != null ? "Recent latency on node " + selected : "Waiting for queries",
+        "clock"
+      ),
+      stat(
+        "Storage",
+        used,
+        info?.freeBytes != null ? bytes(info.freeBytes) + " available" : "Parquet and write log",
+        "db"
+      )
+    ),
+    section("Node " + selected + " activity", chart, div("actions", picker, period), "activity"),
+    nodeTable(c)
+  )
+  $(".scroll", root).scrollLeft = x
+  if (focus) root.querySelector('[aria-label="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true })
+}
+
+const descriptions = {
+  QUERY_TIMEOUT_MS: ["Query timeout", "Maximum run time for a query in milliseconds."],
+  MAX_QUERY_ROWS: ["Row limit", "Maximum number of rows returned by one query."],
+  FLUSH_BATCH_BYTES: ["Flush threshold", "Buffered bytes that trigger a checkpoint."],
+  COMPACTION_WORKERS: ["Compaction workers", "Maximum concurrent file merge workers on this node."],
+}
+async function settings(root, reload) {
+  const selector = select(
+    [["CLUSTER", "Entire cluster"], ...state.status.cluster.nodes.map((n) => [n.id, "Node " + n.id])],
+    scope,
+    {
+      "aria-label": "Configuration scope",
+      onchange: (e) => {
+        scope = e.target.value
+        return reload()
+      },
+    }
+  )
+  const target = scope === "CLUSTER" ? { scope } : { scope: "NODE", nodeId: scope }
+  const cfg = (await api("Configuration", { target })).settings
+  const allowed = can("CONFIG_WRITE")
+  const controls = cfg.entries.map((e) =>
+    input({
+      type: "number",
+      min: e.minimum,
+      max: e.maximum,
+      step: 1,
+      value: e.configuredValue,
+      disabled: !allowed,
+      "aria-label": descriptions[e.key][0],
+      oninput: () => {
+        preview.replaceChildren()
+        review.disabled = !changed().length
+      },
+    })
+  )
+  const changed = () =>
+    cfg.entries.flatMap((e, i) =>
+      controls[i].value === e.configuredValue ? [] : [{ key: e.key, value: controls[i].value }]
+    )
+  const rows = cfg.entries.map((e, i) => [
+    div("setting", el("strong", null, descriptions[e.key][0]), note(descriptions[e.key][1]), mono(e.key)),
+    number(e.configuredValue),
+    number(e.effectiveValue),
+    pill(words(e.activation), e.activation === "LIVE" ? "green" : ""),
+    div("value-input", controls[i], el("small", null, number(e.minimum) + " – " + number(e.maximum))),
+  ])
+  const preview = div("preview")
+  const review = button(
+    "Review changes",
+    async () =>
+      wait(review, async () => {
+        preview.replaceChildren()
+        const draft = { target, expectedRevision: cfg.revision, changes: changed() }
+        if (controls.some((c) => !c.value || !c.checkValidity())) {
+          preview.replaceChildren(
+            div("error-box", "Enter a whole number in the permitted range for every setting.")
+          )
+          return
+        }
+        const plan = (await api("PreviewConfiguration", { draft })).validateSettings
+        if (!plan.valid) {
+          preview.replaceChildren(div("error-box", issues(plan.issues)))
+          if (plan.issues.some((e) => e.code === "REVISION_CONFLICT")) {
+            toast("The settings changed on another node. Reloaded current values.", true)
+            await reload()
+          }
+          return
+        }
+        const before = draft.changes.map((c) => [
+          descriptions[c.key][0],
+          number(cfg.entries.find((e) => e.key === c.key).configuredValue),
+          number(c.value),
+        ])
+        dialog(
+          "Apply configuration",
+          [
+            note((scope === "CLUSTER" ? "Entire cluster" : "Node " + scope) + " · Revision " + cfg.revision),
+            table(["Setting", "Current", "New"], before),
+            note(plan.restartRequired ? "A restart is required." : "These settings take effect immediately."),
+          ],
+          {
+            ok: "Apply changes",
+            submit: async () => {
+              const outcome = await change("SaveConfiguration", { draft })
+              toast("Settings applied at commit " + outcome.commitIndex)
+              await reload()
+              await refresh()
+            },
+          }
+        )
+      }),
+    "check",
+    "primary",
+    { disabled: true }
+  )
+  const reset = button("Reset form", () => {
+    cfg.entries.forEach((e, i) => {
+      controls[i].value = e.configuredValue
+    })
+    review.disabled = true
+    preview.replaceChildren()
+  })
+  root.replaceChildren(
+    title("Settings", "Review the effect of changes before applying them.", selector),
+    section(
+      scope === "CLUSTER" ? "Cluster limits" : "Node storage",
+      [
+        table(["Setting", "Configured", "Effective", "Activation", "New value"], rows, "config-table"),
+        preview,
+        allowed && div("modal-actions", reset, review),
+      ],
+      span("muted", "Revision " + cfg.revision)
+    )
+  )
+}
+window.addEventListener("hashchange", listen(render))
+window.addEventListener("reload-page", listen(render))
+document.addEventListener(
+  "visibilitychange",
+  listen(() => (document.hidden ? null : refresh()))
+)
+window.addEventListener(
+  "online",
+  listen(() => refresh())
+)
+try {
+  await connect()
+} catch (e) {
+  if (e.code === "AUTH") login("")
+  else
+    content.replaceChildren(
+      empty(
+        e.message,
+        button("Reconnect", () => location.reload(), "undo")
+      )
+    )
+}
+setInterval(() => refresh().catch(showError), 5000)

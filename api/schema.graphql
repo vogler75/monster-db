@@ -1,0 +1,341 @@
+# MonsterDB management contract v0.1. See MANAGEMENT.md.
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+"""UTC instant as RFC 3339 text with up to 9 fractional digits."""
+scalar Instant
+"""Unsigned 64-bit integer on the wire as a decimal string."""
+scalar UInt64
+"""One scalar cell. Timestamps, decimals, 64-bit integers and JSON documents use text.
+For JSON/JSONB, the string "null" represents JSON null, and a null cell represents SQL NULL."""
+scalar Cell
+
+type Query {
+  viewer: Viewer!
+  capabilities: Capabilities!
+  "Status of this process. Available even during a leader election."
+  localNode: Node!
+  "A missing leader or unreachable member must be reported explicitly."
+  cluster: Cluster!
+  metrics(nodeId: ID!, from: Instant!, to: Instant!, stepSeconds: Int!): [MetricSample!]!
+  databases(first: Int! = 50, after: String): DatabasePage!
+  tables(databaseId: ID!, first: Int! = 50, after: String): TablePage!
+  table(id: ID!): Table
+  influxViews(databaseId: ID!, first: Int! = 50, after: String): InfluxViewPage!
+  settings(target: ConfigTarget!): Configuration!
+  validateSettings(input: SettingsDraft!): Validation!
+  queryJob(id: ID!): QueryJob
+  queryPage(id: ID!, first: Int! = 100, after: String): ResultPage!
+  activeQueries(first: Int! = 50, after: String): QueryJobPage!
+  operation(requestId: ID!): Receipt
+}
+
+type Mutation {
+  createDatabase(input: CreateDatabase!): Receipt!
+  createTable(input: CreateTable!): Receipt!
+  addColumn(input: AddColumn!): Receipt!
+  createInfluxView(input: CreateInfluxView!): Receipt!
+  dropInfluxView(input: DropObject!): Receipt!
+  dropTable(input: DropObject!): Receipt!
+  applySettings(input: ApplySettings!): Receipt!
+  "Creates a bounded, read-only job. No DDL or data changes through this field."
+  startQuery(input: StartQuery!): QueryJob!
+  cancelQuery(id: ID!): QueryJob!
+}
+
+type Subscription {
+  clusterChanged: Cluster!
+  queryChanged(id: ID!): QueryJob!
+}
+
+enum Permission {
+  MONITOR
+  CATALOG_READ
+  CATALOG_WRITE
+  CATALOG_DROP
+  DATA_READ
+  CONFIG_READ
+  CONFIG_WRITE
+  QUERY_ADMIN
+}
+
+type Viewer {
+  id: ID!
+  displayName: String!
+  permissions: [Permission!]!
+}
+
+enum Language { SQL INFLUXQL PROMQL }
+type Capabilities {
+  apiVersion: String!
+  serverVersion: String!
+  languages: [Language!]!
+  subscriptions: Boolean!
+  maxPageSize: Int!
+  maxRows: Int!
+  maxTimeoutMs: Int!
+  maxMetricSamples: Int!
+  requestRetentionSeconds: Int!
+}
+
+enum NodeRole { LEADER FOLLOWER LEARNER CANDIDATE UNKNOWN }
+enum Health { HEALTHY DEGRADED UNREACHABLE UNKNOWN }
+enum Quorum { AVAILABLE UNAVAILABLE UNKNOWN }
+
+type Cluster {
+  id: ID!
+  observedAt: Instant!
+  leaderId: ID
+  term: UInt64
+  quorum: Quorum!
+  requiredDurableCopies: Int!
+  nodes: [Node!]!
+}
+
+type Node {
+  id: ID!
+  role: NodeRole!
+  voter: Boolean!
+  health: Health!
+  lastSeenAt: Instant
+  version: String
+  ready: Boolean
+  durableIndex: UInt64
+  commitIndex: UInt64
+  appliedIndex: UInt64
+  checkpointIndex: UInt64
+  snapshot: SnapshotProgress
+  latest: MetricSample
+}
+
+type SnapshotProgress {
+  lastIncludedIndex: UInt64!
+  transferredBytes: UInt64!
+  totalBytes: UInt64!
+}
+
+type MetricSample {
+  time: Instant!
+  pointsPerSecond: Float
+  queryP95Ms: Float
+  logFlushP95Ms: Float
+  parquetBytes: UInt64
+  logBytes: UInt64
+  freeBytes: UInt64
+  memoryBytes: UInt64
+  activeQueries: Int
+}
+
+type PageInfo { hasNextPage: Boolean!, endCursor: String }
+type DatabasePage { items: [Database!]!, pageInfo: PageInfo! }
+type TablePage { items: [Table!]!, pageInfo: PageInfo! }
+type InfluxViewPage { items: [InfluxView!]!, pageInfo: PageInfo! }
+type QueryJobPage { items: [QueryJob!]!, pageInfo: PageInfo! }
+
+type Database {
+  id: ID!
+  name: String!
+  catalogRevision: UInt64!
+  defaultRetentionPolicy: String!
+}
+
+enum TableKind { RELATIONAL TIME_SERIES }
+enum ColumnRole { ATTRIBUTE TIME TAG FIELD }
+enum DataType { BOOLEAN INT32 INT64 UINT64 FLOAT32 FLOAT64 TEXT TIMESTAMP_NS DECIMAL JSON JSONB }
+enum JsonValuePolicy { NULL_VALUE ERROR }
+
+"""Stored scalar column derived from one JSON or JSONB source in this table."""
+type JsonProjection {
+  sourceColumnId: ID!
+  path: String!
+  onEmpty: JsonValuePolicy!
+  onError: JsonValuePolicy!
+}
+
+"""Resolve the source name to a stable column ID when creating the schema."""
+input JsonProjectionSpec {
+  sourceColumn: String!
+  path: String!
+  onEmpty: JsonValuePolicy! = NULL_VALUE
+  onError: JsonValuePolicy! = NULL_VALUE
+}
+enum IndexKind { PRIMARY_KEY SERIES_TIME SECONDARY }
+enum IndexState { BUILDING READY INVALID }
+
+type Column {
+  id: ID!
+  name: String!
+  dataType: DataType!
+  role: ColumnRole!
+  nullable: Boolean!
+  generatedJson: JsonProjection
+}
+
+type Table {
+  id: ID!
+  databaseId: ID!
+  name: String!
+  kind: TableKind!
+  revision: UInt64!
+  columns: [Column!]!
+  primaryKey: [ID!]!
+  indexes: [TableIndex!]!
+  estimatedRows: UInt64
+  parquetBytes: UInt64
+  partitionCount: UInt64
+}
+
+type TableIndex {
+  name: String!
+  kind: IndexKind!
+  columnIds: [ID!]!
+  state: IndexState!
+}
+
+type InfluxView {
+  id: ID!
+  revision: UInt64!
+  databaseId: ID!
+  tableId: ID!
+  measurement: String!
+  retentionPolicy: String!
+  readOnly: Boolean!
+  timeColumnId: ID!
+  tags: [ColumnMapping!]!
+  fields: [ColumnMapping!]!
+}
+
+type ColumnMapping { columnId: ID!, alias: String! }
+
+input CreateDatabase {
+  requestId: ID!
+  name: String!
+}
+
+input ColumnSpec {
+  name: String!
+  dataType: DataType!
+  role: ColumnRole! = ATTRIBUTE
+  nullable: Boolean! = true
+  generatedJson: JsonProjectionSpec
+}
+
+input CreateTable {
+  requestId: ID!
+  databaseId: ID!
+  expectedCatalogRevision: UInt64!
+  name: String!
+  kind: TableKind!
+  columns: [ColumnSpec!]!
+  "Relational: non-null key columns by name. Time series: derived from tags and time."
+  primaryKey: [String!]! = []
+}
+
+input AddColumn {
+  requestId: ID!
+  tableId: ID!
+  expectedTableRevision: UInt64!
+  column: ColumnSpec!
+}
+
+input MappingSpec { columnId: ID!, alias: String! }
+
+input CreateInfluxView {
+  requestId: ID!
+  tableId: ID!
+  expectedTableRevision: UInt64!
+  measurement: String!
+  retentionPolicy: String
+  timeColumnId: ID!
+  tags: [MappingSpec!]! = []
+  fields: [MappingSpec!]!
+}
+
+input DropObject {
+  requestId: ID!
+  id: ID!
+  expectedRevision: UInt64!
+  confirmName: String!
+}
+
+enum ReceiptState { APPLIED REJECTED PENDING }
+type Receipt {
+  requestId: ID!
+  state: ReceiptState!
+  resourceId: ID
+  revision: UInt64
+  commitIndex: UInt64
+  issues: [Issue!]!
+}
+
+enum Scope { CLUSTER NODE }
+input ConfigTarget { scope: Scope!, nodeId: ID }
+enum SettingKey { QUERY_TIMEOUT_MS MAX_QUERY_ROWS FLUSH_BATCH_BYTES COMPACTION_WORKERS }
+enum Activation { LIVE RESTART_REQUIRED }
+
+type Configuration {
+  scope: Scope!
+  nodeId: ID
+  revision: UInt64!
+  entries: [Setting!]!
+}
+
+type Setting {
+  key: SettingKey!
+  effectiveValue: UInt64!
+  configuredValue: UInt64!
+  minimum: UInt64!
+  maximum: UInt64!
+  activation: Activation!
+}
+
+input SettingChange { key: SettingKey!, value: UInt64! }
+input SettingsDraft {
+  target: ConfigTarget!
+  expectedRevision: UInt64!
+  changes: [SettingChange!]!
+}
+input ApplySettings { requestId: ID!, draft: SettingsDraft! }
+type Validation { valid: Boolean!, restartRequired: Boolean!, issues: [Issue!]! }
+type Issue { code: String!, path: [String!]!, message: String! }
+
+input Parameter { name: String!, dataType: DataType!, value: Cell }
+input StartQuery {
+  requestId: ID!
+  databaseId: ID!
+  language: Language!
+  statement: String!
+  parameters: [Parameter!]! = []
+  maxRows: Int! = 1000
+  timeoutMs: Int! = 10000
+  evaluationTime: Instant
+}
+
+enum JobState { QUEUED RUNNING SUCCEEDED FAILED CANCELLED EXPIRED }
+type QueryJob {
+  id: ID!
+  requestId: ID!
+  state: JobState!
+  databaseId: ID!
+  ownerNodeId: ID!
+  language: Language!
+  startedAt: Instant
+  finishedAt: Instant
+  expiresAt: Instant
+  readIndex: UInt64
+  rowsProduced: UInt64!
+  truncated: Boolean!
+  issue: Issue
+}
+
+type ResultColumn { name: String!, dataType: DataType!, nullable: Boolean! }
+type ResultPage {
+  jobId: ID!
+  columns: [ResultColumn!]!
+  "A row contains exactly one nullable cell per column, in column order."
+  rows: [[Cell]!]!
+  pageInfo: PageInfo!
+}

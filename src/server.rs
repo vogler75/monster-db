@@ -1,0 +1,561 @@
+use crate::{
+    auth,
+    config::Config,
+    engine::Token,
+    error::{Error, Result},
+    influx, ingest, postgres,
+    replication::{cluster::Replica, rpc},
+    sql::session::Backend,
+    tls::Channels,
+    value,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use axum_server::tls_rustls::RustlsConfig;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, sync::Semaphore, time::sleep};
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status =
+            StatusCode::from_u16(self.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let message = if self.code == "XX000" {
+            tracing::error!("Internal server error: {self}");
+            "internal server error".to_owned()
+        } else {
+            self.message
+        };
+        (status, Json(json!({"error":message,"code":self.code}))).into_response()
+    }
+}
+#[derive(Clone)]
+pub struct App {
+    pub backups: Arc<Semaphore>,
+    pub jobs: Arc<crate::management::Jobs>,
+    pub node: Replica,
+    pub slots: Arc<Semaphore>,
+    pub ingest_lock: Arc<tokio::sync::Mutex<()>>,
+}
+impl App {
+    pub fn new(node: Replica) -> Self {
+        Self {
+            backups: Arc::new(Semaphore::new(1)),
+            jobs: Default::default(),
+            node,
+            slots: Arc::new(Semaphore::new(16)),
+            ingest_lock: Default::default(),
+        }
+    }
+}
+async fn ping() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            ("x-influxdb-version", "1.8.10"),
+            ("x-monsterdb-version", env!("CARGO_PKG_VERSION")),
+        ],
+    )
+        .into_response()
+}
+async fn write(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(params): Query<BTreeMap<String, String>>,
+    body: Bytes,
+) -> Result<StatusCode> {
+    let id = auth::authenticate(&app.node.config, &headers)?;
+    let db = params
+        .get("db")
+        .ok_or_else(|| Error::invalid("database required"))?
+        .clone();
+    if !id.can_write() || !id.visible(&db) {
+        return Err(Error::forbidden());
+    }
+    if params
+        .get("rp")
+        .is_some_and(|s| !s.is_empty() && s != "autogen")
+    {
+        return Err(Error::invalid("unknown retention policy"));
+    }
+    let unit = params.get("precision").map(String::as_str).unwrap_or("ns");
+    let now = value::now();
+    let token = if let Some(key) = headers.get("idempotency-key") {
+        let mut bytes = rmp_serde::to_vec(&params).map_err(Error::internal)?;
+        bytes.extend_from_slice(&body);
+        Some(Token::new(
+            &id.id,
+            key.to_str()
+                .map_err(|_| Error::invalid("invalid request ID"))?,
+            &bytes,
+        )?)
+    } else {
+        None
+    };
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| Error::new("22021", "Line Protocol input is not UTF-8"))?;
+    let _guard = tokio::time::timeout(Duration::from_secs(2), app.ingest_lock.lock())
+        .await
+        .map_err(|_| Error::new("53300", "ingestion is busy"))?;
+    for attempt in 0..3 {
+        let current = app.node.read().await?;
+        if let Some(t) = &token
+            && let Some(old) = current.receipt(t, now)
+        {
+            old?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        let db = db.clone();
+        let data = text.to_owned();
+        let unit = unit.to_owned();
+        let mut command =
+            tokio::task::spawn_blocking(move || ingest::prepare(&current, &db, &data, &unit, now))
+                .await
+                .map_err(Error::internal)??;
+        command.token = token.clone();
+        match app.node.commit(command).await {
+            Err(e) if attempt < 2 && token.is_none() && e.code == "40001" => continue,
+            result => {
+                result?;
+                #[cfg(feature = "test-controls")]
+                crate::faults::crash(crate::faults::ACK);
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
+    }
+    Err(Error::conflict())
+}
+pub(crate) async fn series_query<T: Send + 'static>(
+    app: &App,
+    headers: &HeaderMap,
+    remote: Option<axum::Extension<auth::Identity>>,
+    run: impl FnOnce(
+        Arc<crate::engine::State>,
+        auth::Identity,
+        tokio_util::sync::CancellationToken,
+    ) -> Result<T>
+    + Send
+    + 'static,
+) -> Result<T> {
+    let identity = match remote {
+        Some(axum::Extension(id)) => id,
+        None => auth::authenticate(&app.node.config, headers)?,
+    };
+    if !identity.can_read() {
+        return Err(Error::forbidden());
+    }
+    let permit = app
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::new("53300", "query capacity exhausted"))?;
+    let current = app.node.read().await?;
+    let ms = current.setting(0, "QUERY_TIMEOUT_MS", 30_000);
+    let _timer = app.node.monitor.measure();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    tokio::time::timeout(
+        Duration::from_millis(ms),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            run(current, identity, cancel)
+        }),
+    )
+    .await
+    .map_err(|_| Error::new("57014", "query timeout"))?
+    .map_err(Error::internal)?
+}
+async fn query(
+    State(app): State<App>,
+    remote: Option<axum::Extension<auth::Identity>>,
+    headers: HeaderMap,
+    Query(mut params): Query<BTreeMap<String, String>>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>> {
+    if !body.is_empty() {
+        params.extend(
+            serde_urlencoded::from_bytes::<BTreeMap<String, String>>(&body)
+                .map_err(|_| Error::invalid("invalid query form"))?,
+        );
+    }
+    let sql = params
+        .remove("q")
+        .ok_or_else(|| Error::invalid("missing query"))?;
+    let db = params
+        .remove("db")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| app.node.config.database.clone());
+    let epoch = params
+        .get("epoch")
+        .filter(|v| !v.is_empty() && *v != "rfc3339")
+        .map(|v| ingest::precision(v))
+        .transpose()?;
+    if params.get("chunked").is_some_and(|s| s == "true") {
+        return Err(Error::unsupported("chunked results are not supported"));
+    }
+    series_query(&app, &headers, remote, move |s, id, cancel| {
+        let data = influx::execute(&s, &id, &db, &sql, &cancel)?;
+        Ok(Json(influx::response(data, epoch)))
+    })
+    .await
+}
+/// Content-free probes for a private load balancer. Do a real ReadIndex
+/// round-trip so an isolated former leader cannot pass based on local state.
+async fn ready(State(app): State<App>) -> impl IntoResponse {
+    health(app.node.read().await.is_ok())
+}
+async fn leader(State(app): State<App>) -> impl IntoResponse {
+    health(app.node.barrier().await.is_ok())
+}
+fn health(available: bool) -> impl IntoResponse {
+    let status = if available {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, [("cache-control", "no-store")])
+}
+async fn status(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
+    auth::authenticate(&app.node.config, &headers)?;
+    Ok(Json(app.node.status()))
+}
+#[cfg(feature = "test-controls")]
+async fn test_control(
+    State(app): State<App>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+) -> Result<impl IntoResponse> {
+    use std::sync::atomic::Ordering;
+    let n = &app.node;
+    if !n.config.test_controls || !n.config.local() {
+        return Err(Error::forbidden());
+    }
+    match action.as_str() {
+        "scan-start" | "scan-full" => crate::scan_stats::start(action == "scan-full"),
+        "scan-finish" => return Ok(Json(crate::scan_stats::finish())),
+        "footprint" | "usage" => {
+            let s = n.store.state.load_full();
+            let disk = n.store.disk.clone();
+            return Ok(Json(
+                tokio::task::spawn_blocking(move || {
+                    if action == "usage" {
+                        crate::scan_stats::usage(&disk)
+                    } else {
+                        crate::scan_stats::footprint(&s, &disk)
+                    }
+                })
+                .await
+                .map_err(Error::internal)?
+                .map_err(Error::internal)?,
+            ));
+        }
+        "pause-flush" => n.store.disk.gate.hold(true),
+        "resume-flush" => n.store.disk.gate.hold(false),
+        "expire-jobs" => app.jobs.clean(value::now() + 601_000_000_000),
+        "isolate" => n.net.isolated.store(true, Ordering::Release),
+        "connect" => n.net.isolated.store(false, Ordering::Release),
+        "compact" | "checkpoint" => {
+            n.checkpoint(action == "compact").await?;
+        }
+        "fingerprint" => {
+            let state = n.store.state.load_full();
+            let index = state.index;
+            let hash = tokio::task::spawn_blocking(move || state.fingerprint())
+                .await
+                .map_err(Error::internal)??;
+            return Ok(Json(json!({"index":index,"hash":hash})));
+        }
+        name if crate::faults::arm(name) => (),
+        _ => return Err(Error::invalid("unknown test control")),
+    }
+    Ok(Json(json!(n.status())))
+}
+
+fn data_routes(app: App) -> Router {
+    Router::new()
+        .merge(crate::prometheus::routes())
+        .route("/ping", get(ping))
+        .route("/write", post(write))
+        .route("/query", get(query).post(query))
+        .layer(DefaultBodyLimit::max(16 << 20))
+        .layer(tower_http::decompression::RequestDecompressionLayer::new().gzip(true))
+        .with_state(app)
+}
+fn admin_routes(app: App) -> anyhow::Result<Router> {
+    let r = Router::new()
+        .route("/health/ready", get(ready))
+        .route("/health/leader", get(leader))
+        .route("/cluster/status", get(status))
+        .route(
+            "/bulk",
+            get(crate::bulk::inventory)
+                .post(crate::bulk::import)
+                .layer(DefaultBodyLimit::max(8 << 20)),
+        )
+        .merge(crate::ui::routes())
+        .route("/cluster/backup", post(crate::backup::export))
+        .route(
+            "/cluster/membership",
+            post(crate::replication::membership::change),
+        )
+        .merge(crate::management::routes()?);
+    #[cfg(feature = "test-controls")]
+    let r = r.route("/test/{action}", post(test_control));
+    Ok(r.with_state(app))
+}
+pub async fn http(
+    listener: TcpListener,
+    tls: Option<RustlsConfig>,
+    router: Router,
+    lan: Option<(crate::config::LanReader, auth::Identity)>,
+) -> std::io::Result<()> {
+    let local = tls.is_none();
+    let router = router.layer(axum::middleware::from_fn(
+        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let lan = lan.clone();
+            async move {
+                use axum::http::{header, uri::Authority};
+                let mut remote_host = None;
+                if let Some((lan, identity)) = lan {
+                    let Some(peer) = req
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    else {
+                        return StatusCode::FORBIDDEN.into_response();
+                    };
+                    if !peer.ip().is_loopback() {
+                        let path = req.uri().path();
+                        if !lan.allows(peer.ip())
+                            || !(matches!(path, "/query" | "/ping") || path.starts_with("/api/v1/"))
+                        {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        remote_host = Some(lan.address);
+                        req.extensions_mut().insert(identity);
+                    }
+                }
+                let authority = req.uri().authority().cloned().or_else(|| {
+                    req.headers()
+                        .get(header::HOST)?
+                        .to_str()
+                        .ok()?
+                        .parse::<Authority>()
+                        .ok()
+                });
+                if let Some(ip) = remote_host {
+                    if !authority
+                        .as_ref()
+                        .is_some_and(|a| a.host() == ip.to_string())
+                    {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                } else if local
+                    && !authority.as_ref().is_some_and(|a| {
+                        matches!(a.host(), "localhost" | "host.docker.internal")
+                            || a.host()
+                                .trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    })
+                {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if let Some(origin) = req.headers().get(header::ORIGIN) {
+                    let expected = if local { "http" } else { "https" };
+                    let url = origin
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<axum::http::Uri>().ok());
+                    if url.is_none_or(|u| {
+                        u.scheme_str() != Some(expected) || u.authority() != authority.as_ref()
+                    }) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                }
+                let mut r = next.run(req).await;
+                r.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    axum::http::HeaderValue::from_static("nosniff"),
+                );
+                r.headers_mut().insert(
+                    header::X_FRAME_OPTIONS,
+                    axum::http::HeaderValue::from_static("DENY"),
+                );
+                r
+            }
+        },
+    ));
+    if let Some(tls) = tls {
+        axum_server::from_tcp_rustls(listener.into_std()?, tls)?
+            .serve(router.into_make_service())
+            .await
+    } else {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    }
+}
+async fn integrity(node: Replica) -> std::io::Result<()> {
+    loop {
+        // Avoid pinning a full generation for a day. Only retain a strong
+        // reference for the file being read, so compaction can reclaim space.
+        let files = node
+            .store
+            .state
+            .load()
+            .files()
+            .map(Arc::downgrade)
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let spacing = node.config.scrub_seconds as f64 / files.len() as f64;
+        for file in files {
+            // Stagger work over the sweep and cap average background reads
+            // at 32 MiB/s. Files retired while we slept can be skipped.
+            let Some(size) = file.upgrade().map(|b| b.meta.size) else {
+                continue;
+            };
+            sleep(Duration::from_secs_f64(
+                spacing.max(size as f64 / (32 << 20) as f64),
+            ))
+            .await;
+            let Some(block) = file.upgrade() else {
+                continue;
+            };
+            tokio::task::spawn_blocking(move || block.scrub())
+                .await?
+                .map_err(std::io::Error::other)?;
+        }
+    }
+}
+async fn maintenance(app: App) -> std::io::Result<()> {
+    let node = &app.node;
+    let mut last = Instant::now();
+    loop {
+        sleep(Duration::from_millis(250)).await;
+        if let Some(hash) = node.store.disk.fault.get() {
+            return Err(std::io::Error::other(format!(
+                "damaged storage segment {hash}"
+            )));
+        }
+        app.jobs.clean(value::now());
+        {
+            let mut slot = node.verification.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|(_, time, _)| time.elapsed() > Duration::from_secs(60))
+            {
+                *slot = None
+            }
+        }
+        if let Err(e) = node.metrics().running_state {
+            return Err(std::io::Error::other(e.to_string()));
+        }
+        let (bytes, threshold) = {
+            let s = node.store.state.load();
+            (
+                s.pending_bytes,
+                s.setting(node.config.node_id, "FLUSH_BATCH_BYTES", 16 << 20),
+            )
+        };
+        if bytes > 0
+            && (bytes >= threshold
+                || last.elapsed() >= Duration::from_secs(node.config.checkpoint_seconds))
+        {
+            node.raft
+                .trigger()
+                .snapshot()
+                .await
+                .map_err(std::io::Error::other)?;
+            last = Instant::now();
+        }
+    }
+}
+async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            signal=tokio::signal::ctrl_c()=>signal,
+            _=term.recv()=>Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
+    let c = Arc::new(config);
+    let channels = Channels::new(&c)?;
+    let bind = c.listeners();
+    let (api, pg, raft, admin) = tokio::try_join!(
+        TcpListener::bind(bind.http),
+        TcpListener::bind(bind.postgres),
+        TcpListener::bind(bind.raft),
+        TcpListener::bind(bind.admin)
+    )?;
+    let node = Replica::new(c.clone(), channels.client, bootstrap).await?;
+    let app = App::new(node.clone());
+    tracing::info!(
+        "MonsterDB {} node {} listening on HTTP {}, PostgreSQL {}, Raft {}, management {}",
+        env!("CARGO_PKG_VERSION"),
+        c.node_id,
+        bind.http,
+        bind.postgres,
+        bind.raft,
+        bind.admin
+    );
+    let mut services = tokio::task::JoinSet::new();
+    services.spawn(crate::tls::peers(
+        raft,
+        channels.peer,
+        rpc::router(node.clone()).merge(crate::management::peer_routes(app.clone())),
+    ));
+    let lan = if let Some(lan) = &c.lan_reader {
+        Some((lan.clone(), auth::Identity::lan_reader(&c)?))
+    } else {
+        None
+    };
+    services.spawn(http(
+        api,
+        channels.public.clone(),
+        data_routes(app.clone()),
+        lan,
+    ));
+    services.spawn(http(
+        admin,
+        channels.public,
+        admin_routes(app.clone())?,
+        None,
+    ));
+    services.spawn(postgres::listen(
+        pg,
+        node.clone(),
+        channels.pg,
+        app.slots.clone(),
+    ));
+    services.spawn(maintenance(app));
+    services.spawn(integrity(node.clone()));
+    services.spawn(crate::management::monitor(node.clone()));
+    let result = tokio::select! {
+        result=services.join_next()=>result.expect("server task")?,
+        result=stop_signal()=>result,
+    };
+    services.shutdown().await;
+    node.raft.shutdown().await?;
+    result?;
+    Ok(())
+}

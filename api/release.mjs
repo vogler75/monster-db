@@ -1,0 +1,100 @@
+// Release artifact check. Run with MONSTERDB_BIN pointing to a build made
+// with default features (also works on an extracted distribution).
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { createHash, randomInt } from "node:crypto"
+import { readFile, writeFile } from "node:fs/promises"
+import { createServer } from "node:net"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { Lab, Server, binary, fixture } from "./lab.mjs"
+
+async function base() {
+  for (let i = 0; i < 32; i++) {
+    const port = randomInt(18000, 48000)
+    const sockets = []
+    try {
+      for (let j = 0; j < 4; j++) {
+        const s = createServer()
+        await new Promise((ok, fail) => s.once("error", fail).listen(port + j, "127.0.0.1", ok))
+        sockets.push(s)
+      }
+      return String(port)
+    } catch (e) {
+      if (!["EADDRINUSE", "EACCES"].includes(e.code)) throw e
+    } finally {
+      await Promise.all(sockets.map((s) => new Promise((ok) => s.close(ok))))
+    }
+  }
+  throw Error("No free set of four ports")
+}
+
+const lab = await Lab.create({ size: 1, controls: false })
+const cli = (...args) =>
+  promisify(execFile)(binary, args, { cwd: lab.dir, windowsHide: true, timeout: 30000 })
+const nodePath = join(lab.dir, "test node")
+const configPath = join(nodePath, "node.json")
+let passed = false
+try {
+  const { stdout: version } = await cli("--version")
+  console.info("Testing", version.trim())
+  const { token, token_hash } = JSON.parse((await cli("token")).stdout)
+  assert.equal(token_hash, createHash("sha256").update(token).digest("hex"))
+  const port = await base()
+  const init = () => cli("init", "--dir", nodePath, "--database", "lab", "--base-port", port)
+  const { stdout } = await init()
+  assert(stdout.includes("http://127.0.0.1:" + (Number(port) + 3) + "/ui/"))
+  const template = await readFile(configPath, "utf8")
+  const config = JSON.parse(template)
+  assert.equal(config.profile, "standalone")
+  assert.equal(config.voters.length, 1)
+  await assert.rejects(init())
+  assert.equal(await readFile(configPath, "utf8"), template)
+  await cli("validate", "--config", configPath)
+  const reject = async (patch, pattern) => {
+    const bad = join(nodePath, "invalid.json")
+    await writeFile(bad, JSON.stringify({ ...config, ...patch }))
+    await assert.rejects(cli("validate", "--config", bad), (e) => pattern.test(e.stderr))
+  }
+  await reject({ test_controls: true }, /test controls require a test build/)
+  await reject({ http: "0.0.0.0:8086" }, /listener/)
+  await reject({ typo: true }, /unknown field/)
+  console.info(
+    "PASS CLI creation, safe defaults, access token, validation, rejected overwrites and disabled test controls"
+  )
+  const n = new Server(nodePath, config, lab)
+  lab.initial = lab.nodes = [n]
+  await n.start(true, { preserveConfig: true })
+  await lab.ready()
+  assert.equal((await fetch(n.admin + "/test/compact", { method: "POST" })).status, 404)
+  assert.equal((await fetch(n.admin + "/health/leader")).status, 200)
+  assert.equal((await fetch(n.admin + "/ui/")).status, 200)
+  await n.lp(await fixture("readings.lp"))
+  const c = await n.pg()
+  await c.query("CREATE TABLE release_check (id INTEGER PRIMARY KEY, source JSON, doc JSONB)")
+  const json = ' { "x" : 8, "x" : 9007199254740993 } '
+  await c.query("INSERT INTO release_check VALUES (1,$1,$2)", [json, json])
+  await lab.stop()
+  await assert.rejects(cli("serve", "--config", configPath, "--bootstrap"), (e) =>
+    /refusing to bootstrap initialized storage/.test(e.stderr)
+  )
+  await n.start(false, { preserveConfig: true })
+  await lab.ready()
+  const pg = await n.pg()
+  const got = await pg.query("SELECT source::text AS original, doc->>'x' AS x FROM release_check")
+  assert.deepEqual(got.rows, [{ original: json, x: "9007199254740993" }])
+  assert.equal((await pg.query("SELECT count(*) n FROM readings")).rows[0].n, "4")
+  assert.equal(
+    (await n.influx("SELECT mean(temperature) FROM readings WHERE machine='M7'")).results[0].series[0]
+      .values[0][1],
+    22
+  )
+  assert.equal((await n.data("{localNode{id}}")).localNode.id, "1")
+  assert.equal(await readFile(configPath, "utf8"), template)
+  passed = true
+  console.info(
+    "PASS packaged server, bootstrap guard, restart, JSON, JSONB, SQL, Line Protocol, InfluxQL, GraphQL and embedded UI"
+  )
+} finally {
+  await lab.close(!passed)
+}

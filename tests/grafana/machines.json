@@ -1,0 +1,118 @@
+{
+  "uid": "machine-telemetry",
+  "title": "Machine telemetry",
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "utc",
+  "editable": true,
+  "tags": [
+    "monsterdb",
+    "influxql"
+  ],
+  "time": {
+    "from": "2025-01-01T00:00:00.000Z",
+    "to": "2025-01-01T00:02:59.999Z"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "machine",
+        "type": "query",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "monsterdb"
+        },
+        "label": "Machine",
+        "query": "SHOW TAG VALUES FROM \"readings\" WITH KEY = \"machine\"",
+        "current": {
+          "text": "M7",
+          "value": "M7"
+        },
+        "refresh": 1,
+        "includeAll": false,
+        "multi": false,
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Selected machine",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "influxdb",
+        "uid": "monsterdb"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "showPoints": "always"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "SELECT mean(\"temperature\") AS \"avg_c\" FROM \"autogen\".\"readings\" WHERE (\"machine\" = '$machine') AND $timeFilter GROUP BY time(1m) fill(null)",
+          "alias": "Temperature",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "monsterdb"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "All machines",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "influxdb",
+        "uid": "monsterdb"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "showPoints": "always"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "resultFormat": "time_series",
+          "query": "SELECT mean(\"temperature\") AS \"avg_c\" FROM \"readings\" WHERE (\"machine\" =~ /^M[78]$/) AND $timeFilter GROUP BY time(1m), \"machine\" fill(null)",
+          "alias": "$tag_machine",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "monsterdb"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,405 @@
+//! Parse PostgreSQL tokens once. SQL/JSON options and the two MonsterDB
+//! measurement statements are recognized on tokens, never on string contents.
+use crate::{
+    error::{Error, Result},
+    value::Kind,
+};
+use sqlparser::{
+    ast::{
+        self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Statement,
+    },
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+    tokenizer::{Token, Tokenizer},
+};
+
+#[derive(Debug, Clone)]
+pub struct Series {
+    pub time: String,
+    pub tags: Vec<String>,
+}
+#[derive(Debug, Clone)]
+pub struct InfluxView {
+    pub name: String,
+    pub table: String,
+    pub time: String,
+    pub tags: Vec<(String, String)>,
+    pub fields: Vec<(String, String)>,
+}
+#[derive(Debug, Clone)]
+pub enum Sql {
+    Standard(Box<Statement>),
+    Series(Box<ast::CreateTable>, Series),
+    CreateView(InfluxView),
+    DropView(String),
+}
+impl Sql {
+    pub fn statement(&self) -> Option<&Statement> {
+        if let Self::Standard(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn read_only(&self) -> bool {
+        matches!(self.statement(), Some(Statement::Query(_)))
+            || matches!(self.statement(),Some(Statement::Explain{statement,..}) if matches!(statement.as_ref(),Statement::Query(_)))
+    }
+}
+pub fn ident(i: &Ident) -> String {
+    if i.quote_style.is_some() {
+        i.value.clone()
+    } else {
+        i.value.to_lowercase()
+    }
+}
+pub fn name(n: &ObjectName) -> Result<String> {
+    match n.0.as_slice() {
+        [v] => v.as_ident().map(ident),
+        [p, v] if p.as_ident().map(ident).as_deref() == Some("public") => v.as_ident().map(ident),
+        _ => None,
+    }
+    .ok_or_else(|| Error::unsupported("expected an unqualified or public table or column name"))
+}
+pub fn column(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Identifier(i) => Some(ident(i)),
+        Expr::CompoundIdentifier(v) => v.last().map(ident),
+        Expr::Nested(v) => column(v),
+        _ => None,
+    }
+}
+pub fn string(e: &Expr) -> Option<String> {
+    if let Expr::Value(v) = e {
+        v.value.clone().into_string()
+    } else {
+        None
+    }
+}
+pub fn function(e: &Expr) -> Option<(String, Vec<&Expr>)> {
+    let Expr::Function(f) = e else { return None };
+    let FunctionArguments::List(args) = &f.args else {
+        return None;
+    };
+    let mut values = vec![];
+    for a in &args.args {
+        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = a {
+            values.push(expr)
+        } else {
+            return None;
+        }
+    }
+    Some((f.name.to_string().to_lowercase(), values))
+}
+pub fn parse(sql: &str) -> Result<Vec<Sql>> {
+    if sql.len() > 8 << 20 {
+        return Err(Error::limit("statement too large"));
+    }
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .map_err(|e| Error::syntax(e.to_string()))?;
+    let tokens = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .flat_map(|t| match t {
+            Token::CustomBinaryOperator(v) if matches!(v.as_str(), "->>-" | "->-") => [
+                Some(if v == "->>-" {
+                    Token::LongArrow
+                } else {
+                    Token::Arrow
+                }),
+                Some(Token::Minus),
+            ],
+            t => [Some(t), None],
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    if tokens.len() > 200_000 {
+        return Err(Error::limit("too many SQL tokens"));
+    }
+    let mut statements = vec![];
+    for ts in tokens
+        .split(|t| t == &Token::SemiColon)
+        .filter(|s| !s.is_empty())
+    {
+        if statements.len() >= 256 {
+            return Err(Error::limit("too many statements"));
+        }
+        statements.push(parse_tokens(ts)?);
+    }
+    Ok(statements)
+}
+pub fn one(sql: &str) -> Result<Sql> {
+    let mut statements = parse(sql)?;
+    if statements.len() != 1 {
+        return Err(Error::syntax("expected exactly one statement"));
+    }
+    Ok(statements.remove(0))
+}
+
+fn eq(t: Option<&Token>, s: &str) -> bool {
+    matches!(t,Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(s))
+}
+fn close(t: &[Token], i: usize) -> Result<usize> {
+    let mut depth = 0;
+    for (j, token) in t.iter().enumerate().skip(i) {
+        match token {
+            Token::LParen => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(Error::limit("SQL nesting limit"));
+                }
+            }
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(j);
+                }
+            }
+            _ => (),
+        }
+    }
+    Err(Error::syntax("unclosed parenthesis"))
+}
+fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
+    let mut t = Cursor(tokens);
+    if t.accept("CREATE") {
+        if t.accept("INFLUX") {
+            t.require("VIEW")?;
+            let name = t.id()?;
+            t.require("ON")?;
+            let table = t.id()?;
+            t.require("TIME")?;
+            let time = t.id()?;
+            let tags = if t.accept("TAGS") {
+                t.mappings(true)?
+            } else {
+                vec![]
+            };
+            t.require("FIELDS")?;
+            let fields = t.mappings(true)?;
+            t.end()?;
+            return Ok(Sql::CreateView(InfluxView {
+                name,
+                table,
+                time,
+                tags,
+                fields,
+            }));
+        }
+        if t.accept("TIMESERIES") || (t.accept("TIME") && t.accept("SERIES")) {
+            t.require("TABLE")?;
+            let i =
+                t.0.iter()
+                    .position(|v| *v == Token::LParen)
+                    .ok_or_else(|| Error::syntax("expected table definition"))?;
+            let end = close(t.0, i)?;
+            let mut def = vec![
+                Token::make_word("CREATE", None),
+                Token::make_word("TABLE", None),
+            ];
+            def.extend_from_slice(&t.0[..=end]);
+            t.0 = &t.0[end + 1..];
+            t.require("TIME")?;
+            let time = t.id()?;
+            let tags = if t.accept("TAGS") {
+                t.mappings(false)?.into_iter().map(|(k, _)| k).collect()
+            } else {
+                vec![]
+            };
+            t.end()?;
+            let Statement::CreateTable(create) = standard(&def)? else {
+                return Err(Error::syntax("expected CREATE TABLE"));
+            };
+            return Ok(Sql::Series(Box::new(create), Series { time, tags }));
+        }
+    } else if t.accept("DROP") && t.accept("INFLUX") {
+        t.require("VIEW")?;
+        let name = t.id()?;
+        t.end()?;
+        return Ok(Sql::DropView(name));
+    }
+    Ok(Sql::Standard(Box::new(standard(tokens)?)))
+}
+fn standard(tokens: &[Token]) -> Result<Statement> {
+    let mut tokens = tokens.to_vec();
+    // Work from right to left so a nested JSON_VALUE is already normalized.
+    for i in (0..tokens.len()).rev() {
+        if !eq(tokens.get(i), "JSON_VALUE") || tokens.get(i + 1) != Some(&Token::LParen) {
+            continue;
+        }
+        let end = close(&tokens, i + 1)?;
+        let mut depth = 0;
+        let mut split = None;
+        for (j, t) in tokens.iter().enumerate().take(end).skip(i + 2) {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Comma if depth == 0 => {
+                    split = Some(j);
+                    break;
+                }
+                _ => (),
+            }
+        }
+        let j = split.ok_or_else(|| Error::syntax("JSON_VALUE requires a path"))?;
+        if !matches!(tokens.get(j + 1), Some(Token::SingleQuotedString(_))) {
+            return Err(Error::syntax("expected a constant JSON path"));
+        }
+        let mut cursor = Cursor(&tokens[j + 2..end]);
+        let kind = if cursor.accept("RETURNING") {
+            let n = cursor
+                .0
+                .iter()
+                .position(|t| eq(Some(t), "NULL") || eq(Some(t), "ERROR"))
+                .unwrap_or(cursor.0.len());
+            let type_name = cursor.0[..n]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(" (", "(");
+            cursor.0 = &cursor.0[n..];
+            Kind::from_name(&type_name)?
+        } else {
+            Kind::Text
+        };
+        if kind.document() {
+            return Err(Error::invalid("JSON_VALUE target must be scalar"));
+        }
+        let mut flags = [None, None];
+        while !cursor.0.is_empty() {
+            let error = if cursor.accept("ERROR") {
+                true
+            } else {
+                cursor.require("NULL")?;
+                false
+            };
+            cursor.require("ON")?;
+            let pos = if cursor.accept("EMPTY") {
+                0
+            } else {
+                cursor.require("ERROR")?;
+                1
+            };
+            if flags[pos].replace(error).is_some() {
+                return Err(Error::syntax("duplicate JSON_VALUE policy"));
+            }
+        }
+        let extra = flags.into_iter().flat_map(|f| {
+            [
+                Token::Comma,
+                Token::make_word(if f.unwrap_or(false) { "TRUE" } else { "FALSE" }, None),
+            ]
+        });
+        tokens.splice(j + 2..end, extra);
+        let suffix = match kind {
+            Kind::Decimal(p, s) => format!("decimal_{p}_{s}"),
+            _ => kind.api().to_lowercase(),
+        };
+        tokens[i] = Token::make_word(&format!("mdb_value_{suffix}"), None);
+    }
+    let mut parsed = Parser::new(&PostgreSqlDialect {})
+        .with_recursion_limit(64)
+        .with_tokens(tokens)
+        .parse_statements()
+        .map_err(|e| Error::syntax(e.to_string()))?;
+    if parsed.len() != 1 {
+        return Err(Error::syntax("expected one SQL statement"));
+    }
+    Ok(parsed.remove(0))
+}
+pub fn value_kind(f: &str) -> Result<Kind> {
+    let t = f
+        .strip_prefix("mdb_value_")
+        .ok_or_else(|| Error::invalid("expected JSON_VALUE"))?;
+    if let Some(params) = t.strip_prefix("decimal_") {
+        Kind::from_name(&format!("DECIMAL({})", params.replace('_', ",")))
+    } else {
+        Kind::from_name(t)
+    }
+}
+struct Cursor<'a>(&'a [Token]);
+impl Cursor<'_> {
+    fn accept(&mut self, s: &str) -> bool {
+        if eq(self.0.first(), s) {
+            self.0 = &self.0[1..];
+            true
+        } else {
+            false
+        }
+    }
+    fn require(&mut self, s: &str) -> Result<()> {
+        if !self.accept(s) {
+            return Err(Error::syntax(format!("expected {s}")));
+        }
+        Ok(())
+    }
+    fn end(&self) -> Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::syntax("unexpected trailing tokens"))
+        }
+    }
+    fn id(&mut self) -> Result<String> {
+        let Some(Token::Word(w)) = self.0.first() else {
+            return Err(Error::syntax("expected identifier"));
+        };
+        self.0 = &self.0[1..];
+        Ok(if w.quote_style.is_some() {
+            w.value.clone()
+        } else {
+            w.value.to_lowercase()
+        })
+    }
+    fn mappings(&mut self, aliases: bool) -> Result<Vec<(String, String)>> {
+        if self.0.first() != Some(&Token::LParen) {
+            return Err(Error::syntax("expected ("));
+        }
+        self.0 = &self.0[1..];
+        let mut v = vec![];
+        while self.0.first() != Some(&Token::RParen) {
+            let id = self.id()?;
+            let alias = if aliases && self.accept("AS") {
+                self.id()?
+            } else {
+                id.clone()
+            };
+            v.push((id, alias));
+            if self.0.first() != Some(&Token::Comma) {
+                break;
+            }
+            self.0 = &self.0[1..];
+        }
+        if self.0.first() != Some(&Token::RParen) {
+            return Err(Error::syntax("expected )"));
+        }
+        self.0 = &self.0[1..];
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_examples() {
+        for block in include_str!("../../JSON_SQL.md")
+            .split("\u{60}\u{60}\u{60}sql\n")
+            .skip(1)
+        {
+            parse(block.split("\u{60}\u{60}\u{60}").next().unwrap()).unwrap();
+        }
+        let query =
+            one("select 'JSON_VALUE(x; y)' as j, 'it''s ok', payload ? 'x' from t").unwrap();
+        assert!(
+            query
+                .statement()
+                .unwrap()
+                .to_string()
+                .contains("JSON_VALUE(x; y)")
+        );
+        assert!(one("select 1; select 2").is_err());
+    }
+}

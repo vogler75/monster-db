@@ -1,0 +1,765 @@
+{
+  "generatedAt": "2026-12-24T20:50:11.209Z",
+  "host": {
+    "os": "win32 10.0.26300",
+    "arch": "x64",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1240P",
+    "threads": 16,
+    "ramBytes": 68271624192
+  },
+  "client": "v24.21.0",
+  "binary": "rc-011.exe",
+  "version": "0.1.1",
+  "binaryBytes": 178446848,
+  "binarySha256": "954b2aa0bf1984fa536856f79841fed29f65b7b3897586cc50a606c4103f05d6",
+  "quick": false,
+  "runs": 25,
+  "points": 1000000,
+  "devices": 100,
+  "ticks": 10000,
+  "days": 30,
+  "latePercent": 5,
+  "load": {
+    "ms": 19338.913,
+    "samples": 91,
+    "clusterDiskPeakBytes": 69307608,
+    "clusterRssPeakBytes": 1152696320,
+    "perNode": [
+      {
+        "node": 1,
+        "ioReadBytes": 13351889,
+        "ioWriteBytes": 166071775,
+        "cpuMs": 12907,
+        "logBytesAppended": 87639395,
+        "parquetBytesWritten": 642655,
+        "rssPeakBytes": 389554176,
+        "diskPeakBytes": 24501948,
+        "diskStartBytes": 114781,
+        "diskFinalBytes": 24501948
+      },
+      {
+        "node": 2,
+        "ioReadBytes": 12303608,
+        "ioWriteBytes": 166076021,
+        "cpuMs": 8234,
+        "logBytesAppended": 87639395,
+        "parquetBytesWritten": 642805,
+        "rssPeakBytes": 383025152,
+        "diskPeakBytes": 22404946,
+        "diskStartBytes": 82013,
+        "diskFinalBytes": 22404946
+      },
+      {
+        "node": 3,
+        "ioReadBytes": 12293349,
+        "ioWriteBytes": 166067693,
+        "cpuMs": 8078,
+        "logBytesAppended": 87639395,
+        "parquetBytesWritten": 638573,
+        "rssPeakBytes": 380116992,
+        "diskPeakBytes": 22400714,
+        "diskStartBytes": 82013,
+        "diskFinalBytes": 22400714
+      }
+    ],
+    "value": {
+      "input": {
+        "bytes": 68999001,
+        "ms": 18205.248,
+        "pointsPerSecond": 54928.9,
+        "ackMs": {
+          "samples": 1000,
+          "min": 12.567,
+          "p50": 16.73,
+          "p95": 24.063,
+          "p99": 46.156,
+          "max": 75.968
+        }
+      },
+      "storage": [
+        {
+          "fileCount": 71,
+          "groupCount": 101,
+          "index": 1003,
+          "indexPayloadBytes": 97129900,
+          "liveRows": 1000100,
+          "logPayloadBytes": 2804096,
+          "metadataPayloadBytes": 6329,
+          "parquetBytes": 642655,
+          "redbFileBytes": 23859200,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 71,
+          "groupCount": 101,
+          "index": 1003,
+          "indexPayloadBytes": 97129900,
+          "liveRows": 1000100,
+          "logPayloadBytes": 2804096,
+          "metadataPayloadBytes": 6329,
+          "parquetBytes": 642805,
+          "redbFileBytes": 21762048,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 70,
+          "groupCount": 100,
+          "index": 1003,
+          "indexPayloadBytes": 97129900,
+          "liveRows": 1000100,
+          "logPayloadBytes": 2804096,
+          "metadataPayloadBytes": 6255,
+          "parquetBytes": 638573,
+          "redbFileBytes": 21762048,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        }
+      ]
+    }
+  },
+  "compaction": {
+    "ms": 2257.044,
+    "samples": 10,
+    "clusterDiskPeakBytes": 70855730,
+    "clusterRssPeakBytes": 1146609664,
+    "perNode": [
+      {
+        "node": 1,
+        "ioReadBytes": 2167658,
+        "ioWriteBytes": 565648,
+        "cpuMs": 1671,
+        "logBytesAppended": 0,
+        "parquetBytesWritten": 540752,
+        "rssPeakBytes": 383725568,
+        "diskPeakBytes": 25011131,
+        "diskStartBytes": 24501948,
+        "diskFinalBytes": 24400045
+      },
+      {
+        "node": 2,
+        "ioReadBytes": 2170034,
+        "ioWriteBytes": 565648,
+        "cpuMs": 1578,
+        "logBytesAppended": 0,
+        "parquetBytesWritten": 540752,
+        "rssPeakBytes": 382160896,
+        "diskPeakBytes": 22922704,
+        "diskStartBytes": 22404946,
+        "diskFinalBytes": 22302893
+      },
+      {
+        "node": 3,
+        "ioReadBytes": 2162375,
+        "ioWriteBytes": 565648,
+        "cpuMs": 1563,
+        "logBytesAppended": 0,
+        "parquetBytesWritten": 540752,
+        "rssPeakBytes": 380723200,
+        "diskPeakBytes": 22921895,
+        "diskStartBytes": 22400714,
+        "diskFinalBytes": 22302893
+      }
+    ],
+    "value": [
+      {
+        "fileCount": 61,
+        "groupCount": 91,
+        "index": 1003,
+        "indexPayloadBytes": 97129900,
+        "liveRows": 1000100,
+        "logPayloadBytes": 2804096,
+        "metadataPayloadBytes": 5589,
+        "parquetBytes": 540752,
+        "redbFileBytes": 23859200,
+        "retryParquetBytes": 0,
+        "retryRows": 0
+      },
+      {
+        "fileCount": 61,
+        "groupCount": 91,
+        "index": 1003,
+        "indexPayloadBytes": 97129900,
+        "liveRows": 1000100,
+        "logPayloadBytes": 2804096,
+        "metadataPayloadBytes": 5589,
+        "parquetBytes": 540752,
+        "redbFileBytes": 21762048,
+        "retryParquetBytes": 0,
+        "retryRows": 0
+      },
+      {
+        "fileCount": 61,
+        "groupCount": 91,
+        "index": 1003,
+        "indexPayloadBytes": 97129900,
+        "liveRows": 1000100,
+        "logPayloadBytes": 2804096,
+        "metadataPayloadBytes": 5589,
+        "parquetBytes": 540752,
+        "redbFileBytes": 21762048,
+        "retryParquetBytes": 0,
+        "retryRows": 0
+      }
+    ]
+  },
+  "io": [
+    {
+      "node": 1,
+      "applicationWriteRatio": 1.287,
+      "parquetRewriteRatio": 2.188
+    },
+    {
+      "node": 2,
+      "applicationWriteRatio": 1.287,
+      "parquetRewriteRatio": 2.189
+    },
+    {
+      "node": 3,
+      "applicationWriteRatio": 1.287,
+      "parquetRewriteRatio": 2.181
+    }
+  ],
+  "checks": [
+    {
+      "name": "single",
+      "protocol": "sql",
+      "text": "SELECT date_bin(INTERVAL '1 minute', \"time\", TIMESTAMPTZ '1970-01-01 00:00:00+00') AS bucket,avg(temperature) AS v FROM sensors WHERE machine='D007' AND \"time\" >= TIMESTAMPTZ '2025-01-30T00:00:00.000Z' AND \"time\" < TIMESTAMPTZ '2025-01-31T00:00:00.000Z' GROUP BY 1 ORDER BY 1",
+      "rows": 334,
+      "indexed": {
+        "ms": 25.124,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 1,
+        "forced": false,
+        "groups": 1,
+        "keysExamined": 334,
+        "parquetBytesRead": 1705,
+        "parquetBytesWritten": 0,
+        "reads": 1,
+        "rowsDecoded": 334,
+        "rowsDelivered": 334
+      },
+      "full": {
+        "ms": 430.69,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 60,
+        "forced": true,
+        "groups": 90,
+        "keysExamined": 1000000,
+        "parquetBytesRead": 117497,
+        "parquetBytesWritten": 0,
+        "reads": 90,
+        "rowsDecoded": 1000000,
+        "rowsDelivered": 1000000
+      },
+      "warm": {
+        "samples": 25,
+        "min": 6.454,
+        "p50": 7.656,
+        "p95": 9.34,
+        "p99": 9.665,
+        "max": 9.665
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 5.623,
+        "p50": 7.922,
+        "p95": 8.912,
+        "p99": 9.53,
+        "max": 9.53
+      }
+    },
+    {
+      "name": "single",
+      "protocol": "influx",
+      "text": "SELECT mean(temperature) AS v FROM sensors WHERE machine='D007' AND \"time\" >= 1738195200000ms AND \"time\" < 1738281600000ms GROUP BY time(1m) fill(none)",
+      "rows": 334,
+      "indexed": {
+        "ms": 5.765,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 1,
+        "forced": false,
+        "groups": 1,
+        "keysExamined": 334,
+        "parquetBytesRead": 1705,
+        "parquetBytesWritten": 0,
+        "reads": 1,
+        "rowsDecoded": 334,
+        "rowsDelivered": 334
+      },
+      "full": {
+        "ms": 330.506,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 60,
+        "forced": true,
+        "groups": 90,
+        "keysExamined": 1000000,
+        "parquetBytesRead": 117497,
+        "parquetBytesWritten": 0,
+        "reads": 90,
+        "rowsDecoded": 1000000,
+        "rowsDelivered": 1000000
+      },
+      "warm": {
+        "samples": 25,
+        "min": 2.956,
+        "p50": 3.495,
+        "p95": 4.55,
+        "p99": 5.508,
+        "max": 5.508
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 2.642,
+        "p50": 3.383,
+        "p95": 4.488,
+        "p99": 4.628,
+        "max": 4.628
+      }
+    },
+    {
+      "name": "overview",
+      "protocol": "sql",
+      "text": "SELECT machine, max(\"time\") AS last_at, last_value(temperature ORDER BY \"time\") AS v FROM sensors WHERE \"time\" >= TIMESTAMPTZ '2025-01-30T23:45:00.000Z' AND \"time\" < TIMESTAMPTZ '2025-01-31T00:00:00.000Z' GROUP BY machine ORDER BY machine",
+      "rows": 100,
+      "indexed": {
+        "ms": 7.893,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 2,
+        "forced": false,
+        "groups": 3,
+        "keysExamined": 400,
+        "parquetBytesRead": 4000,
+        "parquetBytesWritten": 0,
+        "reads": 2,
+        "rowsDecoded": 400,
+        "rowsDelivered": 400
+      },
+      "full": {
+        "ms": 328.111,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 60,
+        "forced": true,
+        "groups": 90,
+        "keysExamined": 1000000,
+        "parquetBytesRead": 117497,
+        "parquetBytesWritten": 0,
+        "reads": 90,
+        "rowsDecoded": 1000000,
+        "rowsDelivered": 1000000
+      },
+      "warm": {
+        "samples": 25,
+        "min": 4.7,
+        "p50": 5.492,
+        "p95": 6.101,
+        "p99": 6.233,
+        "max": 6.233
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 5.368,
+        "p50": 7.382,
+        "p95": 9.832,
+        "p99": 11.612,
+        "max": 11.612
+      }
+    },
+    {
+      "name": "overview",
+      "protocol": "influx",
+      "text": "SELECT last(temperature) AS v FROM sensors WHERE \"time\" >= 1738280700000ms AND \"time\" < 1738281600000ms GROUP BY machine",
+      "rows": 100,
+      "indexed": {
+        "ms": 11.664,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 2,
+        "forced": false,
+        "groups": 3,
+        "keysExamined": 400,
+        "parquetBytesRead": 4000,
+        "parquetBytesWritten": 0,
+        "reads": 2,
+        "rowsDecoded": 400,
+        "rowsDelivered": 400
+      },
+      "full": {
+        "ms": 284.417,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 60,
+        "forced": true,
+        "groups": 90,
+        "keysExamined": 1000000,
+        "parquetBytesRead": 117497,
+        "parquetBytesWritten": 0,
+        "reads": 90,
+        "rowsDecoded": 1000000,
+        "rowsDelivered": 1000000
+      },
+      "warm": {
+        "samples": 25,
+        "min": 3.074,
+        "p50": 3.966,
+        "p95": 4.932,
+        "p99": 5.009,
+        "max": 5.009
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 3.152,
+        "p50": 4.555,
+        "p95": 6.445,
+        "p99": 7.017,
+        "max": 7.017
+      }
+    },
+    {
+      "name": "trend",
+      "protocol": "sql",
+      "text": "SELECT date_bin(INTERVAL '1 hour', \"time\", TIMESTAMPTZ '1970-01-01 00:00:00+00') AS bucket,min(temperature) AS lo,max(temperature) AS hi,avg(temperature) AS v FROM sensors WHERE machine LIKE 'D00_' AND \"time\" >= TIMESTAMPTZ '2025-01-01T00:00:00.000Z' AND \"time\" < TIMESTAMPTZ '2025-01-31T00:00:00.000Z' GROUP BY 1 ORDER BY 1",
+      "rows": 720,
+      "indexed": {
+        "ms": 60.563,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 30,
+        "forced": false,
+        "groups": 30,
+        "keysExamined": 100000,
+        "parquetBytesRead": 50483,
+        "parquetBytesWritten": 0,
+        "reads": 30,
+        "rowsDecoded": 100000,
+        "rowsDelivered": 100000
+      },
+      "full": {
+        "ms": 346.729,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 60,
+        "forced": true,
+        "groups": 90,
+        "keysExamined": 1000000,
+        "parquetBytesRead": 117497,
+        "parquetBytesWritten": 0,
+        "reads": 90,
+        "rowsDecoded": 1000000,
+        "rowsDelivered": 1000000
+      },
+      "warm": {
+        "samples": 25,
+        "min": 35.747,
+        "p50": 41.596,
+        "p95": 56.067,
+        "p99": 57.23,
+        "max": 57.23
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 43.718,
+        "p50": 47.464,
+        "p95": 68.691,
+        "p99": 69.196,
+        "max": 69.196
+      }
+    },
+    {
+      "name": "trend",
+      "protocol": "influx",
+      "text": "SELECT min(temperature) AS lo,max(temperature) AS hi,mean(temperature) AS v FROM sensors WHERE machine =~ /^D00[0-9]$/ AND \"time\" >= 1735689600000ms AND \"time\" < 1738281600000ms GROUP BY time(1h) fill(none)",
+      "rows": 720,
+      "indexed": {
+        "ms": 40.175,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 30,
+        "forced": false,
+        "groups": 30,
+        "keysExamined": 100000,
+        "parquetBytesRead": 50483,
+        "parquetBytesWritten": 0,
+        "reads": 30,
+        "rowsDecoded": 100000,
+        "rowsDelivered": 100000
+      },
+      "full": {
+        "ms": 296.373,
+        "columns": [
+          "machine",
+          "temperature",
+          "time"
+        ],
+        "files": 60,
+        "forced": true,
+        "groups": 90,
+        "keysExamined": 1000000,
+        "parquetBytesRead": 117497,
+        "parquetBytesWritten": 0,
+        "reads": 90,
+        "rowsDecoded": 1000000,
+        "rowsDelivered": 1000000
+      },
+      "warm": {
+        "samples": 25,
+        "min": 37.971,
+        "p50": 42.534,
+        "p95": 51.157,
+        "p99": 53.924,
+        "max": 53.924
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 47.363,
+        "p50": 54.616,
+        "p95": 66.82,
+        "p99": 68.113,
+        "max": 68.113
+      }
+    },
+    {
+      "name": "lookup",
+      "protocol": "sql",
+      "text": "SELECT machine,site FROM machines WHERE machine='D007'",
+      "rows": 1,
+      "indexed": {
+        "ms": 2.793,
+        "columns": [
+          "machine",
+          "site"
+        ],
+        "files": 1,
+        "forced": false,
+        "groups": 1,
+        "keysExamined": 1,
+        "parquetBytesRead": 354,
+        "parquetBytesWritten": 0,
+        "reads": 1,
+        "rowsDecoded": 1,
+        "rowsDelivered": 1
+      },
+      "full": {
+        "ms": 2.489,
+        "columns": [
+          "machine",
+          "site"
+        ],
+        "files": 1,
+        "forced": true,
+        "groups": 1,
+        "keysExamined": 100,
+        "parquetBytesRead": 354,
+        "parquetBytesWritten": 0,
+        "reads": 1,
+        "rowsDecoded": 100,
+        "rowsDelivered": 100
+      },
+      "warm": {
+        "samples": 25,
+        "min": 1.835,
+        "p50": 1.98,
+        "p95": 2.254,
+        "p99": 2.337,
+        "max": 2.337
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 2.59,
+        "p50": 3.653,
+        "p95": 4.787,
+        "p99": 5.591,
+        "max": 5.591
+      }
+    },
+    {
+      "name": "join",
+      "protocol": "sql",
+      "text": "SELECT m.machine,m.site,count(*) AS points,avg(s.temperature) AS v FROM machines m JOIN sensors s ON s.machine=m.machine WHERE s.\"time\" >= TIMESTAMPTZ '2025-01-30T23:59:00.000Z' AND s.\"time\" < TIMESTAMPTZ '2025-01-31T00:00:00.000Z' GROUP BY m.machine,m.site ORDER BY m.machine",
+      "rows": 100,
+      "indexed": {
+        "ms": 6.03,
+        "columns": [
+          "machine",
+          "site",
+          "temperature",
+          "time"
+        ],
+        "files": 3,
+        "forced": false,
+        "groups": 4,
+        "keysExamined": 200,
+        "parquetBytesRead": 4354,
+        "parquetBytesWritten": 0,
+        "reads": 3,
+        "rowsDecoded": 200,
+        "rowsDelivered": 200
+      },
+      "full": {
+        "ms": 275.546,
+        "columns": [
+          "machine",
+          "site",
+          "temperature",
+          "time"
+        ],
+        "files": 61,
+        "forced": true,
+        "groups": 91,
+        "keysExamined": 1000100,
+        "parquetBytesRead": 117851,
+        "parquetBytesWritten": 0,
+        "reads": 91,
+        "rowsDecoded": 1000100,
+        "rowsDelivered": 1000100
+      },
+      "warm": {
+        "samples": 25,
+        "min": 4.894,
+        "p50": 5.065,
+        "p95": 6.289,
+        "p99": 7.002,
+        "max": 7.002
+      },
+      "duringWrites": {
+        "samples": 25,
+        "min": 5.923,
+        "p50": 8.147,
+        "p95": 9.881,
+        "p99": 10.537,
+        "max": 10.537
+      }
+    }
+  ],
+  "cold": [
+    {
+      "rep": 1,
+      "restartMs": 1370.679,
+      "firstQueryMs": {
+        "sql-single": 10.464,
+        "influx-single": 2.923,
+        "sql-overview": 4.761,
+        "influx-overview": 3.155,
+        "sql-trend": 33.999,
+        "influx-trend": 34.335,
+        "sql-lookup": 2.812,
+        "sql-join": 5.222
+      }
+    },
+    {
+      "rep": 2,
+      "restartMs": 1434.509,
+      "firstQueryMs": {
+        "sql-single": 16.874,
+        "influx-single": 3.144,
+        "sql-overview": 5.638,
+        "influx-overview": 4.042,
+        "sql-trend": 36.957,
+        "influx-trend": 34.577,
+        "sql-lookup": 3.028,
+        "sql-join": 5.579
+      }
+    },
+    {
+      "rep": 3,
+      "restartMs": 1424.947,
+      "firstQueryMs": {
+        "sql-single": 11.467,
+        "influx-single": 3.073,
+        "sql-overview": 5.183,
+        "influx-overview": 2.989,
+        "sql-trend": 35.088,
+        "influx-trend": 38.731,
+        "sql-lookup": 2.729,
+        "sql-join": 5.766
+      }
+    },
+    {
+      "rep": 4,
+      "restartMs": 1573.458,
+      "firstQueryMs": {
+        "sql-single": 10.982,
+        "influx-single": 4.562,
+        "sql-overview": 6.71,
+        "influx-overview": 4.179,
+        "sql-trend": 39.037,
+        "influx-trend": 48.812,
+        "sql-lookup": 2.986,
+        "sql-join": 6.612
+      }
+    },
+    {
+      "rep": 5,
+      "restartMs": 1514.172,
+      "firstQueryMs": {
+        "sql-single": 11.2,
+        "influx-single": 4.122,
+        "sql-overview": 4.452,
+        "influx-overview": 2.872,
+        "sql-trend": 33.863,
+        "influx-trend": 35.115,
+        "sql-lookup": 2.553,
+        "sql-join": 5.31
+      }
+    }
+  ],
+  "ack100": {
+    "baseline": {
+      "samples": 272,
+      "min": 5.279,
+      "p50": 6.825,
+      "p95": 10.028,
+      "p99": 24.903,
+      "max": 33.214
+    },
+    "withQueries": {
+      "samples": 450,
+      "min": 6.139,
+      "p50": 7.644,
+      "p95": 10.381,
+      "p99": 12.003,
+      "max": 15.328
+    },
+    "verifiedRows": 72200
+  }
+}

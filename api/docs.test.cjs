@@ -1,0 +1,34 @@
+const test = require("node:test")
+const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const path = require("node:path")
+const root = path.resolve(__dirname, "..")
+const load = (name) => fs.readFileSync(path.resolve(root, name), "utf8")
+
+test("local links, heading anchors and fenced examples in the English guides", () => {
+  const files = [...fs.readdirSync(root).filter((name) => name.endsWith(".md")), "tests/cluster/README.md"]
+  assert(files.includes("ARCHITECTURE.md") && files.includes("JSON_SQL.md"))
+  for (const name of files) {
+    const text = load(name)
+    assert.equal((text.match(/^\x60\x60\x60/gm) ?? []).length % 2, 0, name)
+    assert(!text.includes("\u00a7"), name)
+    for (const [, url] of text.matchAll(/\]\(([^)]+)\)/g)) {
+      if (/^https?:/.test(url)) continue
+      const [file, id] = decodeURIComponent(url).split("#")
+      const target = file ? path.resolve(root, path.dirname(name), file) : path.resolve(root, name)
+      assert(fs.existsSync(target), name + " -> " + url)
+      if (id) {
+        const anchors = Array.from(load(target).matchAll(/^#+ (.+)$/gm), (m) =>
+          m[1]
+            .trim()
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+            .replace(/\s/g, "-")
+        )
+        assert(anchors.includes(id), name + " -> " + url)
+      }
+    }
+    for (const [, body] of text.matchAll(/^\x60{3}json\r?\n([\s\S]*?)^\x60{3}/gm)) JSON.parse(body)
+  }
+  assert.equal((load("JSON_SQL.md").match(/^\x60{3}sql$/gm) ?? []).length, 6)
+})

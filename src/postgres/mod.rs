@@ -1,0 +1,500 @@
+pub mod codec;
+use crate::{
+    auth,
+    error::Error,
+    replication::cluster::Replica,
+    sql::{
+        session::{Backend, Session},
+        syntax::{self, Sql},
+    },
+    value::{Field, Kind, Value},
+};
+use async_trait::async_trait;
+use codec::pg;
+use futures::{Sink, SinkExt};
+use pgwire::{
+    api::{
+        ClientInfo, ClientPortalStore, ConnectionManager, DEFAULT_NAME, PgWireConnectionState,
+        PgWireServerHandlers, PidSecretKeyGenerator, RandomPidSecretKeyGenerator, Type,
+        auth::{self as startup, DefaultServerParameterProvider, StartupHandler},
+        cancel::{CancelHandler, DefaultCancelHandler},
+        portal::{Format, Portal},
+        query::{ExtendedQueryHandler, SimpleQueryHandler},
+        results::{FieldInfo, Response},
+        stmt::{QueryParser, StoredStatement},
+        store::PortalStore,
+    },
+    error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_FATAL},
+    messages::{
+        PgWireBackendMessage, PgWireFrontendMessage,
+        extendedquery::{Execute, Parse, ParseComplete},
+        response::TransactionStatus,
+        simplequery::Query,
+        startup::Authentication,
+    },
+};
+use sqlparser::ast::{DiscardObject, Statement};
+use std::{collections::BTreeMap, fmt::Debug, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, time::timeout};
+
+#[derive(Clone, Debug)]
+struct Prepared {
+    sql: Sql,
+    params: Vec<(Type, Kind)>,
+    fields: Vec<Field>,
+}
+#[derive(Clone)]
+struct Pg {
+    lan_reader: bool,
+    node: Replica,
+    session: Arc<Mutex<Session>>,
+    manager: Arc<ConnectionManager>,
+    generator: Arc<RandomPidSecretKeyGenerator>,
+    slots: Arc<tokio::sync::Semaphore>,
+    prepared: Arc<parking_lot::Mutex<BTreeMap<String, usize>>>,
+}
+struct Handlers(Arc<Pg>);
+impl PgWireServerHandlers for Handlers {
+    fn startup_handler(&self) -> Arc<impl StartupHandler> {
+        self.0.clone()
+    }
+    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+        self.0.clone()
+    }
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        self.0.clone()
+    }
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
+        Arc::new(DefaultCancelHandler::new(self.0.manager.clone()))
+    }
+}
+fn fatal(e: Error) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        SEVERITY_FATAL.into(),
+        e.code,
+        e.message,
+    )))
+}
+
+#[async_trait]
+impl StartupHandler for Pg {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let cfg = &self.node.config;
+        if !cfg.local() && !client.is_secure() {
+            return Err(fatal(Error::new("28000", "TLS required")));
+        }
+        let token = match message {
+            PgWireFrontendMessage::Startup(s) => {
+                startup::protocol_negotiation(client, &s).await?;
+                startup::save_startup_parameters_to_metadata(client, &s);
+                if !cfg.local() {
+                    client.set_state(PgWireConnectionState::AuthenticationInProgress);
+                    client
+                        .send(PgWireBackendMessage::Authentication(
+                            Authentication::CleartextPassword,
+                        ))
+                        .await?;
+                    return Ok(());
+                }
+                String::new()
+            }
+            PgWireFrontendMessage::PasswordMessageFamily(v) if !cfg.local() => {
+                v.into_password()?.password
+            }
+            _ => return Err(fatal(Error::new("28000", "invalid startup sequence"))),
+        };
+        let user = client
+            .metadata()
+            .get("user")
+            .cloned()
+            .ok_or_else(|| fatal(Error::new("28000", "user required")))?;
+        let db = client
+            .metadata()
+            .get("database")
+            .cloned()
+            .unwrap_or_else(|| cfg.database.clone());
+        let mut identity = auth::login(cfg, Some(&user), token.as_bytes()).map_err(fatal)?;
+        if self.lan_reader {
+            identity = auth::Identity::lan_reader(cfg).map_err(fatal)?;
+        }
+        identity.check(&db).map_err(fatal)?;
+        let current = self.node.read().await.map_err(fatal)?;
+        current.database(&db).map_err(fatal)?;
+        let mut session = Session::new(&db, &identity.id);
+        if let Some(name) = client.metadata().get("application_name") {
+            session.set_application_name(name);
+        }
+        session.write = identity.can_write();
+        session.catalog = identity.admin();
+        session.drop_objects = identity.admin();
+        session.grants.clone_from(&identity.databases);
+        *self.session.lock().await = session;
+        let (pid, secret) = self.generator.generate(client);
+        client.set_pid_and_secret_key(pid, secret);
+        let (pid, key) = client.pid_and_secret_key();
+        let (handle, guard) = self.manager.register(pid, key);
+        client.session_extensions().insert(handle);
+        client.session_extensions().insert(guard);
+        let mut params = DefaultServerParameterProvider::default();
+        params.server_version = format!("16.0-MonsterDB-{}", env!("CARGO_PKG_VERSION"));
+        params.time_zone = "UTC".into();
+        params.is_superuser = identity.cluster_admin();
+        params.default_transaction_read_only = !identity.can_write();
+        startup::finish_authentication(client, &params).await
+    }
+}
+impl Pg {
+    // Keep the wire transaction status in sync on cancellation and failed
+    // COMMIT. pgwire can drop the query future before Session::execute returns.
+    async fn failed<C: ClientInfo + Send>(&self, client: &mut C) {
+        let mut session = self.session.lock().await;
+        session.fail();
+        client.set_transaction_status(if session.in_tx() {
+            TransactionStatus::Error
+        } else {
+            TransactionStatus::Idle
+        });
+    }
+
+    fn release_statements(&self, store: &impl PortalStore, sql: &Sql) -> PgWireResult<()> {
+        let discard = match sql.statement() {
+            Some(Statement::Discard {
+                object_type: DiscardObject::ALL,
+            }) => true,
+            Some(Statement::Deallocate { name, .. }) => {
+                if name.quote_style.is_some() || !name.value.eq_ignore_ascii_case("ALL") {
+                    let name = syntax::ident(name);
+                    if store.get_statement(&name).is_none() {
+                        return Err(pg(Error::new("26000", "prepared statement does not exist")));
+                    }
+                    store.rm_statement(&name);
+                    self.prepared.lock().remove(&name);
+                    return Ok(());
+                }
+                false
+            }
+            _ => return Ok(()),
+        };
+        for name in std::mem::take(&mut *self.prepared.lock()).into_keys() {
+            store.rm_statement(&name);
+        }
+        if discard {
+            store.clear_portals()
+        }
+        Ok(())
+    }
+    // Record startup and catalog queries only in explicitly opted-in,
+    // disposable client compatibility labs. Never log parameter payloads.
+    fn trace_test(&self, _sql: &str) {
+        #[cfg(feature = "test-controls")]
+        if self.node.config.test_controls && std::env::var_os("MDB_TRACE_CLIENT_TEST").is_some() {
+            tracing::info!("client-test SQL {}", _sql.replace(['\n', '\r'], " "));
+        }
+    }
+    async fn run(
+        &self,
+        s: &mut Session,
+        sql: &Sql,
+        params: &[(Kind, Value)],
+        format: Format,
+    ) -> PgWireResult<Response> {
+        let _slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_| pg(Error::new("53300", "query capacity exhausted")))?;
+        let ms = self
+            .node
+            .store
+            .state
+            .load()
+            .setting(0, "QUERY_TIMEOUT_MS", 30_000);
+        let _timer = self.node.monitor.measure();
+        let result = timeout(
+            Duration::from_millis(s.effective_timeout(sql, ms)),
+            s.execute(&self.node, sql, params),
+        )
+        .await;
+        match result {
+            Ok(result) => codec::response(result.map_err(pg)?, format).map_err(pg),
+            Err(_) => {
+                s.fail();
+                Err(pg(Error::new(
+                    "57014",
+                    "statement timed out, submitted commit outcome may be unknown",
+                )))
+            }
+        }
+    }
+}
+#[async_trait]
+impl SimpleQueryHandler for Pg {
+    async fn on_query<C>(&self, client: &mut C, message: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let r = self._on_query(client, message).await;
+        if r.is_err() {
+            self.failed(client).await
+        }
+        r
+    }
+    async fn do_query<C>(&self, client: &mut C, text: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let mut s = self.session.lock().await;
+        client.portal_store().rm_statement(DEFAULT_NAME);
+        self.trace_test(text);
+        let statements = syntax::parse(text).inspect_err(|_| s.fail()).map_err(pg)?;
+        if statements.is_empty() {
+            return Ok(vec![Response::EmptyQuery]);
+        }
+        let mut out = vec![];
+        for sql in statements {
+            out.push(self.run(&mut s, &sql, &[], Format::UnifiedText).await?);
+            self.release_statements(client.portal_store(), &sql)?;
+        }
+        Ok(out)
+    }
+}
+#[async_trait]
+impl QueryParser for Pg {
+    type Statement = Prepared;
+    async fn parse_sql<C>(
+        &self,
+        _: &C,
+        text: &str,
+        requested: &[Option<Type>],
+    ) -> PgWireResult<Option<Prepared>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        let mut s = self.session.lock().await;
+        self.trace_test(text);
+        let mut statements = syntax::parse(text).inspect_err(|_| s.fail()).map_err(pg)?;
+        if statements.is_empty() {
+            return Ok(None);
+        }
+        if statements.len() != 1 {
+            s.fail();
+            return Err(pg(Error::syntax("prepared statements require one command")));
+        }
+        let sql = statements.remove(0);
+        let types = requested
+            .iter()
+            .map(|t| t.as_ref().map(codec::kind).transpose().map(Option::flatten))
+            .collect::<crate::error::Result<Vec<_>>>()
+            .map_err(pg)?;
+        let (inferred, fields) = s
+            .describe(&self.node, &sql, &types)
+            .await
+            .inspect_err(|_| s.fail())
+            .map_err(pg)?;
+        let params = inferred
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let ty = requested
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .filter(|ty| *ty != Type::UNKNOWN)
+                    .unwrap_or_else(|| codec::pg_type(k));
+                (ty, k)
+            })
+            .collect();
+        Ok(Some(Prepared {
+            sql,
+            params,
+            fields,
+        }))
+    }
+    fn get_parameter_types(&self, s: &Prepared) -> PgWireResult<Vec<Type>> {
+        Ok(s.params.iter().map(|(t, _)| t.clone()).collect())
+    }
+    fn get_result_schema(&self, s: &Prepared, f: Option<&Format>) -> PgWireResult<Vec<FieldInfo>> {
+        codec::fields(&s.fields, f.unwrap_or(&Format::UnifiedText)).map_err(pg)
+    }
+}
+
+#[async_trait]
+impl ExtendedQueryHandler for Pg {
+    type Statement = Prepared;
+    type QueryParser = Self;
+    fn query_parser(&self) -> Arc<Self> {
+        Arc::new(self.clone())
+    }
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        let size = name.len().saturating_add(message.query.len());
+        let store = client.portal_store();
+        if name != DEFAULT_NAME && store.get_statement(name).is_some() {
+            self.failed(client).await;
+            return Err(pg(Error::new("42P05", "duplicate prepared statement")));
+        }
+        let exhausted = {
+            let mut active = self.prepared.lock();
+            if active.len() >= 1024 || active.values().sum::<usize>() + size > 32 << 20 {
+                active.retain(|n, _| store.get_statement(n).is_some() && n != DEFAULT_NAME);
+            }
+            active.len() >= 1024 || active.values().sum::<usize>() + size > 32 << 20
+        };
+        if exhausted {
+            self.failed(client).await;
+            return Err(pg(Error::limit("prepared statement budget exceeded")));
+        }
+        let parsed = match StoredStatement::parse(client, &message, self.query_parser()).await {
+            Ok(value) => value,
+            Err(error) => {
+                self.failed(client).await;
+                return Err(error);
+            }
+        };
+        if let Some(stmt) = parsed {
+            client.portal_store().put_statement(Arc::new(stmt))
+        } else {
+            client.portal_store().put_empty_statement(name)
+        }
+        self.prepared.lock().insert(name.to_string(), size);
+        client
+            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+            .await?;
+        Ok(())
+    }
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let result = self._on_execute(client, message).await;
+        if result.is_err() {
+            self.failed(client).await
+        }
+        result
+    }
+    async fn do_query<C>(
+        &self,
+        client: &mut C,
+        portal: &Portal<Prepared>,
+        _: usize,
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo + ClientPortalStore + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+    {
+        let mut s = self.session.lock().await;
+        let stmt = &portal.statement.statement;
+        if portal.parameters.len() != stmt.params.len() {
+            s.fail();
+            return Err(pg(Error::new("08P01", "parameter count mismatch")));
+        }
+        codec::check_count(&portal.parameter_format, stmt.params.len()).map_err(pg)?;
+        let bindings = portal
+            .parameters
+            .iter()
+            .zip(&stmt.params)
+            .enumerate()
+            .map(|(i, (bytes, (t, k)))| {
+                let v = codec::parameter(
+                    bytes.as_deref(),
+                    t,
+                    *k,
+                    portal.parameter_format.is_binary(i),
+                )?;
+                Ok((*k, v))
+            })
+            .collect::<crate::error::Result<Vec<_>>>()
+            .inspect_err(|_| s.fail())
+            .map_err(pg)?;
+        let output = self
+            .run(
+                &mut s,
+                &stmt.sql,
+                &bindings,
+                portal.result_column_format.clone(),
+            )
+            .await?;
+        self.release_statements(client.portal_store(), &stmt.sql)?;
+        Ok(output)
+    }
+}
+pub async fn listen(
+    listener: tokio::net::TcpListener,
+    node: Replica,
+    tls: Option<pgwire::tokio::TlsAcceptor>,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<()> {
+    let manager = Arc::new(ConnectionManager::new());
+    let generator = Arc::new(RandomPidSecretKeyGenerator::default());
+    let connections = Arc::new(tokio::sync::Semaphore::new(256));
+    loop {
+        let (socket, peer) = listener.accept().await?;
+        let lan_reader = node.config.lan_reader.is_some() && !peer.ip().is_loopback();
+        if lan_reader
+            && !node.config.lan_reader.as_ref().is_some_and(|r| {
+                r.allows(peer.ip()) && socket.local_addr().is_ok_and(|addr| addr.ip() == r.address)
+            })
+        {
+            continue;
+        }
+        socket.set_nodelay(true)?;
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        let handlers = Handlers(Arc::new(Pg {
+            lan_reader,
+            node: node.clone(),
+            session: Arc::new(Mutex::new(Session::new(&node.config.database, ""))),
+            manager: manager.clone(),
+            generator: generator.clone(),
+            slots: slots.clone(),
+            prepared: Default::default(),
+        }));
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let session = handlers.0.session.clone();
+            let serve = pgwire::tokio::process_socket(socket, tls, handlers);
+            tokio::pin!(serve);
+            let mut check = tokio::time::interval(Duration::from_secs(10));
+            check.tick().await;
+            loop {
+                tokio::select! {
+                    result=&mut serve=>{
+                        if let Err(e)=result {tracing::debug!("PostgreSQL connection closed: {e}")}
+                        break
+                    }
+                    _=check.tick()=>{
+                        if let Ok(s)=session.try_lock() && (s.user.is_empty() || s.expired()) {
+                            tracing::debug!("Closing idle PostgreSQL handshake or expired transaction");
+                            break
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

@@ -1,0 +1,115 @@
+# Compatibility and limits
+
+[Home](README.md) · [Test plan](TESTING.md) · [SQL and JSON](JSON_SQL.md) · [Operations](OPERATIONS.md)
+
+MonsterDB 0.1 implements the profiles below. All examples use the `lab` database. On the [standalone configuration](README.md#start-a-local-database), PostgreSQL uses port 8087, Influx and Prometheus use port 8086, and management uses port 8089. The [cluster launcher](tests/cluster/README.md) uses different ports.
+
+## Client evidence
+
+These checks used fresh local data. The example database, user and client host were `lab`, `lab` and `127.0.0.1`. The suites allocate their own ports. These local results do not measure production or cross-site latency.
+
+| Interface | Client or reference | What was exercised |
+|---|---|---|
+| PostgreSQL | Rust postgres 0.19, tokio-postgres 0.7 and Node pg 8 | Simple and extended commands, binary parameters, JSON types, transactions, error recovery, joins and restart |
+| PostgreSQL | psql 17 | Connect, list objects with `\dt`, describe with `\d` and `\d+`, join records to readings |
+| PostgreSQL | DBeaver 26.3.0 with its PostgreSQL JDBC driver | Actual desktop connection in an isolated workspace, schema expansion, column types and the [report](tests/cluster/fixtures/report.sql) in the editor. M7 returned site A, three samples, average 22 and three pressures. M8 returned B, one sample, average 30 and one pressure. The automated test separately covers captured metadata queries. |
+| PostgreSQL | PostgreSQL JDBC 42.7.12, psycopg 3.3.11 and Npgsql 10.0.2 | Reused prepared commands for M7 and M8, metadata or typed results, timestamps, JSONB, NULL and errors. See the [driver probes](tests/clients/). |
+| JSON SQL | PostgreSQL 17 reference container | Compare the six SQL examples and additional precision and null checks to MonsterDB |
+| JSONB expressions | PostgreSQL 17 reference container | Compare result types and values of 35 expressions over 2,000 document pairs before and after checkpoint and restart |
+| Parquet | PyArrow 27.0.0 | Verify all three replicas with an independent C++ reader for JSON and JSONB, Zstandard, Decimal128 and nanosecond UTC timestamps |
+| InfluxQL | InfluxDB 1.8.10 | Discovery, quoted identifiers, regex matching, repeated timestamps, windows, gaps, error handling and epoch conversions |
+| Dashboard | Grafana 12.4.0 with its built-in InfluxDB data source | Connection and discovery, GET and POST, variables, saved [two-panel dashboard](tests/grafana/machines.json), independent reference values and leader loss |
+| PromQL | Prometheus 3.5.0 with a seeded reference TSDB | Instant and range vectors, labels, lookback, missing data and window boundaries |
+| Management | Chrome, GraphQL HTTP and WebSocket clients | Live introspection, all example operations, server-side authorization, desktop and narrow viewport console flows |
+| Routing | HAProxy 3.2 | Stable addresses for UI, GraphQL, PostgreSQL and Influx during a partition, failover and restart |
+
+The saved Grafana dashboard is a reproducible fixture. No customer dashboard exports were present in the project. Verify additional queries before migrating a specific installation.
+
+## PostgreSQL interface
+
+Use a normal driver, set the database and username explicitly, and configure verified TLS with a generated token for the secure profile. SQL implements a PostgreSQL-oriented subset over one database per session. Protocol negotiation includes prepared statements, bind/describe/execute, standard result formats and cancellation. The `pg_catalog` and `information_schema` projections target discovery by the clients above. The version banner is a negotiation value. Do not select PostgreSQL plugins, server internals or administrative tools solely from that value.
+
+| Area | Behavior |
+|---|---|
+| Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME` and `TAGS`. `CREATE DATABASE`, adding a column, dropping a table and creating or dropping an Influx view. DDL requires autocommit. |
+| Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505`. |
+| Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets such as `date_bin`. External file and network table functions are disabled. |
+| Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. |
+| Conflicts | Written keys are checked against the read index. Concurrent changes to the same key can fail at commit with `40001`. Retry the entire transaction after a confirmed conflict. Disjoint writes can exhibit write skew. Serializable isolation, distributed transactions and savepoints are outside this profile. |
+| Time series | Use Line Protocol or SQL `INSERT` in autocommit. The point key is timestamp plus its complete tag set. A supplied field replaces the prior value. An omitted field survives. An explicit nullable SQL field can be cleared with `NULL`. Tags cannot be empty. Omit absent optional tags. Explicit NULL tags are rejected. |
+| Session features | UTF-8, UTC, supported `SET` and `SHOW` options, `RESET`, `DEALLOCATE` and `DISCARD ALL`. See the [actual settings](src/sql/preferences.rs). |
+| Scope | The current engine has no foreign keys, arbitrary secondary indexes, custom PostgreSQL extensions, procedural language, COPY import/export or cross-database queries. It uses its own control plane for identities and settings. |
+
+SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PRECISION`, `DECIMAL(p,s)`, `TEXT`, `TIMESTAMPTZ`, `JSON` and `JSONB`. Decimal precision is at most 38. Unqualified `NUMERIC` defaults to precision 38 and scale 12. `SMALLINT` uses the 32-bit type and `VARCHAR(n)` uses text storage. The length modifier does not impose a character limit. PostgreSQL binary timestamps are microsecond values while native timestamps and point identity use signed UTC nanoseconds. Do not use a round trip through a microsecond timestamp to identify points closer together than a microsecond.
+
+### Example
+
+Connect with a PostgreSQL client to an empty lab. The web query editor is read-only. Use a typed GraphQL mutation or SQL client for DDL.
+
+```sql
+CREATE TABLE machines (
+    machine TEXT PRIMARY KEY,
+    site TEXT NOT NULL,
+    properties JSONB
+);
+INSERT INTO machines VALUES ('M7', 'A', '{"model":"Press"}'), ('M8', 'B', '{}');
+```
+
+Write the [sample points](tests/cluster/fixtures/readings.lp) with the command in the [quick start](README.md#start-a-local-database), then join the two tables.
+
+```sql
+SELECT m.machine, m.site, m.properties->>'model' AS model,
+       count(*) AS samples, avg(r.temperature) AS mean_c
+FROM machines AS m JOIN readings AS r ON m.machine=r.machine
+GROUP BY m.machine, m.site, m.properties->>'model'
+ORDER BY m.machine;
+```
+
+For nested operators, prepared parameters, path policies, typed generated columns and differences between SQL and JSON nulls, use the [JSON guide](JSON_SQL.md). The PostgreSQL OIDs for JSON, JSONB and text are 114, 3802 and 25. JSONB binary values use the PostgreSQL format version byte. Programs handling large integers should use a lossless parser or select `->>` to avoid numeric rounding in the client.
+
+### Limits
+
+- A SQL request is limited to 8 MiB, 200,000 tokens and 256 statements. An extended-protocol prepared command contains one statement. A session tracks up to 1,024 prepared statements within a 32 MiB text budget.
+- Each commit has a 16 MiB logical size estimate and up to 100,000 mutations. The estimate includes key and in-memory cell sizes. A compact input body can exceed this budget after binding. Split large loads and migrations deliberately.
+- An explicit transaction lasts at most five minutes. A timed-out statement inside a transaction requires rollback. SQL results are limited to 32 MiB and the configured maximum row count. Use `LIMIT` and a stable key predicate to page large results.
+- JSON inputs are limited to 1 MiB, nesting depth 64 and 131,072 nodes. A table supports up to 1,024 columns. An encoded key is limited to 16 KiB.
+
+## InfluxDB 1.8 profile
+
+Grafana can use its InfluxDB data source in InfluxQL mode. Set the database, HTTP URL of a data endpoint and method GET or POST. Use a reader account with verified HTTPS and Basic authentication for a secure deployment. When Grafana runs in Docker Desktop and MonsterDB runs on the host in the local lab, use `host.docker.internal` in place of the container's own `127.0.0.1`. Import the [fixture dashboard](tests/grafana/machines.json) after loading the sample points. See [the mapping example](ARCHITECTURE.md#influxdb-18-and-grafana) for native and read-only views.
+
+| Request | Behavior |
+|---|---|
+| `GET /ping` | HTTP 204 with Influx profile and MonsterDB version headers |
+| `POST /write?db=lab&precision=s` | UTF-8 Line Protocol. Gzip input is accepted. HTTP 204 indicates a committed batch. |
+| `GET /query`, `POST /query` | Supply `q`, optional `db` and `epoch` as query parameters or form data. One result per statement. Quoted sources, `autogen`, aliases, regex filters, tag and time predicates, optional grouping, limits and offsets. |
+| Discovery | `SHOW DATABASES`, `SHOW RETENTION POLICIES`, `SHOW MEASUREMENTS`, `SHOW FIELD KEYS`, `SHOW TAG KEYS` and `SHOW TAG VALUES` |
+| Aggregates | `mean`, `sum`, `count`, `min`, `max`, `first`, `last`, `spread` and `stddev` |
+| Windows | `GROUP BY time(duration, offset)` with an optional offset and tag keys. Gap policies include `fill(null)`, `fill(none)`, `fill(previous)`, `fill(linear)` and numeric constants. |
+
+The default time unit for writes is nanoseconds. Supported units include `ns`, `us`, `ms`, `s`, `m` and `h`. Omitted timestamps use one server timestamp per batch. For repeated points, the last supplied value of each field wins. Reordering tags preserves the key. Strings remain text unless a document field was declared explicitly. Generated columns cannot be written directly. The first valid batch can create a native measurement and columns. A bad point rejects the **whole batch**, including its schema changes. The default retention policy name is `autogen` and there is no automatic expiration of measurements.
+
+Use a 16 MiB maximum HTTP body and the commit limits above. The query evaluator has a 64 MiB working budget, up to 50,000 series groups and bounds on output points and buckets. Limit time windows on large datasets. Chunked results, arbitrary InfluxQL, Flux and InfluxDB 2 or 3 management APIs are outside this profile.
+
+## Prometheus query profile
+
+The read-only `/api/v1` endpoints accept GET and form POST. Use `query` with `time` or `query_range` with `start`, `end` and `step`. Discovery supports `series`, `labels` and `label/{label}/values` with `match[]` selectors. A numeric field becomes `measurement_field`. For example, `readings_temperature{machine="M7"}` at `1735689660` yields 24. A metric name collision is an error. Tags become labels when valid for this profile.
+
+- Instant vector selectors, label matchers, positive and negative offsets, supported range functions and `sum`, `count`, `min`, `max`, `avg` and `group` aggregations are available. The [evaluator](src/prometheus.rs) defines the exact scope.
+- Range functions include `avg_over_time`, `sum_over_time`, `count_over_time`, `min_over_time`, `max_over_time`, `last_over_time`, `present_over_time`, `stddev_over_time`, `stdvar_over_time`, `changes`, `resets`, `irate` and `idelta`. Range selection excludes the left endpoint and includes the right. See [reference expectations](TESTING.md#optional-prometheus-profile).
+- The latest source point wins inside a millisecond. Instant selectors use a five-minute lookback. Values in the response are strings. Range queries permit up to 11,000 evaluation points per series. The evaluator bounds input samples at two million and output samples at 250,000.
+- Full PromQL, Remote Write, Prometheus service discovery and scrape transport are outside this version. Use the supported write interfaces to ingest points.
+
+## Management and retries
+
+[The GraphQL contract](api/schema.graphql) is the runtime schema. Use the [management guide](MANAGEMENT.md) for examples and the [operations guide](OPERATIONS.md) for live settings and recovery. Jobs can be read through any active voter while their owner remains available. Store result IDs and cursors as opaque strings. Job results expire and are local to the executing node.
+
+| Outcome | Client action |
+|---|---|
+| SQL commit response received, HTTP write 204 or GraphQL receipt `APPLIED` | The leader has applied the committed change. In cluster mode it met the durable majority requirement. |
+| SQL `40001` | Re-read the current state and repeat the entire transaction. |
+| Input failure or definite rejection | Correct the cause. For a changed request use a fresh ID. Do not retry a rejected payload with the same ID and different contents. |
+| Lost reply, timeout after submission, leadership change or `PENDING` | The operation may have committed. For schema or settings mutations look up `operation(requestId:)` before deciding. For a keyed Line Protocol batch repeat the same database, precision, parameters, body and identity with the original `Idempotency-Key`. |
+| Unknown outcome for unkeyed SQL | Reconcile with application records. An application can include a unique operation key in its own transaction. An automatic replay can apply changes twice. |
+
+For a keyed write or administration mutation the retention period is 24 hours. Keys are scoped to a principal. Use a different ID for each logical change and keep the clocks synchronized between nodes. Supplying different content with a live ID is rejected. A validation error before submission may have no receipt. Query jobs have a separate, shorter lifetime. A restored cluster starts a fresh retry history.

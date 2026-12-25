@@ -1,0 +1,33 @@
+{
+  "input": {
+    "requestId": "req-series",
+    "databaseId": "db-lab",
+    "expectedCatalogRevision": "1",
+    "name": "readings",
+    "kind": "TIME_SERIES",
+    "columns": [
+      {
+        "name": "time",
+        "role": "TIME",
+        "dataType": "TIMESTAMP_NS",
+        "nullable": false
+      },
+      {
+        "name": "machine",
+        "role": "TAG",
+        "dataType": "TEXT",
+        "nullable": false
+      },
+      {
+        "name": "temperature",
+        "role": "FIELD",
+        "dataType": "FLOAT64"
+      },
+      {
+        "name": "pressure",
+        "role": "FIELD",
+        "dataType": "FLOAT64"
+      }
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+# GraphQL and the web dashboard
+
+[Schema](api/schema.graphql) · [Dashboard operations](api/examples/dashboard.graphql) · [Example variables](api/examples/variables.json) · [JSON and SQL](JSON_SQL.md)
+
+Every node exposes the same GraphQL API at `/graphql` on its management port and serves the embedded UI at `/ui/`. The UI uses relative URLs. Give a cluster a stable address in front of the reachable nodes. Keep individual node addresses for direct diagnostics. The local [cluster environment](tests/cluster/README.md) uses management ports 18083, 18093 and 18103. The test harness can call `GET /cluster/status` independently of GraphQL.
+
+## Features
+
+| Page | GraphQL operations in the example catalog | Behavior |
+|---|---|---|
+| Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, throughput, latency and storage |
+| Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase` | Paginated databases and tables, sizes and estimated row counts |
+| Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, roles and index status. Confirm name and revision before dropping a table. |
+| Grafana mapping | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement. Removing the view preserves the data. |
+| Query editor | `Execute`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. |
+| Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
+
+The embedded [console](ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node JSON file and use the authenticated [membership and backup endpoints](OPERATIONS.md) for operator tasks.
+
+## Connect a client
+
+For a standalone test, open [the console](http://127.0.0.1:8089/ui/) after following the [quick start](README.md#start-a-local-database). On a secure installation use HTTPS and an `Authorization: Bearer <token>` header. Check both the HTTP status and the GraphQL `errors` array. GraphQL can return a successful HTTP status with a failed field.
+
+```sh
+curl -sS http://127.0.0.1:8089/graphql -H "Content-Type: application/json" -d '{"query":"{ localNode { id version ready } viewer { displayName permissions } capabilities { languages maxPageSize subscriptions } }"}'
+```
+
+For live updates, connect to `/graphql` over WebSocket with `graphql-transport-ws`. Pass the same header in `connection_init.payload.authorization` for a secure browser session. Wait for `connection_ack` before sending `WatchCluster` or `WatchQuery`. Fetch current state once after reconnection. Owner failure causes the loss of that node's in-memory jobs.
+
+| Limit | Default or maximum |
+|---|---|
+| POST body and WebSocket frame | 2 MiB and 1 MiB |
+| GraphQL depth and complexity | 16 and 500 |
+| Page size and metric sample count | 500 records and 1,440 samples |
+| Query without explicit limits | 1,000 rows and 10 seconds |
+| Default cluster ceilings | 100,000 rows and 30 seconds. Discover active values via `capabilities`. |
+| Completed results | 32 MiB per result, 256 MiB aggregate budget and 4,096 jobs per process. Finished jobs expire after ten minutes. |
+
+## Requests and ownership
+
+- `POST /graphql` accepts JSON with `operationName`, `query` and `variables`. Send the selected operation and the fragments it uses. The matching entry in the [variables file](api/examples/variables.json) provides examples. In operation, obtain IDs and revisions from previous responses.
+- `localNode` always describes the process receiving the request. `cluster` returns a timestamped overview. Represent missing data as unknown or unreachable. A minority may offer local diagnostics but must never claim a current cluster view.
+- Catalog changes and cluster settings go to the leader through the same replicated write path as SQL. Preserve identity and rights during forwarding. When leadership is uncertain, avoid loops and success responses.
+- The explicit node ID determines the target of node-specific settings. The leader replicates desired values with that ID. Only the addressed process activates them. Identity, data path, transport addresses and secrets stay outside this API.
+- `QUERY_TIMEOUT_MS` and `MAX_QUERY_ROWS` apply cluster-wide. `COMPACTION_WORKERS` and `FLUSH_BATCH_BYTES` tune a node. Changes may never move acknowledgment ahead of required synchronization. Recheck values, permissions and revisions before committing settings together.
+- On a version conflict return `REVISION_CONFLICT` and reload current state. Keep `requestId` stable for a given request and identity. Reject the same ID with different content. Within the advertised retention period, `operation` checks the result of settings and catalog changes. `PENDING` and unknown outcomes carry no confirmation of a change.
+
+## From schema to chart
+
+1. Select the database and read its revision. `NewTable` with [series.json](api/examples/series.json) creates a native time series. It requires one timestamp column, optional text tags and at least one field. Tags and time determine the key.
+2. Alternatively create the relational table from [variables.json](api/examples/variables.json). `InspectTable` returns stable column IDs. `PublishMeasurement` maps them according to the [Influx contract](ARCHITECTURE.md#existing-sql-tables-as-influx-views). Both examples use the same measurement name, so run them in separate test databases.
+3. Write measurements using Line Protocol for the native series or PostgreSQL for the relational source. The GraphQL editor runs read-only queries. Typed mutations handle DDL. Bulk data uses the direct data interfaces.
+4. `startQuery` validates exactly one read-only statement at the plan level, binds typed parameters and pins a snapshot. Prevent file, network and write operations through SQL functions. The executing node owns the job. Route pages, status and cancellation there by job ID and check authorization on every call.
+5. On success `queryPage` returns columns and rows in matching order. Provide one cell per column and use null for missing values. Use strings for large integers and decimals and UTC nanosecond text for timestamps. Expose Influx tags as named columns for time charts. Bind cursors to user, job and snapshot. Indicate the result limit with `truncated`. For expired results or owner failure, explicitly ask the user to rerun the query.
+
+## JSON in tables and results
+
+For `NewTable`, [telemetry.json](api/examples/telemetry.json) represents the [SQL example](JSON_SQL.md). `ColumnSpec.dataType` accepts `JSON` and `JSONB`. For a derived column, `generatedJson` specifies its source, path and behavior on missing or invalid values. The target column type determines the return type. `InspectTable` returns the stable ID of the source. Generated columns are read-only. Reject unknown sources, cycles, nonscalar targets and expressions outside the supported path subset.
+
+Input parameters and result cells of type `JSON` or `JSONB` carry serialized document text in a GraphQL string. A GraphQL cell with `null` means SQL NULL. The string `"null"` carries the JSON literal null. The string `"\"null\""` carries the JSON string value “null”. This allows the editor to display numbers beyond JavaScript's safe integer range exactly. A tree view must never change the raw view or export by serializing rounded JavaScript values.
+
+## Protection and operations
+
+Restrict local test mode to loopback. External deployment requires authenticated, encrypted access and permission checks for each target resource. `viewer.permissions` guides the UI. The server also checks indirect access through views, query IDs and cursors. Log changes with identity, target and outcome. Keep sensitive parameters and secrets out of status and logs. Limit query depth, field count, result size, concurrent jobs and run time. See [GraphQL security practices](https://graphql.org/learn/security/).
+
+The [resolver layer](src/management/gql.rs) loads the schema via [async-graphql](https://github.com/async-graphql/async-graphql) and runs on Axum. [Live tests](api/live.mjs) compare server introspection with the checked-in contract. The [existing Edge API](../edge/internal/graphql/schema/schema.graphqls) is a local reference for dashboard integration. MonsterDB has a separate database contract.
+
+## Acceptance
+
+In `mdb/api`, run `npm ci --ignore-scripts` and `npm test` to verify the schema, operations, variables and sample responses. The [server and browser suites](TESTING.md) exercise resolver business rules across running nodes. Their acceptance criteria follow.
+
+- Contact a follower and create a table through the leader. Reuse the same request ID after a lost response. Exactly one table should exist.
+- Keep local monitoring available during an election. Prevent acknowledged changes without quorum.
+- Reject stale settings, an invalid tag key and another user's job ID. Activate a valid local value on its target node alone.
+- Retrieve two pages from one snapshot while new data arrives. Check for duplicate rows. Test cancellation, expiration, result limits and failure of the executing node separately.
+- Exercise both paths to a chart with the [reference dataset](TESTING.md). The editor, SQL driver and Grafana must return the same values for equal time bounds and grouping.

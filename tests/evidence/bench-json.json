@@ -1,0 +1,631 @@
+{
+  "generatedAt": "2026-12-24T20:50:22.409Z",
+  "host": {
+    "os": "win32 10.0.26300",
+    "arch": "x64",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1240P",
+    "threads": 16,
+    "ramBytes": 68271624192
+  },
+  "client": "v24.21.0",
+  "binary": "rc-011.exe",
+  "version": "0.1.1",
+  "binaryBytes": 178446848,
+  "binarySha256": "954b2aa0bf1984fa536856f79841fed29f65b7b3897586cc50a606c4103f05d6",
+  "quick": false,
+  "runs": 25,
+  "cases": [
+    {
+      "stored": false,
+      "paddingBytes": 128,
+      "rows": 10000,
+      "inputBytes": 1803997,
+      "write": {
+        "ms": 800.585,
+        "samples": 5,
+        "clusterDiskPeakBytes": 14299415,
+        "clusterRssPeakBytes": 81653760,
+        "perNode": [
+          {
+            "node": 1,
+            "ioReadBytes": 94208,
+            "ioWriteBytes": 6621696,
+            "cpuMs": 469,
+            "logBytesAppended": 2131705,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 30928896,
+            "diskPeakBytes": 3543133,
+            "diskStartBytes": 114781,
+            "diskFinalBytes": 3543133
+          },
+          {
+            "node": 2,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 6621696,
+            "cpuMs": 188,
+            "logBytesAppended": 2131705,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 25370624,
+            "diskPeakBytes": 5378141,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 5378141
+          },
+          {
+            "node": 3,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 6621696,
+            "cpuMs": 219,
+            "logBytesAppended": 2131705,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 25354240,
+            "diskPeakBytes": 5378141,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 5378141
+          }
+        ],
+        "value": {
+          "ms": 800.079,
+          "ackMs": {
+            "samples": 100,
+            "min": 6.135,
+            "p50": 7.626,
+            "p95": 10.386,
+            "p99": 14.494,
+            "max": 21.766
+          },
+          "rowsPerSecond": 12498.772
+        }
+      },
+      "disk": [
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 102,
+          "indexPayloadBytes": 720000,
+          "liveRows": 10000,
+          "logPayloadBytes": 2132175,
+          "metadataPayloadBytes": 715,
+          "parquetBytes": 1066234,
+          "redbFileBytes": 3543040,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 102,
+          "indexPayloadBytes": 720000,
+          "liveRows": 10000,
+          "logPayloadBytes": 2132175,
+          "metadataPayloadBytes": 715,
+          "parquetBytes": 1066234,
+          "redbFileBytes": 5378048,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 102,
+          "indexPayloadBytes": 720000,
+          "liveRows": 10000,
+          "logPayloadBytes": 2132175,
+          "metadataPayloadBytes": 715,
+          "parquetBytes": 1066234,
+          "redbFileBytes": 5378048,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        }
+      ],
+      "queries": [
+        {
+          "field": "JSON_VALUE(payload, '$.data.temperature' RETURNING DOUBLE PRECISION NULL ON EMPTY NULL ON ERROR)",
+          "stats": {
+            "columns": [
+              "payload"
+            ],
+            "files": 1,
+            "forced": false,
+            "groups": 1,
+            "keysExamined": 10000,
+            "parquetBytesRead": 1008540,
+            "parquetBytesWritten": 0,
+            "reads": 1,
+            "rowsDecoded": 10000,
+            "rowsDelivered": 10000
+          },
+          "firstMs": 29.162,
+          "warm": {
+            "samples": 25,
+            "min": 18.926,
+            "p50": 20.148,
+            "p95": 21.644,
+            "p99": 23.534,
+            "max": 23.534
+          }
+        }
+      ],
+      "restartMs": 159.552,
+      "expected": [
+        {
+          "n": "9677",
+          "lo": 20,
+          "hi": 32.25,
+          "total": 252816.75
+        }
+      ]
+    },
+    {
+      "stored": true,
+      "paddingBytes": 128,
+      "rows": 10000,
+      "inputBytes": 1803997,
+      "write": {
+        "ms": 798.719,
+        "samples": 5,
+        "clusterDiskPeakBytes": 14299415,
+        "clusterRssPeakBytes": 83619840,
+        "perNode": [
+          {
+            "node": 1,
+            "ioReadBytes": 94208,
+            "ioWriteBytes": 6621696,
+            "cpuMs": 547,
+            "logBytesAppended": 2288152,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 32030720,
+            "diskPeakBytes": 3543133,
+            "diskStartBytes": 114781,
+            "diskFinalBytes": 3543133
+          },
+          {
+            "node": 2,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 6621696,
+            "cpuMs": 328,
+            "logBytesAppended": 2288152,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 25743360,
+            "diskPeakBytes": 5378141,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 5378141
+          },
+          {
+            "node": 3,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 6621696,
+            "cpuMs": 328,
+            "logBytesAppended": 2288152,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 25845760,
+            "diskPeakBytes": 5378141,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 5378141
+          }
+        ],
+        "value": {
+          "ms": 798.627,
+          "ackMs": {
+            "samples": 100,
+            "min": 5.986,
+            "p50": 7.634,
+            "p95": 10.262,
+            "p99": 12.345,
+            "max": 18.084
+          },
+          "rowsPerSecond": 12521.49
+        }
+      },
+      "disk": [
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 102,
+          "indexPayloadBytes": 720000,
+          "liveRows": 10000,
+          "logPayloadBytes": 2288668,
+          "metadataPayloadBytes": 762,
+          "parquetBytes": 1067176,
+          "redbFileBytes": 3543040,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 102,
+          "indexPayloadBytes": 720000,
+          "liveRows": 10000,
+          "logPayloadBytes": 2288668,
+          "metadataPayloadBytes": 762,
+          "parquetBytes": 1067176,
+          "redbFileBytes": 5378048,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 102,
+          "indexPayloadBytes": 720000,
+          "liveRows": 10000,
+          "logPayloadBytes": 2288668,
+          "metadataPayloadBytes": 762,
+          "parquetBytes": 1067176,
+          "redbFileBytes": 5378048,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        }
+      ],
+      "queries": [
+        {
+          "field": "JSON_VALUE(payload, '$.data.temperature' RETURNING DOUBLE PRECISION NULL ON EMPTY NULL ON ERROR)",
+          "stats": {
+            "columns": [
+              "payload"
+            ],
+            "files": 1,
+            "forced": false,
+            "groups": 1,
+            "keysExamined": 10000,
+            "parquetBytesRead": 1008540,
+            "parquetBytesWritten": 0,
+            "reads": 1,
+            "rowsDecoded": 10000,
+            "rowsDelivered": 10000
+          },
+          "firstMs": 25.757,
+          "warm": {
+            "samples": 25,
+            "min": 18.859,
+            "p50": 19.719,
+            "p95": 23.34,
+            "p99": 24.284,
+            "max": 24.284
+          }
+        },
+        {
+          "field": "temp_c",
+          "stats": {
+            "columns": [
+              "temp_c"
+            ],
+            "files": 1,
+            "forced": false,
+            "groups": 1,
+            "keysExamined": 10000,
+            "parquetBytesRead": 662,
+            "parquetBytesWritten": 0,
+            "reads": 1,
+            "rowsDecoded": 10000,
+            "rowsDelivered": 10000
+          },
+          "firstMs": 5.111,
+          "warm": {
+            "samples": 25,
+            "min": 4.466,
+            "p50": 4.791,
+            "p95": 5.02,
+            "p99": 5.116,
+            "max": 5.116
+          }
+        }
+      ],
+      "restartMs": 167.674,
+      "expected": [
+        {
+          "n": "9677",
+          "lo": 20,
+          "hi": 32.25,
+          "total": 252816.75
+        }
+      ]
+    },
+    {
+      "stored": false,
+      "paddingBytes": 4096,
+      "rows": 3000,
+      "inputBytes": 12445198,
+      "write": {
+        "ms": 742.231,
+        "samples": 5,
+        "clusterDiskPeakBytes": 57487639,
+        "clusterRssPeakBytes": 130875392,
+        "perNode": [
+          {
+            "node": 1,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 16734976,
+            "cpuMs": 422,
+            "logBytesAppended": 12546208,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 46698496,
+            "diskPeakBytes": 18550877,
+            "diskStartBytes": 114781,
+            "diskFinalBytes": 18550877
+          },
+          {
+            "node": 2,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 16734976,
+            "cpuMs": 94,
+            "logBytesAppended": 12546208,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 41521152,
+            "diskPeakBytes": 19468381,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 19468381
+          },
+          {
+            "node": 3,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 16734976,
+            "cpuMs": 156,
+            "logBytesAppended": 12546208,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 42655744,
+            "diskPeakBytes": 19468381,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 19468381
+          }
+        ],
+        "value": {
+          "ms": 742.19,
+          "ackMs": {
+            "samples": 30,
+            "min": 17.858,
+            "p50": 19.87,
+            "p95": 37.769,
+            "p99": 92.496,
+            "max": 92.496
+          },
+          "rowsPerSecond": 4042.09
+        }
+      },
+      "disk": [
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 32,
+          "indexPayloadBytes": 216000,
+          "liveRows": 3000,
+          "logPayloadBytes": 12546678,
+          "metadataPayloadBytes": 716,
+          "parquetBytes": 9347197,
+          "redbFileBytes": 18550784,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 32,
+          "indexPayloadBytes": 216000,
+          "liveRows": 3000,
+          "logPayloadBytes": 12546678,
+          "metadataPayloadBytes": 716,
+          "parquetBytes": 9347197,
+          "redbFileBytes": 19468288,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 32,
+          "indexPayloadBytes": 216000,
+          "liveRows": 3000,
+          "logPayloadBytes": 12546678,
+          "metadataPayloadBytes": 716,
+          "parquetBytes": 9347197,
+          "redbFileBytes": 19468288,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        }
+      ],
+      "queries": [
+        {
+          "field": "JSON_VALUE(payload, '$.data.temperature' RETURNING DOUBLE PRECISION NULL ON EMPTY NULL ON ERROR)",
+          "stats": {
+            "columns": [
+              "payload"
+            ],
+            "files": 1,
+            "forced": false,
+            "groups": 1,
+            "keysExamined": 3000,
+            "parquetBytesRead": 9327623,
+            "parquetBytesWritten": 0,
+            "reads": 1,
+            "rowsDecoded": 3000,
+            "rowsDelivered": 3000
+          },
+          "firstMs": 53.913,
+          "warm": {
+            "samples": 25,
+            "min": 51.106,
+            "p50": 58.521,
+            "p95": 65.415,
+            "p99": 68.261,
+            "max": 68.261
+          }
+        }
+      ],
+      "restartMs": 294.043,
+      "expected": [
+        {
+          "n": "2903",
+          "lo": 20,
+          "hi": 32.25,
+          "total": 75838.5
+        }
+      ]
+    },
+    {
+      "stored": true,
+      "paddingBytes": 4096,
+      "rows": 3000,
+      "inputBytes": 12445198,
+      "write": {
+        "ms": 800.09,
+        "samples": 5,
+        "clusterDiskPeakBytes": 57487639,
+        "clusterRssPeakBytes": 136159232,
+        "perNode": [
+          {
+            "node": 1,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 16734976,
+            "cpuMs": 578,
+            "logBytesAppended": 12593141,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 50409472,
+            "diskPeakBytes": 18550877,
+            "diskStartBytes": 114781,
+            "diskFinalBytes": 18550877
+          },
+          {
+            "node": 2,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 16734976,
+            "cpuMs": 125,
+            "logBytesAppended": 12593141,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 43393024,
+            "diskPeakBytes": 19468381,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 19468381
+          },
+          {
+            "node": 3,
+            "ioReadBytes": 81920,
+            "ioWriteBytes": 16734976,
+            "cpuMs": 110,
+            "logBytesAppended": 12593141,
+            "parquetBytesWritten": 0,
+            "rssPeakBytes": 42356736,
+            "diskPeakBytes": 19468381,
+            "diskStartBytes": 172125,
+            "diskFinalBytes": 19468381
+          }
+        ],
+        "value": {
+          "ms": 800.048,
+          "ackMs": {
+            "samples": 30,
+            "min": 16.739,
+            "p50": 22.299,
+            "p95": 48.289,
+            "p99": 76.617,
+            "max": 76.617
+          },
+          "rowsPerSecond": 3749.773
+        }
+      },
+      "disk": [
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 32,
+          "indexPayloadBytes": 216000,
+          "liveRows": 3000,
+          "logPayloadBytes": 12593657,
+          "metadataPayloadBytes": 763,
+          "parquetBytes": 9347977,
+          "redbFileBytes": 18550784,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 32,
+          "indexPayloadBytes": 216000,
+          "liveRows": 3000,
+          "logPayloadBytes": 12593657,
+          "metadataPayloadBytes": 763,
+          "parquetBytes": 9347977,
+          "redbFileBytes": 19468288,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        },
+        {
+          "fileCount": 1,
+          "groupCount": 1,
+          "index": 32,
+          "indexPayloadBytes": 216000,
+          "liveRows": 3000,
+          "logPayloadBytes": 12593657,
+          "metadataPayloadBytes": 763,
+          "parquetBytes": 9347977,
+          "redbFileBytes": 19468288,
+          "retryParquetBytes": 0,
+          "retryRows": 0
+        }
+      ],
+      "queries": [
+        {
+          "field": "JSON_VALUE(payload, '$.data.temperature' RETURNING DOUBLE PRECISION NULL ON EMPTY NULL ON ERROR)",
+          "stats": {
+            "columns": [
+              "payload"
+            ],
+            "files": 1,
+            "forced": false,
+            "groups": 1,
+            "keysExamined": 3000,
+            "parquetBytesRead": 9327623,
+            "parquetBytesWritten": 0,
+            "reads": 1,
+            "rowsDecoded": 3000,
+            "rowsDelivered": 3000
+          },
+          "firstMs": 60.212,
+          "warm": {
+            "samples": 25,
+            "min": 45.34,
+            "p50": 51.326,
+            "p95": 54.159,
+            "p99": 57.045,
+            "max": 57.045
+          }
+        },
+        {
+          "field": "temp_c",
+          "stats": {
+            "columns": [
+              "temp_c"
+            ],
+            "files": 1,
+            "forced": false,
+            "groups": 1,
+            "keysExamined": 3000,
+            "parquetBytesRead": 504,
+            "parquetBytesWritten": 0,
+            "reads": 1,
+            "rowsDecoded": 3000,
+            "rowsDelivered": 3000
+          },
+          "firstMs": 3.259,
+          "warm": {
+            "samples": 25,
+            "min": 2.81,
+            "p50": 3.234,
+            "p95": 3.838,
+            "p99": 4.081,
+            "max": 4.081
+          }
+        }
+      ],
+      "restartMs": 150.214,
+      "expected": [
+        {
+          "n": "2903",
+          "lo": 20,
+          "hi": 32.25,
+          "total": 75838.5
+        }
+      ]
+    }
+  ]
+}

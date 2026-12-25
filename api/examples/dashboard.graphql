@@ -1,0 +1,147 @@
+query Dashboard {
+  viewer { displayName permissions }
+  capabilities {
+    apiVersion serverVersion languages subscriptions maxPageSize maxRows
+    maxTimeoutMs maxMetricSamples requestRetentionSeconds
+  }
+  localNode { id version ready }
+  cluster {
+    id observedAt leaderId term quorum requiredDurableCopies
+    nodes {
+      id role voter health lastSeenAt ready
+      durableIndex commitIndex appliedIndex checkpointIndex
+      snapshot { lastIncludedIndex transferredBytes totalBytes }
+      latest { time pointsPerSecond queryP95Ms logFlushP95Ms parquetBytes logBytes freeBytes }
+    }
+  }
+}
+
+query NodeHistory($id: ID!, $from: Instant!, $to: Instant!, $step: Int! = 60) {
+  metrics(nodeId: $id, from: $from, to: $to, stepSeconds: $step) {
+    time memoryBytes pointsPerSecond queryP95Ms activeQueries
+  }
+}
+
+query DatabaseList($after: String) {
+  databases(after: $after) {
+    items { id name catalogRevision defaultRetentionPolicy }
+    pageInfo { endCursor hasNextPage }
+  }
+}
+
+query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
+  tables(databaseId: $db, after: $tablesAfter) {
+    items { id name kind revision estimatedRows parquetBytes }
+    pageInfo { endCursor hasNextPage }
+  }
+  influxViews(databaseId: $db, after: $viewsAfter) {
+    items {
+      id revision measurement retentionPolicy tableId readOnly timeColumnId
+      tags { alias columnId }
+      fields { alias columnId }
+    }
+    pageInfo { endCursor hasNextPage }
+  }
+}
+
+query InspectTable($id: ID!) {
+  table(id: $id) {
+    name revision primaryKey
+    columns {
+      id name role dataType nullable
+      generatedJson { sourceColumnId path onEmpty onError }
+    }
+    indexes { name kind columnIds state }
+  }
+}
+
+mutation NewDatabase($input: CreateDatabase!) {
+  createDatabase(input: $input) { ...WriteOutcome }
+}
+
+mutation NewTable($input: CreateTable!) {
+  createTable(input: $input) { ...WriteOutcome }
+}
+
+mutation ExtendTable($input: AddColumn!) {
+  addColumn(input: $input) { ...WriteOutcome }
+}
+
+mutation PublishMeasurement($input: CreateInfluxView!) {
+  createInfluxView(input: $input) { ...WriteOutcome }
+}
+
+mutation RemoveMeasurement($input: DropObject!) {
+  dropInfluxView(input: $input) { ...WriteOutcome }
+}
+
+mutation RemoveTable($input: DropObject!) {
+  dropTable(input: $input) { ...WriteOutcome }
+}
+
+query Configuration($target: ConfigTarget!) {
+  settings(target: $target) {
+    scope nodeId revision
+    entries { key configuredValue effectiveValue minimum maximum activation }
+  }
+}
+
+mutation SaveConfiguration($input: ApplySettings!) {
+  applySettings(input: $input) { ...WriteOutcome }
+}
+
+query PreviewConfiguration($draft: SettingsDraft!) {
+  validateSettings(input: $draft) {
+    valid restartRequired issues { code path message }
+  }
+}
+
+query CheckOperation($requestId: ID!) {
+  operation(requestId: $requestId) { ...WriteOutcome }
+}
+
+fragment WriteOutcome on Receipt {
+  state requestId resourceId revision commitIndex issues { code path message }
+}
+
+mutation Execute($input: StartQuery!) {
+  startQuery(input: $input) { ...JobStatus }
+}
+
+query RunningQueries($after: String) {
+  activeQueries(after: $after) {
+    items { ...JobStatus }
+    pageInfo { endCursor hasNextPage }
+  }
+}
+
+query Poll($id: ID!) {
+  queryJob(id: $id) { ...JobStatus }
+}
+
+query Results($id: ID!, $after: String) {
+  queryPage(id: $id, first: 50, after: $after) {
+    jobId columns { name dataType nullable } rows
+    pageInfo { hasNextPage endCursor }
+  }
+}
+
+mutation Cancel($id: ID!) {
+  cancelQuery(id: $id) { ...JobStatus }
+}
+
+fragment JobStatus on QueryJob {
+  id requestId state ownerNodeId language readIndex rowsProduced truncated expiresAt
+  issue { code message }
+}
+
+subscription WatchQuery($id: ID!) {
+  queryChanged(id: $id) { ...JobStatus }
+}
+
+subscription WatchCluster {
+  clusterChanged {
+    id observedAt quorum leaderId term
+    nodes { id role health appliedIndex latest { time pointsPerSecond queryP95Ms } }
+  }
+}

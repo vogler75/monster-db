@@ -1,0 +1,484 @@
+//! redb holds only consensus records and the atomic snapshot pointer. Committed
+//! table checkpoints live in immutable, independently verifiable Parquet files.
+use super::{Entry, LogId, Types, Vote};
+use crate::config::Config;
+use openraft::{
+    LogState, OptionalSend, RaftLogReader,
+    storage::{IOFlushed, RaftLogStorage},
+};
+use parking_lot::Mutex;
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::{
+    fmt::Debug,
+    fs::{self, File},
+    io,
+    ops::{Bound, RangeBounds},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+pub const FORMAT: u32 = 1;
+pub fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.to_owned())
+}
+
+/// Checksum the versioned payload as well as relying on the database's durable commit.
+pub fn encode<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(256);
+    bytes.extend([0; 32]);
+    bytes.extend(FORMAT.to_be_bytes());
+    rmp_serde::encode::write(&mut bytes, v).map_err(err)?;
+    let checksum = Sha256::digest(&bytes[32..]);
+    bytes[..32].copy_from_slice(&checksum);
+    Ok(bytes)
+}
+pub fn decode<T: DeserializeOwned>(data: &[u8]) -> io::Result<T> {
+    if data.len() < 36
+        || data[32..36] != FORMAT.to_be_bytes()
+        || data[..32] != Sha256::digest(&data[32..])[..]
+    {
+        return Err(invalid("invalid storage record version or checksum"));
+    }
+    rmp_serde::from_slice(&data[36..]).map_err(err)
+}
+
+#[derive(Default)]
+pub struct Gate {
+    #[cfg(feature = "test-controls")]
+    pub armed: std::sync::atomic::AtomicBool,
+    pub waiting: AtomicU64,
+}
+impl Gate {
+    #[cfg(feature = "test-controls")]
+    pub fn hold(&self, hold: bool) {
+        self.armed.store(hold, Ordering::SeqCst);
+    }
+    #[cfg(feature = "test-controls")]
+    fn pause(&self, index: u64) {
+        while self.armed.load(Ordering::SeqCst) {
+            self.waiting.store(index, Ordering::SeqCst);
+            std::thread::park_timeout(std::time::Duration::from_millis(2));
+        }
+        self.waiting.store(0, Ordering::SeqCst);
+    }
+}
+pub struct Disk {
+    #[cfg(feature = "test-controls")]
+    pub log_bytes_appended: AtomicU64,
+    pub dir: PathBuf,
+    pub cluster: String,
+    pub id: u64,
+    pub durable: AtomicU64,
+    pub fault: Arc<std::sync::OnceLock<String>>,
+    pub gate: Gate,
+    pub latency: Mutex<VecDeque<f64>>,
+    pub db: Database,
+    _lock: File,
+}
+impl Disk {
+    pub fn open(cfg: &Config) -> io::Result<Arc<Self>> {
+        let dir = &cfg.data_dir;
+        fs::create_dir_all(dir)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("node.lock"))?;
+        lock.try_lock()
+            .map_err(|_| err("node data directory already in use"))?;
+        let path = dir.join("raft.redb");
+        let marker = dir.join("storage.identity");
+        let tables = dir.join("tables");
+        fs::create_dir_all(&tables)?;
+        let initialized = marker.try_exists()?;
+        if !path.try_exists()? && (initialized || fs::read_dir(&tables)?.next().is_some()) {
+            return Err(invalid("data files exist without consensus metadata"));
+        }
+        let identity = (
+            cfg.cluster_id.clone(),
+            cfg.node_id,
+            cfg.database.clone(),
+            cfg.single(),
+        );
+        let encoded_identity = encode(&identity)?;
+        if initialized
+            && (fs::metadata(&marker)?.len() != encoded_identity.len() as u64
+                || fs::read(&marker)? != encoded_identity)
+        {
+            return Err(invalid(
+                "data directory belongs to another cluster, node or database, or its identity is damaged",
+            ));
+        }
+        let mut builder = Database::builder();
+        builder.set_cache_size(32 << 20);
+        let db = builder.create(&path).map_err(err)?;
+        let mut tx = db.begin_write().map_err(err)?;
+        tx.set_durability(Durability::Immediate).map_err(err)?;
+        let last;
+        {
+            let log = tx.open_table(LOG).map_err(err)?;
+            let mut meta = tx.open_table(META).map_err(err)?;
+            let previous = meta
+                .get("identity")
+                .map_err(err)?
+                .map(|v| decode::<(String, u64, String, bool)>(v.value()))
+                .transpose()?;
+            if let Some(record) = previous {
+                if record != identity {
+                    return Err(invalid(
+                        "data directory belongs to another cluster, node or database",
+                    ));
+                }
+            } else {
+                if initialized || !log.is_empty().map_err(err)? || !meta.is_empty().map_err(err)? {
+                    return Err(invalid("consensus metadata missing its storage identity"));
+                }
+                meta.insert("identity", encoded_identity.as_slice())
+                    .map_err(err)?;
+            }
+            let purged = meta
+                .get("purged")
+                .map_err(err)?
+                .map(|v| decode::<LogId>(v.value()))
+                .transpose()?;
+            let checkpoint = meta
+                .get("checkpoint")
+                .map_err(err)?
+                .map(|v| decode::<super::machine::Manifest>(v.value()))
+                .transpose()?
+                .and_then(|m| m.meta.last_log_id);
+            let committed = meta
+                .get("committed")
+                .map_err(err)?
+                .map(|v| decode::<Option<LogId>>(v.value()))
+                .transpose()?
+                .flatten();
+            if let Some(first) = purged
+                && checkpoint.is_none_or(|last| last.index < first.index)
+            {
+                return Err(invalid("purged log has no covering checkpoint"));
+            }
+            let mut expected = purged
+                .map_or(Some(0), |p| p.index.checked_add(1))
+                .ok_or_else(|| invalid("invalid purge index"))?;
+            // Reject gaps and corrupt entries before joining or serving traffic.
+            for item in log.iter().map_err(err)? {
+                let (i, data) = item.map_err(err)?;
+                let entry: Entry = decode(data.value())?;
+                if i.value() != expected || entry.log_id.index != expected {
+                    return Err(invalid("gap in Raft log"));
+                }
+                if committed.is_some_and(|id| id.index == expected && id != entry.log_id) {
+                    return Err(invalid("committed log identity mismatch"));
+                }
+                expected = expected
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("invalid log index"))?;
+            }
+            // A snapshot can cover already-applied entries even when the
+            // process crashed between installation and log garbage collection.
+            if let Some(id) = committed
+                && id.index >= expected
+                && checkpoint.is_none_or(|s| s.index < id.index)
+            {
+                return Err(invalid("missing committed Raft log tail"));
+            }
+            last = expected
+                .saturating_sub(1)
+                .max(checkpoint.map_or(0, |s| s.index));
+        }
+        tx.commit().map_err(err)?;
+        // Distinguish a fresh directory from a lost log even if the first
+        // Parquet checkpoint has not yet been written.
+        if !initialized {
+            use std::io::Write;
+            let mut stage = tempfile::Builder::new()
+                .prefix(".mdb-identity-")
+                .tempfile_in(dir)?;
+            stage.write_all(&encoded_identity)?;
+            stage.as_file().sync_all()?;
+            stage.persist_noclobber(&marker).map_err(err)?.sync_all()?;
+        }
+        crate::storage::sync_dir(dir).map_err(err)?;
+        Ok(Arc::new(Self {
+            #[cfg(feature = "test-controls")]
+            log_bytes_appended: AtomicU64::new(0),
+            cluster: cfg.cluster_id.clone(),
+            id: cfg.node_id,
+            dir: dir.clone(),
+            db,
+            durable: AtomicU64::new(last),
+            fault: Arc::default(),
+            _lock: lock,
+            gate: Gate::default(),
+            latency: Mutex::new(VecDeque::new()),
+        }))
+    }
+    pub fn tables(&self) -> PathBuf {
+        self.dir.join("tables")
+    }
+    #[cfg(feature = "test-controls")]
+    pub fn sizes(&self) -> io::Result<(u64, u64, u64)> {
+        let tx = self.db.begin_read().map_err(err)?;
+        let log = tx
+            .open_table(LOG)
+            .map_err(err)?
+            .stats()
+            .map_err(err)?
+            .stored_bytes();
+        let meta = tx
+            .open_table(META)
+            .map_err(err)?
+            .stats()
+            .map_err(err)?
+            .stored_bytes();
+        Ok((log, meta, fs::metadata(self.dir.join("raft.redb"))?.len()))
+    }
+    pub fn read<T: DeserializeOwned>(&self, key: &str) -> io::Result<Option<T>> {
+        let tx = self.db.begin_read().map_err(err)?;
+        let meta = tx.open_table(META).map_err(err)?;
+        meta.get(key)
+            .map_err(err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+    pub fn write<T: Serialize>(&self, key: &str, value: &T) -> io::Result<()> {
+        let bytes = encode(value)?;
+        self.update(|t| {
+            t.open_table(META)
+                .map_err(err)?
+                .insert(key, bytes.as_slice())
+                .map_err(err)?;
+            Ok(())
+        })
+    }
+    fn update(&self, f: impl FnOnce(&redb::WriteTransaction) -> io::Result<()>) -> io::Result<()> {
+        let mut tx = self.db.begin_write().map_err(err)?;
+        tx.set_durability(Durability::Immediate).map_err(err)?;
+        f(&tx)?;
+        let start = Instant::now();
+        tx.commit().map_err(err)?;
+        let mut samples = self.latency.lock();
+        if samples.len() >= 1024 {
+            samples.pop_front();
+        }
+        samples.push_back(start.elapsed().as_secs_f64() * 1000.);
+        Ok(())
+    }
+    fn last(&self) -> io::Result<LogState<Types>> {
+        let tx = self.db.begin_read().map_err(err)?;
+        let meta = tx.open_table(META).map_err(err)?;
+        let purged = meta
+            .get("purged")
+            .map_err(err)?
+            .map(|v| decode::<LogId>(v.value()))
+            .transpose()?;
+        let tail = tx
+            .open_table(LOG)
+            .map_err(err)?
+            .last()
+            .map_err(err)?
+            .map(|(_, v)| decode::<Entry>(v.value()))
+            .transpose()?
+            .map(|e| e.log_id);
+        Ok(LogState {
+            last_purged_log_id: purged,
+            last_log_id: tail.or(purged),
+        })
+    }
+}
+#[derive(Clone)]
+pub struct Log(pub Arc<Disk>);
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(err)?
+}
+impl Log {
+    async fn store<T: Serialize + Send + 'static>(
+        &self,
+        key: &'static str,
+        value: T,
+    ) -> io::Result<()> {
+        let disk = self.0.clone();
+        blocking(move || disk.write(key, &value)).await
+    }
+    async fn entries(
+        &self,
+        lo: Bound<u64>,
+        hi: Bound<u64>,
+        limited: bool,
+    ) -> io::Result<Vec<Entry>> {
+        let disk = self.0.clone();
+        blocking(move || {
+            let tx = disk.db.begin_read().map_err(err)?;
+            let log = tx.open_table(LOG).map_err(err)?;
+            let mut out = vec![];
+            let mut size = 0;
+            for kv in log.range::<u64>((lo, hi)).map_err(err)? {
+                let (_, bytes) = kv.map_err(err)?;
+                if limited && !out.is_empty() && size + bytes.value().len() > 8 << 20 {
+                    break;
+                }
+                out.push(decode(bytes.value())?);
+                size += bytes.value().len();
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+impl RaftLogReader<Types> for Log {
+    async fn try_get_log_entries<R: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: R,
+    ) -> io::Result<Vec<Entry>> {
+        self.entries(
+            range.start_bound().cloned(),
+            range.end_bound().cloned(),
+            false,
+        )
+        .await
+    }
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        self.entries(Bound::Included(start), Bound::Excluded(end), true)
+            .await
+    }
+    async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        self.0.read("vote")
+    }
+}
+impl RaftLogStorage<Types> for Log {
+    type LogReader = Self;
+    async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
+        self.0.last()
+    }
+    async fn get_log_reader(&mut self) -> Self {
+        self.clone()
+    }
+    async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
+        self.store("vote", *vote).await
+    }
+    async fn save_committed(&mut self, id: Option<LogId>) -> io::Result<()> {
+        self.store("committed", id).await
+    }
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        Ok(self.0.read("committed")?.flatten())
+    }
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let batch = entries.into_iter().collect::<Vec<_>>();
+        let disk = self.0.clone();
+        let result = blocking(move || {
+            #[cfg(feature = "test-controls")]
+            let mut size = 0;
+            disk.update(|tx| {
+                if disk.fault.get().is_some() {
+                    return Err(invalid("refusing replication on damaged storage"));
+                }
+                let mut log = tx.open_table(LOG).map_err(err)?;
+                for e in &batch {
+                    let payload = encode(e)?;
+                    #[cfg(feature = "test-controls")]
+                    {
+                        size += payload.len() as u64 + 8;
+                    }
+                    log.insert(e.log_id.index, payload.as_slice())
+                        .map_err(err)?;
+                }
+                drop(log);
+                // Pause after the entire write set is staged and immediately
+                // before committing the durable transaction. No Tokio worker
+                // is blocked. No success can be sent while the gate is armed.
+                #[cfg(feature = "test-controls")]
+                if let Some(e) = batch
+                    .iter()
+                    .find(|e| matches!(e.payload, openraft::EntryPayload::Normal(_)))
+                {
+                    disk.gate.pause(e.log_id.index);
+                    if crate::faults::take(crate::faults::NO_SPACE) {
+                        return Err(io::Error::from(io::ErrorKind::StorageFull));
+                    }
+                }
+                Ok(())
+            })?;
+            #[cfg(feature = "test-controls")]
+            disk.log_bytes_appended.fetch_add(size, Ordering::Relaxed);
+            if let Some(e) = batch.last() {
+                disk.durable.store(e.log_id.index, Ordering::Release)
+            }
+            Ok(())
+        })
+        .await;
+        // Never signal a successful flush before the durable transaction commits.
+        callback.io_completed(result.as_ref().map(|_| ()).map_err(err));
+        result
+    }
+    async fn truncate_after(&mut self, last: Option<LogId>) -> io::Result<()> {
+        let disk = self.0.clone();
+        blocking(move || {
+            let first = last.map_or(0, |v| v.index + 1);
+            disk.update(|tx| {
+                tx.open_table(LOG)
+                    .map_err(err)?
+                    .retain_in(first.., |_, _| false)
+                    .map_err(err)?;
+                Ok(())
+            })?;
+            disk.durable
+                .store(first.saturating_sub(1), Ordering::Release);
+            Ok(())
+        })
+        .await
+    }
+    async fn purge(&mut self, id: LogId) -> io::Result<()> {
+        let disk = self.0.clone();
+        blocking(move || {
+            disk.update(|tx| {
+                tx.open_table(LOG)
+                    .map_err(err)?
+                    .retain_in(..=id.index, |_, _| false)
+                    .map_err(err)?;
+                tx.open_table(META)
+                    .map_err(err)?
+                    .insert("purged", encode(&id)?.as_slice())
+                    .map_err(err)?;
+                Ok(())
+            })?;
+            disk.durable.fetch_max(id.index, Ordering::Release);
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_torn_or_corrupt_record() {
+        let mut data = encode(&vec![1, 2, 3]).unwrap();
+        assert_eq!(decode::<Vec<i32>>(&data).unwrap(), [1, 2, 3]);
+        assert!(decode::<Vec<i32>>(&data[..data.len() - 1]).is_err());
+        data[37] ^= 1;
+        assert!(decode::<Vec<i32>>(&data).is_err());
+    }
+}

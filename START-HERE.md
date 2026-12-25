@@ -1,0 +1,72 @@
+# Run MonsterDB on Windows
+
+The x86-64 bundle contains the database, its built-in browser console, the three-node launcher and the Rust source. Extract the ZIP into a writable folder and open PowerShell there. No separate database, web server, Node.js or Rust installation is needed to run the executables.
+
+If you already created data with version 0.1.0, use [the upgrade instructions](OPERATIONS.md#upgrading-from-010) instead of initializing another directory. Version 0.1.1 corrects integer subscripts on scalar JSONB values.
+
+## One node
+
+Create a fresh local database and start it.
+
+```powershell
+.\monsterdb.exe init --dir monsterdb-local
+.\monsterdb.exe serve --config .\monsterdb-local\node.json --bootstrap
+```
+
+Open [the console](http://127.0.0.1:8089/ui/). The local configuration accepts connections on loopback without credentials. Use the database and username `lab`. Keep this PowerShell window open while working.
+
+| Connection | Address |
+|---|---|
+| Web console | [http://127.0.0.1:8089/ui/](http://127.0.0.1:8089/ui/) |
+| PostgreSQL client | `127.0.0.1:8087` with database and username `lab`, SSL disabled for this local lab |
+| Grafana InfluxQL | `http://127.0.0.1:8086` with database `lab` |
+| Prometheus queries | `http://127.0.0.1:8086/api/v1/query` |
+| GraphQL | `http://127.0.0.1:8089/graphql` |
+
+In a second PowerShell window in the extracted folder, load the example.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/write?db=lab&precision=s' -InFile .\tests\cluster\fixtures\readings.lp -ContentType 'text/plain'
+```
+
+In the console, open the SQL query editor and run the following query.
+
+```sql
+SELECT machine, count(*) AS samples, avg(temperature) AS mean_c
+FROM readings GROUP BY machine ORDER BY machine;
+```
+
+| machine | samples | mean_c |
+|---|---:|---:|
+| M7 | 3 | 22 |
+| M8 | 1 | 30 |
+
+Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GROUP BY machine`. The two averages should match. For relational data, JSONB projections and transactions, connect using a PostgreSQL driver and follow [JSON and SQL](JSON_SQL.md). The web editor runs read-only queries. Catalog changes are available in the table editor.
+
+Stop the process with Ctrl+C. To keep the data, restart the same directory without `--bootstrap`.
+
+```powershell
+.\monsterdb.exe serve --config .\monsterdb-local\node.json
+```
+
+## Three nodes
+
+For an interactive cluster, run these two commands. The first creates a new lab. On restart only run the second.
+
+```powershell
+.\mdb-cluster-test.exe init lab-three 18080
+.\mdb-cluster-test.exe up lab-three .\monsterdb.exe
+```
+
+Open [node 1](http://127.0.0.1:18083/ui/), [node 2](http://127.0.0.1:18093/ui/) or [node 3](http://127.0.0.1:18103/ui/). Each process has its own data directory. Ctrl+C stops the lab. For a self-contained verification, create a separate empty lab.
+
+```powershell
+.\mdb-cluster-test.exe init lab-check 18200
+.\mdb-cluster-test.exe check lab-check .\monsterdb.exe --prometheus
+```
+
+The check runs SQL and time-series requests, stops a leader, rejoins it, removes quorum and restarts the cluster. A new check requires a fresh lab name. Local processes on the same host share a failure domain. For a real deployment, place the three voters on independent hosts and configure the [secure profile](OPERATIONS.md) before opening network access.
+
+## Check the download
+
+Compare the ZIP's `Get-FileHash -Algorithm SHA256` value with its accompanying `.sha256` file. The bundle includes `MANIFEST.json` with individual file hashes, `third-party.json` with dependency sources and checksums, and `THIRD-PARTY-NOTICES.txt`. For tested features and limitations see [Compatibility](COMPATIBILITY.md), [Test procedures](TESTING.md) and [Measurements](BENCHMARKS.md).

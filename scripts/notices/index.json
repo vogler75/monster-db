@@ -1,0 +1,55 @@
+{
+  "Inflector": {
+    "path": "Inflector.txt",
+    "source": "https://github.com/whatisinternet/Inflector/blob/a4a95eac75043f4bffb127c7c8ec886b5b106053/LICENSE.md"
+  },
+  "alloc-stdlib": {
+    "path": "alloc-stdlib.txt",
+    "source": "https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE"
+  },
+  "cfgrammar": {
+    "path": "cfgrammar.txt",
+    "source": "https://github.com/softdevteam/grmtools/blob/12067d6d544eaeddd5df841878e3e79d1f5bdfc4/LICENSE-APACHE"
+  },
+  "lrlex": {
+    "path": "cfgrammar.txt",
+    "source": "https://github.com/softdevteam/grmtools/blob/12067d6d544eaeddd5df841878e3e79d1f5bdfc4/LICENSE-APACHE"
+  },
+  "lrpar": {
+    "path": "cfgrammar.txt",
+    "source": "https://github.com/softdevteam/grmtools/blob/12067d6d544eaeddd5df841878e3e79d1f5bdfc4/LICENSE-APACHE"
+  },
+  "lrtable": {
+    "path": "cfgrammar.txt",
+    "source": "https://github.com/softdevteam/grmtools/blob/12067d6d544eaeddd5df841878e3e79d1f5bdfc4/LICENSE-APACHE"
+  },
+  "flatbuffers": {
+    "path": "flatbuffers.txt",
+    "source": "https://github.com/google/flatbuffers/blob/7e163021e59cca4f8e1e35a7c828b5c6b7915953/LICENSE"
+  },
+  "lazy-regex-proc_macros": {
+    "path": "lazy-regex-proc_macros.txt",
+    "source": "https://github.com/Canop/lazy-regex/blob/3263b3380ef7ca68f134340a44da87b34311edb8/LICENSE"
+  },
+  "openraft": {
+    "path": "openraft.txt",
+    "source": "https://github.com/databendlabs/openraft/blob/949610b8add14d9509fcdfa52089da21144272d4/LICENSE-APACHE"
+  },
+  "openraft-macros": {
+    "path": "openraft.txt",
+    "source": "https://github.com/databendlabs/openraft/blob/949610b8add14d9509fcdfa52089da21144272d4/LICENSE-APACHE"
+  },
+  "openraft-rt": {
+    "path": "openraft.txt",
+    "source": "https://github.com/databendlabs/openraft/blob/949610b8add14d9509fcdfa52089da21144272d4/LICENSE-APACHE"
+  },
+  "openraft-rt-tokio": {
+    "path": "openraft.txt",
+    "source": "https://github.com/databendlabs/openraft/blob/949610b8add14d9509fcdfa52089da21144272d4/LICENSE-APACHE"
+  },
+  "influxdb-line-protocol": {
+    "path": "flatbuffers.txt",
+    "source": "https://www.apache.org/licenses/LICENSE-2.0",
+    "note": "Cargo declares MIT OR Apache-2.0. The archive supplies the standard Apache 2.0 text. The original LICENSE file is absent from the crate."
+  }
+}

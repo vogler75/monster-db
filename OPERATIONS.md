@@ -1,0 +1,213 @@
+# Operating MonsterDB 0.1
+
+[Quick start](README.md) · [Compatibility](COMPATIBILITY.md) · [Cluster lab](tests/cluster/README.md) · [Storage model](ARCHITECTURE.md#5-parquet-compression-and-recovery)
+
+## Deployment choices
+
+| Profile | Listeners and credentials | Replication |
+|---|---|---|
+| `standalone` | Loopback, no credentials. Created by `monsterdb init`. | One voter and one copy |
+| `local-test` | Loopback, no credentials. Created by the cluster launcher. | Three voters in the standard lab |
+| `secure-standalone` | TLS, configured accounts and a private peer identity | One voter and one copy |
+| `secure` | TLS, configured accounts and mutually authenticated Raft RPC | 3 to 31 initial voters |
+
+With three voters a successful commit is durable on at least two distinct nodes. One can retain a command in the replicated log while the other has already written a Parquet checkpoint. Place the nodes on independent hosts with separate storage and failure domains. Keep a separate backup. A shared physical disk, OS failure or power loss can bring down an entire local lab.
+
+The local profiles give local callers administrator access. Use them only on a trusted development computer. Keep management and Raft listeners private even when using TLS. Restrict network reachability of each peer port to the configured members. Give a service account exclusive control of its data directory and private keys.
+
+## First start and restart
+
+The commands below assume `monsterdb` is on the executable search path. On Windows, `.\target\release\monsterdb.exe` works from the source directory. Use `.\monsterdb.exe` from the extracted Windows bundle.
+
+```powershell
+monsterdb init --dir lab-one --database lab --base-port 8086
+monsterdb validate --config lab-one/node.json
+monsterdb serve --config lab-one/node.json --bootstrap
+```
+
+`init` creates a fresh directory, a random cluster ID and a standalone `node.json`. It leaves storage initialization to `serve`. Use an existing parent directory and a base port between 1 and 65532. The four ports, in order, carry time-series HTTP, PostgreSQL, Raft and management. The data path and TLS files resolve relative to the configuration file. Keep the node ID, cluster ID, database name and replication mode stable across restarts.
+
+After the first successful startup stop the process with Ctrl+C. Unix builds also handle SIGTERM. Restart with the same configuration.
+
+```powershell
+monsterdb serve --config lab-one/node.json
+```
+
+For a **fresh replicated cluster**, prepare a distinct directory and configuration on each host. Start nodes 2 and 3 first without `--bootstrap`. Start only node 1 with `--bootstrap` once. Raft initializes the shared voter set. Install the service command without this flag for every normal startup. Never initialize another cluster to fix a failed election. Keep the original data directories and restore the missing quorum or recover a backup to a separate identity.
+
+For three development processes on one computer, the [launcher](tests/cluster/README.md) does the first-start ordering and remembers whether startup has occurred.
+
+```powershell
+cargo build --locked --release --manifest-path tests/cluster/Cargo.toml
+.\tests\cluster\target\release\mdb-cluster-test.exe init .local\plant 18080
+.\tests\cluster\target\release\mdb-cluster-test.exe up .local\plant .\target\release\monsterdb.exe
+```
+
+Create the parent `.local` directory first if needed. The management endpoints in this lab are `http://127.0.0.1:18083`, `http://127.0.0.1:18093` and `http://127.0.0.1:18103`. Append `/ui/` for the console. Use any active voter for reads or writes. A follower confirms a current read position through the leader and forwards write commands. There is no client-side write redirection.
+
+## Upgrading from 0.1.0
+
+Version 0.1.1 corrects SQL integer indexing of scalar JSONB values. Its storage format is compatible with the 0.1.0 files. The [upgrade test](api/upgrade.mjs) covers a stopped standalone node and a stopped three-voter cluster. Use a coordinated restart for this update. Mixed-version rolling upgrades have no compatibility guarantee.
+
+1. Stop application writes and scheduled queries. Take a [verified backup](#backup-and-restore) and keep the original configuration files and credentials in a protected location.
+2. Stop all nodes. Extract the new release into a separate directory. Keep the existing data and configuration directories in place. If the original database lives inside the old release folder, keep that folder.
+3. Check the new executable with `monsterdb --version`. Run `monsterdb validate --config <existing-node.json>` on each host. Check the absolute configuration paths and stored node IDs.
+4. Start every node with the new executable and its original configuration. Use `monsterdb serve --config <existing-node.json>` without `--bootstrap`. For a launcher lab, run the new `mdb-cluster-test.exe up <existing-lab> <new-monsterdb.exe>` with absolute paths.
+5. Confirm the elected leader and ready voter count. Compare table counts, recent measurements and stored projections with the pre-upgrade results. Check `SELECT '42'::jsonb ->> 0 AS result` returns the text 42. Resume applications once checks pass.
+
+## Secure deployment
+
+Provision a separate client-facing certificate and private key on each host. Use a dedicated peer trust chain and a distinct peer certificate and key for every node. The peer certificates need client and server usage and the peer IP address in the subject alternative names. Clients should verify the public service address against the public CA. Use the same public service name on the certificates of all backends for TLS passthrough. Use PEM files, with the leaf first in each certificate chain.
+
+Run `monsterdb token` for each service identity. It prints a random token and its lowercase SHA-256 digest. Give the token to the client through a secret store and put only `token_hash` in the node configurations. Do not use a human password in place of a random token. For peer fingerprints, take the SHA-256 digest of the DER leaf certificate. For example, take the hex value printed by `openssl x509 -in peer1.pem -noout -fingerprint -sha256`, remove the separators and use lowercase.
+
+This template shows node 1. Substitute actual addresses, certificates, token digests and fingerprints before validation. The placeholders fail validation deliberately. On nodes 2 and 3 change `node_id`, the four listener IPs and the public and peer credential paths. Give every node the same ordered voter list, cluster ID, default database, access policy and peer fingerprints. For custom port assignments provide complete `peers` entries for those IDs. Each entry has `http`, `postgres`, `raft` and `admin` socket addresses. Each initial node's `raft` address must agree with its position in `voters`.
+
+```json
+{
+  "profile": "secure",
+  "cluster_id": "replace-with-unique-cluster-id",
+  "node_id": 1,
+  "database": "lab",
+  "data_dir": "data",
+  "http": "192.0.2.11:8086",
+  "postgres": "192.0.2.11:8087",
+  "raft": "192.0.2.11:8088",
+  "admin": "192.0.2.11:8089",
+  "voters": ["192.0.2.11:8088","192.0.2.12:8088","192.0.2.13:8088"],
+  "tls": {
+    "certificate": "pki/public1.pem",
+    "private_key": "pki/public1.key",
+    "ca": "pki/public-ca.pem",
+    "peer_certificate": "pki/peer1.pem",
+    "peer_key": "pki/peer1.key",
+    "peer_ca": "pki/peer-ca.pem",
+    "peer_fingerprints": {
+      "1": "<peer-1-hex>", "2": "<peer-2-hex>", "3": "<peer-3-hex>"
+    }
+  },
+  "accounts": [
+    {"id":"operator", "role":"admin", "token_hash":"<operator-hex>"},
+    {"id":"ingest", "role":"writer", "databases":["lab"], "token_hash":"<ingest-hex>"},
+    {"id":"grafana", "role":"reader", "databases":["lab"], "token_hash":"<grafana-hex>"},
+    {"id":"observer", "role":"monitor", "databases":["lab"], "token_hash":"<observer-hex>"}
+  ]
+}
+```
+
+`validate` checks local configuration, key loading and local peer identity before the node binds any listeners. Confirm remote reachability and trust by starting the cluster, checking voter progress and testing real client connections. Administrative identities, transport and secrets live in the local configuration. To change them, coordinate the policy across hosts and restart one voter at a time, waiting for quorum and catch-up before proceeding.
+
+### Roles and login
+
+| Role | Access |
+|---|---|
+| `monitor` | Diagnostics, cluster state and metrics |
+| `reader` | Monitoring and read-only queries on granted databases |
+| `writer` | Reader access, SQL DML and Line Protocol writes to granted databases, including measurement schema discovery |
+| `admin` with a database list | Writer access, catalog changes and query administration within that list |
+| `admin` with an empty or omitted list | All databases, node and cluster configuration, membership and backup |
+
+Every non-administrator needs an explicit database list. Use a PostgreSQL account ID as the username and its token as the password over verified TLS. For HTTP use `Authorization: Bearer <token>` or HTTP Basic with the username and token. The console keeps the credential in memory. Keep credentials out of URLs and command histories. The secure profile requires distinct node identities and rejects test controls. Production builds omit the fault-injection routes entirely.
+
+## Routing and diagnostics
+
+[examples/haproxy.cfg](examples/haproxy.cfg) is a working TCP passthrough configuration for the default three-node lab. It exposes management on `127.0.0.1:28083`, PostgreSQL on `127.0.0.1:28081` and time-series HTTP on `127.0.0.1:28080`. Use `haproxy -c -f examples/haproxy.cfg` before starting it on the lab host. [HAProxy's configuration manual](https://docs.haproxy.org/3.2/configuration.html) describes health checks and TLS options. For secure nodes, use private backend addresses and configure the checks themselves to use TLS with CA and service-name verification. Use redundant routing infrastructure if the entry point itself must tolerate failure.
+
+| Management path | Use |
+|---|---|
+| `GET /health/leader` | Empty HTTP 200 after leadership and a quorum read barrier. Other nodes return 503. |
+| `GET /health/ready` | Empty HTTP 200 when a voter can obtain a current read position and apply it locally. Otherwise 503. |
+| `GET /cluster/status` | Local identity, role, term, leader, membership and log, apply, checkpoint and transfer progress. A fast diagnostics snapshot can be stale during partitions. |
+| `POST /graphql` | [Management contract](MANAGEMENT.md) with cluster diagnostics, schema, settings, query execution and paging |
+| `GET /ui/` | Embedded browser application |
+| `POST /cluster/membership` | Explicit membership operations by a cluster administrator |
+| `POST /cluster/backup` | Binary backup stream by a cluster administrator |
+
+The two content-free health probes, HTTP `/ping` and console assets are public on their respective listeners. The load balancer checks the management port independently for every backend. An isolated leader fails its quorum check. Existing sessions can be closed during failover. Reconnect using the stable address, re-establish session settings and resolve ambiguous outcomes before retrying. Never transparently replay a SQL transaction after a lost commit response. The [compatibility guide](COMPATIBILITY.md) describes idempotent request handling.
+
+Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including catalog and settings changes. Explicit filters at `warn` or above can suppress these events. Capture the process output, restrict access to logs and monitor available disk, pending data, log flush latency, progress gaps and quorum. The dashboard reads recent per-process metrics. Export externally for a longer audit history. Use the same binary version across voters. Test upgrades and restores on isolated copies before changing production storage.
+
+### Configuration limits
+
+The following settings in `node.json` require a restart. Supply values as JSON numbers.
+
+| Field | Default | Effect |
+|---|---:|---|
+| `checkpoint_interval` | 2,048 | Log entries per automatic Raft snapshot trigger |
+| `retained_logs` | 512 | Target number of historical entries retained after a snapshot. Raft controls actual purging. |
+| `checkpoint_seconds` | 30 | Periodic checkpoint trigger for pending data, from 1 to 86,400 seconds |
+| `snapshot_bytes_per_second` | 33,554,432 | Shared outgoing file transfer budget per node, from 256 KiB/s to 1 GiB/s |
+| `scrub_seconds` | 86,400 | Target time for a sweep of published files, from 1 second to 7 days, averaging at most 32 MiB/s of file reads |
+
+The configuration editor uses optimistic revisions. Reload after a conflict. The four live settings are validated and replicated before activation.
+
+| Scope | Key | Default | Range |
+|---|---|---:|---|
+| Cluster | `QUERY_TIMEOUT_MS` | 30,000 | 100 to 300,000 |
+| Cluster | `MAX_QUERY_ROWS` | 100,000 | 1 to 250,000 |
+| Node | `FLUSH_BATCH_BYTES` | 16 MiB | 64 KiB to 128 MiB |
+| Node | `COMPACTION_WORKERS` | 1 | 1 to 8 |
+
+## Return or replace a member
+
+Restart a healthy, previously active member with its original directory. It catches up through log replication or a snapshot and subsequent replay. A snapshot pins the manifest and files at a specific index. Transfers validate file length and SHA-256, reuse already verified files and protect active readers. Local compaction can produce different files on different members. Compare logical contents at a common index.
+
+If the process reports a damaged segment, a damaged log, a missing metadata store or an identity error, remove it from traffic and preserve its directory. Do not copy live Raft metadata between nodes or edit the data files. Verify the majority's state before replacing a member. With fewer than a majority of healthy original voters, prioritize recovering the original disks. Restore a verified external backup to a separate cluster if necessary.
+
+For example, to replace failed voter 3 with node 4 in a three-voter cluster, take these steps.
+
+1. Provision node 4 with an unused ID, unique certificate, fresh empty directory, the original `voters` list, matching default database, account order, server version and cluster ID. Add its complete listener map under `peers["4"]` and its fingerprint to the configurations in advance. Use the same map on all nodes. Plan spare identities before losing a voter so updating the trust configuration does not interrupt the surviving majority.
+2. Start node 4 **without** `--bootstrap`. Connect to the management port of an active voter with an unrestricted admin token. Read `/cluster/status` for the current voter set. Always use that exact set as `expected_voters`. Do not edit the initial voter list on disk to simulate a membership change.
+3. Submit the following JSON to `POST /cluster/membership` with `Content-Type: application/json`. Replace `plant-a` with the actual cluster ID.
+
+```json
+{"cluster_id":"plant-a","action":"learn","node_id":4,"expected_voters":[1,2,3]}
+```
+
+4. The learner cannot vote or serve current data. Wait for catch-up. Send the next request and record the comparison index and fingerprint. Verification compares immutable snapshots while new writes continue.
+
+```json
+{"cluster_id":"plant-a","action":"verify","node_id":4,"expected_voters":[1,2,3]}
+```
+
+5. Promote the learner and retire the failed voter together. The server verifies again at promotion. The removed voter must be a non-leader. Check for the new voters `[1,2,4]` and test a write and a current read before decommissioning the old machine. Update the load balancer's backend addresses.
+
+```json
+{"cluster_id":"plant-a","action":"promote","node_id":4,"replace_id":3,"expected_voters":[1,2,3]}
+```
+
+Omitting `replace_id` expands the voter set. A fourth voter increases the normal commit majority to three. Use `remove` on an existing non-leader voter only when at least three voters will remain. A stale voter set fails the precondition. After a timeout, check current membership before resubmitting. A member must never be replaced by two processes using the same node ID.
+
+To cancel admission of an unpromoted learner, pass its node ID to `remove` with the original voter set. This works even if the learner is offline. For example, to cancel admission of node 4 before the promotion in step 5, use the same authenticated endpoint with this body. Substitute the current cluster ID.
+
+```json
+{"cluster_id":"example","action":"remove","node_id":4,"expected_voters":[1,2,3]}
+```
+
+## Backup and restore
+
+Run a backup against a healthy, current voter. The exporter pins one checkpoint and streams a checksummed manifest and every referenced Parquet file. It includes catalog state, row versions, tombstones, projections, views and cluster settings. It excludes client credentials, votes, source membership, retry receipts and node-specific overrides. Protect the backup as sensitive data. It is an unencrypted snapshot. Store protected copies outside the cluster and record the verified index, origin and creation time.
+
+This example targets the standalone quick start. Choose a new output file. For TLS use the verified HTTPS endpoint and a cluster admin token supplied in a request header.
+
+```powershell
+$backup = "lab-$([guid]::NewGuid()).mdbpack"
+Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:8089/cluster/backup' -OutFile $backup
+monsterdb verify --backup $backup
+```
+
+Keep the backup only after the verifier has checked the stream, catalog and files. A transport failure can leave a partial archive. Restore into an **unused** data directory under a **different** cluster ID with the original default database name. These commands create an isolated standalone recovery lab on the same host.
+
+```powershell
+monsterdb init --dir recovered-lab --database lab --base-port 9086
+monsterdb restore --config recovered-lab/node.json --backup $backup
+monsterdb serve --config recovered-lab/node.json
+```
+
+The restore command creates an initialized snapshot. **All restored nodes start without `--bootstrap`.** For a replicated recovery, prepare separate configurations with the new cluster ID and the desired initial voters. Restore only node 1. Start the remaining empty members and node 1, check quorum and catch-up, and compare the recovered catalog and application totals to the backup's recorded point. Keep clients off the recovered cluster until verification succeeds. Recreate any node-scoped overrides and account policy. Never reuse old retry responses as evidence of writes on the restored cluster.
+
+## Failure boundaries
+
+A standalone installation has no redundancy. A checkpoint or replica cannot recover intentional deletions on its own. Online checks revalidate changed files before reads and independently sweep files for damage with unchanged timestamps. Detection stops the affected process. The sweep interval is a target, so detection of silent media damage can be delayed. No online repair overwrites a damaged directory. Monitor failures, perform controlled member replacement, and regularly exercise restores.
+
+The local suite covers process termination and injected I/O failures. It does not certify power-loss behavior on a specific filesystem, controller, hypervisor or operating system. Validate storage flush guarantees and separate-host failure recovery with the production equipment.

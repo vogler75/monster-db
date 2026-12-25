@@ -1,0 +1,121 @@
+# SCADA Parquet import
+
+## Standalone SCADA test on Windows
+
+The active installation lives under `D:\MonsterDB\single`. Its server uses `node.json` and stores its database in `data`. The one-voter standalone profile is loopback-only. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`. The other directories on D contain inactive test artifacts or older cluster data. Keep those servers stopped while using these ports.
+
+To restart existing storage from PowerShell, run the following command once the previous process has stopped.
+
+```powershell
+& D:\MonsterDB\single\monsterdb.exe serve --config D:\MonsterDB\single\node.json
+```
+
+For the current snapshot run the following from the mdb repository with Python 3.14 x64, NumPy, PyArrow and psycopg. The launcher checks a hard Windows job commit limit before importing libraries. Keep a single staging worker and one streaming loader. Use the exact same input and destination for retries. Each step can resume after interruption. The current daily file remains excluded until closed. Recovery records unreadable row groups in `import\exceptions.json`. Check this file before using the data for completeness-sensitive analysis.
+
+```powershell
+$env:PYTHONPATH=".local\clients\python;.local\clients\arrow"
+python scripts/limited.py 1536 import_scada.py T:\export\data D:\MonsterDB\single\import --workers 1 --defer 2026_12_25.parquet --recover-file 2026_11_23.parquet --recover-file 2026_12_19.parquet
+python scripts/limited.py 1536 stream_scada.py T:\export\data D:\MonsterDB\single --defer 2026_12_25.parquet
+python scripts/limited.py 384 verify_single.py D:\MonsterDB\single
+```
+
+For a live count add `--live` to the verifier. Full verification checks the fixed reference hour, row totals, segment bounds and checksums. The streaming loader uses row-group minima to avoid splitting equal timestamps. If overlap would require more than 1,048,576 buffered rows, it partitions the remaining readings by timestamp using temporary files under the staging directory. Never mix a new snapshot with an existing staging directory.
+
+## Previous three-voter test
+
+The previous demo used database `scada`, native measurement `readings`, and three independent data roots under `D:\MonsterDB\node-{1,2,3}\data`. Its launcher was archived during cleanup. The import was interrupted. The following query works with both layouts.
+
+```sql
+SELECT tag, count("value"), avg("value")
+FROM readings
+WHERE "time" >= TIMESTAMPTZ '2026-12-24 23:00:00+00'
+  AND "time" < TIMESTAMPTZ '2026-12-25 00:00:00+00'
+GROUP BY tag ORDER BY tag;
+```
+
+For the local demo, use Python 3.14 with NumPy, PyArrow and psycopg. Begin with a verified staging manifest and parts from the file converter below. Use a fresh batch directory per input snapshot. Do not mount an archive on these servers.
+
+```powershell
+python scripts/native_scada.py D:\MonsterDB\import D:\MonsterDB\batches --workers 1
+python scripts/load_native.py D:\MonsterDB\batches
+python scripts/check_native.py D:\MonsterDB
+python scripts/verify_scada.py D:\MonsterDB\import --native --cluster-only --hour 2026-12-24T23:00:00Z --tag Meter_Input.Watt
+```
+
+The loader uses the local admin port. POST /bulk?db=scada&table=readings accepts a compressed batch, validates schema and ordered point keys and replicates the bytes through Raft. GET returns the committed inventory for retry. Each voter publishes a checksummed segment in its own tables directory. Checkpoints, snapshot transfer and backups include these segments. Staging is unnecessary for queries or recovery. Keep it for import verification. A fresh retry skips matching content hashes.
+
+The SCADA layout uses timestamp, tag, type and occurrence as the key. Occurrence starts at 1 per matching group. The sentinel column records nonfinite numeric readings, with NULL in the numeric field. Source filename and original timestamp fields remain available. Historical batches seal their inclusive time ranges. Normal inserts into other ranges remain available. In-place corrections inside sealed ranges and schema changes on this table are unsupported. Use a separate table for benchmarks of point updates. Bulk throughput measures compressed import, distinct from line protocol throughput.
+
+## Optional legacy archive
+
+MonsterDB can serve one **read-only SQL archive** alongside native tables. The importer takes a point-in-time copy of the input. It never writes to the source directory. Use the archive-enabled server built from this checkout.
+
+## Query the sample
+
+Choose **scada** in the [local query editor](http://127.0.0.1:18083/ui/#query). Use the PostgreSQL driver with host `127.0.0.1`, port `18081`, user `factory`, database `scada`, SSL disabled and no password for this test configuration. The server process needs no connection to the export drive.
+
+| Object | Purpose |
+| --- | --- |
+| `readings` | Historical Parquet data, served directly by the SQL provider. All source rows are preserved, including duplicates. |
+| `import_files` | Native replicated inventory with filenames, row counts, UTC nanosecond bounds and output SHA-256 digests. |
+| `recent` | Native replicated time-series sample, also queryable with InfluxQL and PromQL. The sample is a fixed historical hour. |
+
+**Try a chart** by running the query below and selecting Chart. Use direct timestamp bounds so MonsterDB can skip files outside the requested range. This example returns 30 two-minute buckets.
+
+```sql
+SELECT date_bin(INTERVAL '2 minutes', "time",
+                TIMESTAMPTZ '1970-01-01 00:00:00+00') AS "time",
+       avg("value") AS watts
+FROM readings
+WHERE tag = 'Meter_Input.Watt'
+  AND "time" >= TIMESTAMPTZ '2026-12-24 23:00:00+00'
+  AND "time" < TIMESTAMPTZ '2026-12-25 00:00:00+00'
+GROUP BY 1 ORDER BY 1
+```
+
+Run each of these separately in the browser.
+
+```sql
+SELECT count(*) FROM readings;
+
+SELECT filename, samples, first_ns, last_ns FROM import_files ORDER BY filename DESC LIMIT 20;
+
+SELECT tag, "type", "time", "value", "text" FROM recent
+WHERE "text" <> '' ORDER BY "time" DESC LIMIT 20;
+```
+
+An InfluxQL example for the native sample is `SELECT mean("value") FROM "recent" WHERE "tag"='Meter_Input.Watt' GROUP BY time(2m)`. For PromQL select the sample's actual historical period.
+
+## Import another snapshot
+
+The scripts require Python 3.11+, PyArrow and psycopg 3. The test checkout already contains PyArrow and psycopg under `.local/clients`. Run from `mdb` in PowerShell.
+
+```powershell
+$env:PYTHONPATH=".local\clients\python;.local\clients\arrow"
+python scripts/import_scada.py T:\export\data .local\scada --workers 4 --defer 2026_12_25.parquet --recover-file 2026_11_23.parquet --recover-file 2026_12_19.parquet
+python scripts/verify_scada.py .local\scada --files-only
+python scripts/publish_scada.py --archive .local\scada --sample-file .local\scada\parts\2026_12_24.parquet --hour 2026-12-24T23:00:00Z
+```
+
+The example names the two known damaged files explicitly. Default mode stops publication on any unreadable file. Each `--recover-file` keeps independently decodable row groups and records failures in `exceptions.json`. Use `--defer` only for an open export. When the writer closes it, rerun without that exclusion and defer the next active file if necessary. Reuse an existing destination only for unchanged inputs and newly added files. A changed input requires a fresh snapshot directory and a coordinated inventory update. Do not edit mounted parts in place or run multiple writers for the same part.
+
+The first script normalizes five-column and six-column Parquet exports to Zstandard-compressed files, retaining `tag`, `type`, `ts`, `ms`, `value` and optional `text`. Missing text becomes NULL. The new `time` column is a UTC nanosecond timestamp parsed from the original ISO timestamp string. Native sample import uses an occurrence tag for duplicate point keys and records nonfinite numeric values as NULL plus a text sentinel. The archive retains the source IEEE values, so consider nonfinite samples when aggregating. No automatic deduplication is performed across exports.
+
+The second script checks each part's timestamp bounds, schema, row count, byte length, modification time and digest. The third script creates the database and publishes the inventory on the existing local cluster. Run the scripts in order and check for successful completion. They do not restart servers.
+
+Start each server with the usual configuration and append `--archive <absolute-path-to-scada-directory>` to `monsterdb serve`. The demo's startup script remembers this option. Use a coordinated restart to pick up a new manifest. Do not bootstrap existing data directories. The local archive appears in the named database and yields to a native table with the same name. Reserve the name `readings` for the archive. Back up the entire archive separately. It is outside Raft replication and snapshots. On separate machines provision identical immutable copies and verify them before routing traffic. On this single computer all three processes reference the same local files.
+
+## Passwordless LAN test
+
+The optional `lan-read-test` profile is for a trusted private test network. Network traffic is unencrypted. Any client in the configured private IPv4 /24 can read the selected database using the local username. Keep sensitive data on a secure profile. Administration and Raft must remain loopback-only. The ordinary `local-test` profile remains restricted to loopback.
+
+For the demo listener on node 1 use wildcard HTTP and PostgreSQL endpoints, `advertise_address` set to `127.0.0.1` for the existing local peers and `lan_reader` set to `{"address":"192.168.1.7","database":"scada"}`. Use the host's actual IPv4 address from clients. Local clients can still use loopback for writes. The demo does not install firewall rules.
+
+## Verification
+
+```powershell
+python scripts/test_import_scada.py
+python scripts/test_scada_server.py target/release/monsterdb.exe
+python scripts/verify_scada.py .local\scada --cluster-only --hour 2026-12-24T23:00:00Z --tag Meter_Input.Watt
+python scripts/test_scada_lan.py 192.168.1.7
+```

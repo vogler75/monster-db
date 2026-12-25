@@ -1,0 +1,242 @@
+//! Management API. The checked-in SDL builds the HTTP and WebSocket schema.
+//! Typed catalog commands and read-only job plans share the data path.
+mod catalog;
+mod gql;
+mod jobs;
+mod metrics;
+mod pagination;
+mod settings;
+use crate::{
+    auth::{self, Identity},
+    engine::{self, State, Token},
+    error::{Error, Result},
+    replication::{
+        cluster::Replica,
+        log::{decode, encode},
+        rpc,
+    },
+    server::App,
+    sql::session::Backend,
+    value,
+};
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State as AxumState,
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::{Value as J, json};
+use std::time::Duration;
+
+pub use gql::{routes, schema};
+pub use jobs::Jobs;
+pub use metrics::{Monitor, monitor};
+
+fn str_field<'a>(v: &'a J, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .ok_or_else(|| Error::invalid(format!("expected {key} as a string")))
+}
+fn uint(v: &J, key: &str) -> Result<u64> {
+    str_field(v, key)?
+        .parse()
+        .map_err(|_| Error::invalid(format!("invalid {key}")))
+}
+fn int(v: &J, key: &str, fallback: usize) -> Result<usize> {
+    if v[key].is_null() {
+        return Ok(fallback);
+    }
+    v[key]
+        .as_u64()
+        .and_then(|n| n.try_into().ok())
+        .ok_or_else(|| Error::invalid(format!("invalid {key}")))
+}
+fn items<'a>(v: &'a J, key: &str) -> Result<&'a [J]> {
+    if v[key].is_null() {
+        return Ok(&[]);
+    }
+    v[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::invalid(format!("expected {key} array")))
+}
+pub fn code(error: &Error) -> &str {
+    match error.code.as_str() {
+        "40001" => "REVISION_CONFLICT",
+        "42501" => "FORBIDDEN",
+        "57P03" => "UNAVAILABLE",
+        "57014" => "TIMEOUT",
+        "53300" => "BUSY",
+        "54000" => "LIMIT_EXCEEDED",
+        "XX000" => "INTERNAL",
+        "42P07" | "42P04" => "ALREADY_EXISTS",
+        "42P01" | "3D000" => "NOT_FOUND",
+        s => s,
+    }
+}
+fn issue(e: &Error) -> J {
+    json!({"code":code(e),"path":[],"message":if e.code=="XX000"{"internal error"}else{e.message.as_str()}})
+}
+fn receipt(key: &str, outcome: Result<engine::Applied>) -> J {
+    match outcome {
+        Ok(a) => {
+            json!({"state":"APPLIED","requestId":key,"resourceId":a.resource,"revision":a.revision.map(|v|v.to_string()),"commitIndex":a.index.to_string(),"issues":[]})
+        }
+        Err(e) => {
+            json!({"state":if e.code=="57P03"{"PENDING"}else{"REJECTED"},"requestId":key,"issues":[issue(&e)]})
+        }
+    }
+}
+fn database<'a>(state: &'a State, id: &Identity, raw: &str) -> Result<&'a engine::Database> {
+    let name = raw
+        .strip_prefix("db-")
+        .ok_or_else(|| Error::invalid("invalid database ID"))?;
+    id.check(name)?;
+    state.database(name)
+}
+async fn change(app: &App, id: &Identity, op: &str, input: &J) -> Result<J> {
+    if !id.admin() || op == "applySettings" && !id.cluster_admin() {
+        return Err(Error::forbidden());
+    }
+    let key = str_field(input, "requestId")?;
+    let token = Token::new(
+        &id.id,
+        key,
+        &serde_json::to_vec(&(op, input)).map_err(Error::internal)?,
+    )?;
+    let state = app.node.read().await?;
+    if let Some(result) = state.receipt(&token, value::now()) {
+        return Ok(receipt(key, result));
+    }
+    let base = state.index;
+    let task = if op == "applySettings" {
+        settings::command(&app.node, &state, &input["draft"])
+    } else {
+        let user = id.clone();
+        let data = input.clone();
+        let name = op.to_owned();
+        tokio::task::spawn_blocking(move || catalog::command(&state, &user, &name, &data))
+            .await
+            .map_err(Error::internal)?
+    };
+    let result = match task {
+        Ok(mut cmd) => {
+            cmd.token = Some(token);
+            app.node.commit(cmd).await
+        }
+        Err(e) if matches!(e.code.as_str(), "42501" | "XX000") => return Err(e),
+        Err(e) => {
+            let mut cmd = engine::Command::new("", base, vec![engine::Change::Reject(e)]);
+            cmd.token = Some(token);
+            app.node.commit(cmd).await
+        }
+    };
+    Ok(receipt(key, result))
+}
+async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
+    match op {
+        "viewer" => {
+            return Ok(json!({"id":id.id,"displayName":id.id,"permissions":id.permissions()}));
+        }
+        "capabilities" => {
+            let s = app.node.store.state.load();
+            return Ok(json!({
+                "apiVersion":"0.1","serverVersion":env!("CARGO_PKG_VERSION"),"languages":["SQL","INFLUXQL","PROMQL"],
+                "subscriptions":true,"maxPageSize":pagination::PAGE_LIMIT,"maxRows":s.setting(0,"MAX_QUERY_ROWS",100_000),
+                "maxTimeoutMs":s.setting(0,"QUERY_TIMEOUT_MS",30_000),"maxMetricSamples":metrics::MAX_SAMPLES,"requestRetentionSeconds":engine::REQUEST_RETENTION
+            }));
+        }
+        "localNode" => return Ok(metrics::local(&app.node)),
+        "cluster" | "clusterChanged" => return metrics::cluster(&app.node, id).await,
+        "metrics" => return metrics::history(&app.node, id, args).await,
+        "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
+            return jobs::route(app, id, op, args).await;
+        }
+        "startQuery" => return jobs::start(app, id, &args["input"]).await,
+        "createDatabase" | "createTable" | "addColumn" | "createInfluxView" | "dropInfluxView"
+        | "dropTable" | "applySettings" => {
+            let result = change(app, id, op, &args["input"]).await;
+            // Use only server-generated resource IDs. Raw inputs, request IDs,
+            // error messages, settings and query parameters can be sensitive.
+            let resource = result.as_ref().ok().and_then(|r| r["resourceId"].as_str());
+            let state = match &result {
+                Ok(receipt) => receipt["state"].as_str().unwrap_or("UNKNOWN"),
+                Err(e) => code(e),
+            };
+            tracing::info!(actor=%id.id, operation=op, resource, state, "management change");
+            return result;
+        }
+        _ => (),
+    }
+    let s = app.node.read().await?;
+    match op {
+        "databases" | "tables" | "table" | "influxViews" => catalog::query(&s, id, op, args),
+        "settings" | "validateSettings" if id.cluster_admin() => {
+            settings::query(&app.node, &s, op, args)
+        }
+        "operation" if id.admin() => {
+            let req = str_field(args, "requestId")?;
+            let token = Token::new(&id.id, req, &[])?;
+            Ok(s.receipts
+                .get(&token.key)
+                .filter(|r| r.expires > value::now())
+                .map_or(J::Null, |r| receipt(req, r.outcome.clone())))
+        }
+        _ => Err(Error::forbidden()),
+    }
+}
+pub fn peer_routes(app: App) -> Router {
+    Router::new()
+        .route("/internal/control", post(internal))
+        .layer(middleware::from_fn_with_state(
+            app.node.clone(),
+            rpc::authorize,
+        ))
+        .with_state(app)
+}
+async fn internal(AxumState(app): AxumState<App>, body: Bytes) -> Response {
+    let Ok((id, op, args)) = decode::<(Identity, String, J)>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let c = &app.node.config;
+    // A peer may forward a previously verified principal, never enlarge it.
+    if !c.local()
+        && !c
+            .accounts
+            .iter()
+            .any(|a| a.id == id.id && a.role == id.role && a.databases == id.databases)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let r = match op.as_str() {
+        "localNode" => Ok(metrics::local(&app.node)),
+        "metrics" => metrics::local_history(&app.node, &args),
+        "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
+            jobs::local(&app, &id, &op, &args)
+        }
+        _ => Err(Error::forbidden()),
+    };
+    match encode(&r) {
+        Ok(data) => data.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+async fn remote(node: &Replica, target: u64, id: &Identity, op: &str, args: &J) -> Result<J> {
+    let res: Result<J> = node
+        .net
+        .post(
+            target,
+            &node.peer(target)?,
+            "control",
+            &(id, op, args),
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|_| {
+            Error::unavailable(format!("node {target} unavailable, rerun any lost query"))
+        })?;
+    res
+}

@@ -1,0 +1,296 @@
+use super::{
+    Types, Vote,
+    log::{Disk, Log},
+    machine::{Machine, Manifest, Store},
+    network::Transport,
+};
+use crate::{
+    config::{Config, Peer},
+    engine::{Applied, Command, State},
+    error::{Error, Result},
+    sql::session::Backend,
+};
+use openraft::{Raft, RaftMetrics, ReadPolicy, SnapshotPolicy};
+use serde::Serialize;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+const READ_TIME: Duration = Duration::from_secs(2);
+const WRITE_TIME: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct Replica {
+    pub monitor: Arc<crate::management::Monitor>,
+    pub(crate) proposals: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) membership: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) verification: Arc<parking_lot::Mutex<super::membership::Pin>>,
+    pub config: Arc<Config>,
+    pub store: Arc<Store>,
+    pub raft: Raft<Types, Machine>,
+    pub net: Transport,
+    pub receiving: Arc<tokio::sync::Mutex<Option<(Vote, Manifest)>>>,
+    pub writes: Arc<tokio::sync::Semaphore>,
+}
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Status {
+    pub cluster_id: String,
+    pub node_id: u64,
+    pub leader_id: Option<u64>,
+    pub term: u64,
+    pub role: String,
+    pub voters: Vec<u64>,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    pub durable_index: u64,
+    pub checkpoint_index: u64,
+    pub ready: bool,
+    pub waiting_index: u64,
+    pub isolated: bool,
+    pub snapshot_bytes: u64,
+    pub snapshot_total: u64,
+    pub snapshot_index: u64,
+}
+impl Replica {
+    pub async fn new(
+        config: Arc<Config>,
+        client: crate::tls::PeerClients,
+        bootstrap: bool,
+    ) -> anyhow::Result<Self> {
+        config.validate()?;
+        if bootstrap && config.node_id != 1 {
+            anyhow::bail!("only node 1 may bootstrap a new cluster")
+        }
+        let disk = Disk::open(&config)?;
+        let store = Store::open(disk.clone(), &config.database)?;
+        let net = Transport::new(config.clone(), client);
+        let options = openraft::Config {
+            cluster_name: config.cluster_id.clone(),
+            heartbeat_interval: 160,
+            election_timeout_min: 650,
+            election_timeout_max: 1200,
+            install_snapshot_timeout: 120_000,
+            max_payload_entries: 64,
+            snapshot_policy: SnapshotPolicy::LogsSinceLast(config.checkpoint_interval),
+            replication_lag_threshold: config.checkpoint_interval.max(64),
+            max_in_snapshot_log_to_keep: config.retained_logs,
+            purge_batch_size: 1,
+            ..Default::default()
+        }
+        .validate()?;
+        let raft = Raft::new(
+            config.node_id,
+            Arc::new(options),
+            net.clone(),
+            Log(disk),
+            Machine(store.clone()),
+        )
+        .await?;
+        if bootstrap {
+            if raft.is_initialized().await? {
+                anyhow::bail!("refusing to bootstrap initialized storage")
+            }
+            raft.initialize(config.initial()?).await?;
+        }
+        Ok(Self {
+            monitor: Default::default(),
+            proposals: Default::default(),
+            membership: Default::default(),
+            verification: Default::default(),
+            config,
+            store,
+            raft,
+            net,
+            receiving: Default::default(),
+            writes: Arc::new(tokio::sync::Semaphore::new(64)),
+        })
+    }
+    pub fn metrics(&self) -> RaftMetrics<Types> {
+        use openraft::type_config::async_runtime::WatchReceiver;
+        self.raft.metrics().borrow_watched().clone()
+    }
+    pub fn peer(&self, id: u64) -> Result<Peer> {
+        self.metrics()
+            .membership_config
+            .get_node(&id)
+            .cloned()
+            .or_else(|| self.config.member(id).ok())
+            .ok_or_else(|| Error::unavailable("unknown peer"))
+    }
+    pub fn status(&self) -> Status {
+        let m = self.metrics();
+        let voters = m
+            .committed_membership_config
+            .voter_ids()
+            .collect::<Vec<_>>();
+        let commit = m.local_committed.map_or(0, |v| v.index);
+        let applied = m.last_applied.map_or(0, |v| v.index);
+        let isolated = self.net.isolated.load(Ordering::Acquire);
+        let ready = m.running_state.is_ok()
+            && self.store.disk.fault.get().is_none()
+            && m.current_leader.is_some()
+            && voters.contains(&self.config.node_id)
+            && !isolated
+            && m.last_applied.is_some()
+            && applied >= commit;
+        let s = &self.store;
+        Status {
+            cluster_id: self.config.cluster_id.clone(),
+            node_id: self.config.node_id,
+            leader_id: m.current_leader,
+            term: m.current_term,
+            role: format!("{:?}", m.state).to_uppercase(),
+            voters,
+            commit_index: commit,
+            applied_index: applied,
+            durable_index: s.disk.durable.load(Ordering::Acquire),
+            checkpoint_index: s.checkpoint.load(Ordering::Acquire),
+            waiting_index: s.disk.gate.waiting.load(Ordering::Acquire),
+            isolated,
+            ready,
+            snapshot_bytes: s.transfer_bytes.load(Ordering::Acquire),
+            snapshot_total: s.transfer_total.load(Ordering::Acquire),
+            snapshot_index: s.transfer_index.load(Ordering::Acquire),
+        }
+    }
+    pub fn leader(&self) -> Result<u64> {
+        let m = self.metrics();
+        if self.net.isolated.load(Ordering::Acquire)
+            || m.running_state.is_err()
+            || self.store.disk.fault.get().is_some()
+        {
+            return Err(Error::unavailable("node unavailable"));
+        }
+        if !m
+            .committed_membership_config
+            .voter_ids()
+            .any(|id| id == self.config.node_id)
+        {
+            return Err(Error::unavailable("node is not an active voter"));
+        }
+        if !self.config.single()
+            && (m.committed_membership_config.voter_ids().count() < 2
+                || m.membership_config.voter_ids().count() < 2)
+        {
+            return Err(Error::unavailable("two durable voters required"));
+        }
+        m.current_leader
+            .ok_or_else(|| Error::unavailable("leader election in progress"))
+    }
+    pub async fn barrier(&self) -> Result<u64> {
+        if self.leader()? != self.config.node_id {
+            return Err(Error::unavailable("leadership changed"));
+        }
+        timeout(
+            READ_TIME,
+            self.raft.ensure_linearizable(ReadPolicy::ReadIndex),
+        )
+        .await
+        .map_err(|_| Error::unavailable("read quorum unavailable"))?
+        .map_err(|_| Error::unavailable("leader could not confirm read quorum"))?;
+        Ok(self.store.state.load().index)
+    }
+    pub async fn submit(&self, command: Command) -> Result<Applied> {
+        let _proposal = self.proposals.read().await;
+        if self.leader()? != self.config.node_id {
+            return Err(Error::unavailable("leadership changed"));
+        }
+        let _permit = self
+            .writes
+            .try_acquire()
+            .map_err(|_| Error::new("53300", "write queue is full"))?;
+        let size = command.check_size()?;
+        if self.store.state.load().pending_bytes + size as u64 > 256 << 20 {
+            let _ = self.raft.trigger().snapshot().await;
+            return Err(Error::new("53300", "checkpoint required, retry later"));
+        }
+        let response = timeout(WRITE_TIME, self.raft.client_write(command))
+            .await
+            .map_err(|_| Error::unavailable("commit outcome unknown after timeout"))?
+            .map_err(|_| Error::unavailable("leadership changed, commit outcome unknown"))?;
+        response.data
+    }
+    pub async fn checkpoint(&self, compact: bool) -> Result<u64> {
+        let target = self.store.state.load().index;
+        let request = if compact {
+            self.store
+                .compaction_requested
+                .fetch_add(1, Ordering::AcqRel)
+                + 1
+        } else {
+            0
+        };
+        timeout(Duration::from_secs(120), async {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while self.store.checkpoint.load(Ordering::Acquire) < target
+                || self.store.compaction_published.load(Ordering::Acquire) < request
+            {
+                tokio::select! {
+                    _=tick.tick()=>{
+                        self.raft.trigger().snapshot().await.map_err(Error::internal)?;
+                    }
+                    _=sleep(Duration::from_millis(20))=>{}
+                }
+                if self.metrics().running_state.is_err() {
+                    return Err(Error::internal("snapshot failed"));
+                }
+            }
+            Ok(target)
+        })
+        .await
+        .map_err(|_| Error::unavailable("checkpoint timed out"))?
+    }
+}
+#[async_trait::async_trait]
+impl Backend for Replica {
+    async fn read(&self) -> Result<Arc<State>> {
+        let id = self.leader()?;
+        let height = if id == self.config.node_id {
+            self.barrier().await?
+        } else {
+            self.net
+                .post::<_, Result<u64>>(
+                    id,
+                    &self.peer(id)?,
+                    "barrier",
+                    &(),
+                    READ_TIME + Duration::from_millis(300),
+                )
+                .await
+                .map_err(|_| Error::unavailable("leader unreachable"))??
+        };
+        timeout(READ_TIME, async {
+            loop {
+                let pinned = self.store.state.load_full();
+                if pinned.index >= height {
+                    return pinned;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::unavailable("local replica still catching up"))
+    }
+    async fn commit(&self, command: Command) -> Result<Applied> {
+        let id = self.leader()?;
+        if id == self.config.node_id {
+            return self.submit(command).await;
+        }
+        command.check_size()?;
+        self.net
+            .post(
+                id,
+                &self.peer(id)?,
+                "submit",
+                &command,
+                WRITE_TIME + Duration::from_millis(500),
+            )
+            .await
+            .map_err(|_| {
+                Error::unavailable("commit outcome unknown after leader connection failure")
+            })?
+    }
+}

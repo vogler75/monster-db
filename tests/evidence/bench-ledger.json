@@ -1,0 +1,175 @@
+{
+  "generatedAt": "2026-12-24T20:50:51.875Z",
+  "host": {
+    "os": "win32 10.0.26300",
+    "arch": "x64",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1240P",
+    "threads": 16,
+    "ramBytes": 68271624192
+  },
+  "client": "v24.21.0",
+  "binary": "rc-011.exe",
+  "version": "0.1.1",
+  "binaryBytes": 178446848,
+  "binarySha256": "954b2aa0bf1984fa536856f79841fed29f65b7b3897586cc50a606c4103f05d6",
+  "quick": false,
+  "runs": 25,
+  "batches": [
+    {
+      "size": 1,
+      "requests": 250,
+      "pointsPerSecond": {
+        "samples": 5,
+        "min": 95.762,
+        "p50": 134.035,
+        "p95": 162.451,
+        "p99": 162.451,
+        "max": 162.451
+      },
+      "ackMs": {
+        "samples": 250,
+        "min": 4.704,
+        "p50": 7.114,
+        "p95": 10.802,
+        "p99": 27.841,
+        "max": 35.744
+      }
+    },
+    {
+      "size": 100,
+      "requests": 250,
+      "pointsPerSecond": {
+        "samples": 5,
+        "min": 9383.976,
+        "p50": 13436.345,
+        "p95": 15191.058,
+        "p99": 15191.058,
+        "max": 15191.058
+      },
+      "ackMs": {
+        "samples": 250,
+        "min": 5.459,
+        "p50": 7.528,
+        "p95": 11.172,
+        "p99": 13.646,
+        "max": 29.267
+      }
+    },
+    {
+      "size": 1000,
+      "requests": 250,
+      "pointsPerSecond": {
+        "samples": 5,
+        "min": 52729.028,
+        "p50": 64062.911,
+        "p95": 73658.498,
+        "p99": 73658.498,
+        "max": 73658.498
+      },
+      "ackMs": {
+        "samples": 250,
+        "min": 11.934,
+        "p50": 14.675,
+        "p95": 22.034,
+        "p99": 33.161,
+        "max": 71.011
+      }
+    }
+  ],
+  "failures": [
+    {
+      "round": 1,
+      "from": 1,
+      "to": 2,
+      "firstSuccessfulRetryMs": 2337.955,
+      "newWriteMs": 2347.33,
+      "attempts": [
+        204,
+        503,
+        503,
+        503,
+        503,
+        204
+      ]
+    },
+    {
+      "round": 2,
+      "from": 2,
+      "to": 3,
+      "firstSuccessfulRetryMs": 2304.721,
+      "newWriteMs": 2318.866,
+      "attempts": [
+        204,
+        503,
+        503,
+        503,
+        503,
+        204
+      ]
+    },
+    {
+      "round": 3,
+      "from": 3,
+      "to": 2,
+      "firstSuccessfulRetryMs": 2303.725,
+      "newWriteMs": 2317.261,
+      "attempts": [
+        204,
+        503,
+        503,
+        503,
+        503,
+        204
+      ]
+    },
+    {
+      "round": 4,
+      "from": 2,
+      "to": 3,
+      "firstSuccessfulRetryMs": 2331.702,
+      "newWriteMs": 2341.216,
+      "attempts": [
+        204,
+        503,
+        503,
+        503,
+        503,
+        204
+      ]
+    },
+    {
+      "round": 5,
+      "from": 3,
+      "to": 2,
+      "firstSuccessfulRetryMs": 2322.415,
+      "newWriteMs": 2333.545,
+      "attempts": [
+        204,
+        503,
+        503,
+        503,
+        503,
+        204
+      ]
+    }
+  ],
+  "outcomes": {
+    "acknowledged": 765,
+    "rejected": 2,
+    "unknown": 20
+  },
+  "distinctAcknowledged": 760,
+  "verifiedPointsPerNode": 275755,
+  "verifiedReplicas": 3,
+  "lost": 0,
+  "afterRestartRetryWithoutNewCommit": true,
+  "firstAckMs": {
+    "samples": 5,
+    "min": 2303.725,
+    "p50": 2322.415,
+    "p95": 2337.955,
+    "p99": 2337.955,
+    "max": 2337.955
+  },
+  "restartMs": 520.172
+}

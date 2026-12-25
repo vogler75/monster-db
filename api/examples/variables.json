@@ -1,0 +1,176 @@
+{
+  "Dashboard": {},
+  "NodeHistory": {
+    "id": "2",
+    "from": "2025-01-01T00:00:00Z",
+    "to": "2025-01-01T01:00:00Z"
+  },
+  "DatabaseList": {},
+  "ExploreDatabase": {
+    "db": "db-lab"
+  },
+  "InspectTable": {
+    "id": "tbl-log"
+  },
+  "NewDatabase": {
+    "input": {
+      "requestId": "req-db",
+      "name": "lab"
+    }
+  },
+  "NewTable": {
+    "input": {
+      "requestId": "req-table",
+      "databaseId": "db-lab",
+      "expectedCatalogRevision": "1",
+      "name": "sensor_log",
+      "kind": "RELATIONAL",
+      "columns": [
+        {
+          "name": "device_id",
+          "dataType": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "recorded_at",
+          "dataType": "TIMESTAMP_NS",
+          "nullable": false
+        },
+        {
+          "name": "temp_c",
+          "dataType": "FLOAT64"
+        },
+        {
+          "name": "bar",
+          "dataType": "FLOAT64"
+        }
+      ],
+      "primaryKey": [
+        "device_id",
+        "recorded_at"
+      ]
+    }
+  },
+  "ExtendTable": {
+    "input": {
+      "requestId": "req-column",
+      "tableId": "tbl-log",
+      "expectedTableRevision": "1",
+      "column": {
+        "name": "status",
+        "dataType": "TEXT"
+      }
+    }
+  },
+  "PublishMeasurement": {
+    "input": {
+      "requestId": "req-view",
+      "tableId": "tbl-log",
+      "expectedTableRevision": "2",
+      "measurement": "readings",
+      "timeColumnId": "col-time",
+      "tags": [
+        {
+          "columnId": "col-device",
+          "alias": "machine"
+        }
+      ],
+      "fields": [
+        {
+          "columnId": "col-temp",
+          "alias": "temperature"
+        },
+        {
+          "columnId": "col-bar",
+          "alias": "pressure"
+        }
+      ]
+    }
+  },
+  "RemoveMeasurement": {
+    "input": {
+      "requestId": "req-drop-view",
+      "id": "view-readings",
+      "expectedRevision": "1",
+      "confirmName": "readings"
+    }
+  },
+  "RemoveTable": {
+    "input": {
+      "requestId": "req-drop-table",
+      "id": "tbl-log",
+      "expectedRevision": "2",
+      "confirmName": "sensor_log"
+    }
+  },
+  "Configuration": {
+    "target": {
+      "scope": "CLUSTER"
+    }
+  },
+  "SaveConfiguration": {
+    "input": {
+      "requestId": "req-settings",
+      "draft": {
+        "target": {
+          "scope": "CLUSTER"
+        },
+        "expectedRevision": "7",
+        "changes": [
+          {
+            "key": "QUERY_TIMEOUT_MS",
+            "value": "15000"
+          }
+        ]
+      }
+    }
+  },
+  "PreviewConfiguration": {
+    "draft": {
+      "target": {
+        "scope": "CLUSTER"
+      },
+      "expectedRevision": "7",
+      "changes": [
+        {
+          "key": "QUERY_TIMEOUT_MS",
+          "value": "15000"
+        }
+      ]
+    }
+  },
+  "CheckOperation": {
+    "requestId": "req-settings"
+  },
+  "Execute": {
+    "input": {
+      "requestId": "req-query",
+      "databaseId": "db-lab",
+      "language": "SQL",
+      "statement": "SELECT recorded_at, temp_c FROM sensor_log WHERE device_id = $1 ORDER BY recorded_at LIMIT 100",
+      "parameters": [
+        {
+          "name": "1",
+          "dataType": "TEXT",
+          "value": "M7"
+        }
+      ],
+      "maxRows": 100,
+      "timeoutMs": 5000
+    }
+  },
+  "RunningQueries": {},
+  "Poll": {
+    "id": "job-1"
+  },
+  "Results": {
+    "id": "job-1"
+  },
+  "Cancel": {
+    "id": "job-1"
+  },
+  "WatchQuery": {
+    "id": "job-1"
+  },
+  "WatchCluster": {}
+}

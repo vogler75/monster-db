@@ -1,0 +1,172 @@
+//! Local, opt-in scan accounting for the storage acceptance tests.
+//! No names, row data or query text are returned by the production build.
+use crate::{engine::State, replication::log::Disk, storage::Block};
+use parking_lot::Mutex;
+use parquet::file::reader::{ChunkReader, Length};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{BufReader, Read},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+static RECORD: AtomicBool = AtomicBool::new(false);
+static FORCE: AtomicBool = AtomicBool::new(false);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static STATS: Mutex<Stats> = Mutex::new(Stats {
+    scanned: 0,
+    returned: 0,
+    keys: 0,
+    reads: 0,
+    groups: BTreeSet::new(),
+    files: BTreeSet::new(),
+    columns: BTreeSet::new(),
+});
+#[derive(Default)]
+struct Stats {
+    scanned: u64,
+    returned: u64,
+    keys: u64,
+    reads: u64,
+    groups: BTreeSet<(String, usize)>,
+    files: BTreeSet<String>,
+    columns: BTreeSet<String>,
+}
+pub fn start(full: bool) {
+    RECORD.store(false, Ordering::Release);
+    *STATS.lock() = Stats::default();
+    BYTES.store(0, Ordering::Relaxed);
+    WRITTEN.store(0, Ordering::Relaxed);
+    FORCE.store(full, Ordering::Release);
+    RECORD.store(true, Ordering::Release);
+}
+pub fn forced() -> bool {
+    FORCE.load(Ordering::Acquire)
+}
+pub fn finish() -> Value {
+    RECORD.store(false, Ordering::Release);
+    let full = FORCE.swap(false, Ordering::AcqRel);
+    let s = std::mem::take(&mut *STATS.lock());
+    json!({"forced":full,"rowsDecoded":s.scanned,"rowsDelivered":s.returned,"keysExamined":s.keys,"reads":s.reads,
+        "files":s.files.len(),"groups":s.groups.len(),"columns":s.columns,
+        "parquetBytesRead":BYTES.load(Ordering::Relaxed),"parquetBytesWritten":WRITTEN.load(Ordering::Relaxed)})
+}
+pub fn usage(disk: &Disk) -> std::io::Result<Value> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    let pid = sysinfo::get_current_pid().map_err(std::io::Error::other)?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .with_disk_usage(),
+    );
+    let p = system
+        .process(pid)
+        .ok_or_else(|| std::io::Error::other("process unavailable"))?;
+    Ok(
+        json!({"rssBytes":p.memory(),"cpuMs":p.accumulated_cpu_time(),
+        "ioWriteBytes":p.disk_usage().total_written_bytes,"ioReadBytes":p.disk_usage().total_read_bytes,
+        "logBytesAppended":disk.log_bytes_appended.load(Ordering::Relaxed),
+        "parquetBytesWritten":WRITTEN_TOTAL.load(Ordering::Relaxed)}),
+    )
+}
+pub fn footprint(state: &State, disk: &Disk) -> std::io::Result<Value> {
+    let (log, meta, consensus) = disk.sizes()?;
+    let mut groups = 0;
+    let mut files = 0;
+    let mut bytes = 0;
+    let mut live = 0;
+    let mut keys = 0;
+    for db in state.databases.values() {
+        for table in db.tables.values() {
+            live += table.rows;
+            keys += table.index_bytes();
+            for f in table.files() {
+                groups += f.group_count();
+                files += 1;
+                bytes += f.meta.size;
+            }
+        }
+    }
+    Ok(
+        json!({"index":state.index,"liveRows":live,"parquetBytes":bytes,"indexPayloadBytes":keys,"fileCount":files,"groupCount":groups,
+        "retryRows":state.receipts.count(),"retryParquetBytes":state.receipts.files().map(|b|b.meta.size).sum::<u64>(),
+        "logPayloadBytes":log,"metadataPayloadBytes":meta,"redbFileBytes":consensus}),
+    )
+}
+pub fn tally(keys: usize, rows: usize) {
+    if RECORD.load(Ordering::Relaxed) {
+        let mut s = STATS.lock();
+        s.keys += keys as u64;
+        s.returned += rows as u64;
+    }
+}
+pub fn written(bytes: u64) {
+    WRITTEN_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    if RECORD.load(Ordering::Relaxed) {
+        WRITTEN.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+pub fn project(
+    block: &Block,
+    offsets: &[usize],
+    columns: impl Iterator<Item = String>,
+    groups: impl Iterator<Item = usize>,
+) {
+    if !RECORD.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut s = STATS.lock();
+    s.scanned += offsets.len() as u64;
+    s.reads += 1;
+    s.files.insert(block.meta.hash.clone());
+    s.columns.extend(columns);
+    let mut start = 0;
+    let mut pos = 0;
+    for (group, count) in groups.enumerate() {
+        let end = start + count;
+        if offsets.get(pos).is_some_and(|&o| o < end) {
+            s.groups.insert((block.meta.hash.clone(), group));
+            pos += offsets[pos..].partition_point(|&o| o < end);
+        }
+        start = end;
+    }
+}
+// Count bytes consumed at the Parquet ChunkReader boundary. This does not
+// estimate physical disk traffic when the OS page cache is warm.
+pub struct Source(pub File);
+pub struct Meter(BufReader<File>);
+fn count(n: usize) {
+    if RECORD.load(Ordering::Relaxed) {
+        BYTES.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+impl Read for Meter {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(b)?;
+        count(n);
+        Ok(n)
+    }
+}
+impl Length for Source {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+}
+impl ChunkReader for Source {
+    type T = Meter;
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Meter> {
+        self.0.get_read(start).map(Meter)
+    }
+    fn get_bytes(&self, start: u64, n: usize) -> parquet::errors::Result<bytes::Bytes> {
+        let b = self.0.get_bytes(start, n)?;
+        count(b.len());
+        Ok(b)
+    }
+}

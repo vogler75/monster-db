@@ -1,0 +1,406 @@
+use super::syntax::{self, Series, Sql};
+use crate::{
+    engine::{Change, Command, MAX_COMMAND, Mutation, State},
+    error::{Error, Result},
+    schema::{Column, Mapping, Projection, Role, Schema, View},
+    table::Filter,
+    value::{Kind, Output},
+};
+use sqlparser::ast::{
+    self, AlterTableOperation, ColumnOption, Expr, ObjectType, Statement, TableConstraint,
+};
+
+fn bool_literal(e: &Expr) -> Result<bool> {
+    if let Expr::Value(v) = e
+        && let ast::Value::Boolean(b) = v.value
+    {
+        return Ok(b);
+    }
+    Err(Error::invalid("expected JSON_VALUE policy"))
+}
+fn projection(e: &Expr, names: &[String], target: Kind) -> Result<Projection> {
+    if let Expr::Nested(v) = e {
+        return projection(v, names, target);
+    }
+    let bad = || Error::unsupported("expected a stored JSON_VALUE projection");
+    let (f, arguments) = syntax::function(e).ok_or_else(bad)?;
+    if arguments.len() != 4 || syntax::value_kind(&f)? != target {
+        return Err(Error::invalid(
+            "JSON_VALUE must return the declared column type",
+        ));
+    }
+    let src = syntax::column(arguments[0]).ok_or_else(bad)?;
+    Ok(Projection {
+        source: names
+            .iter()
+            .position(|v| *v == src)
+            .ok_or_else(|| Error::column(&src))?,
+        path: syntax::string(arguments[1]).ok_or_else(bad)?,
+        error_on_empty: bool_literal(arguments[2])?,
+        error_on_error: bool_literal(arguments[3])?,
+    })
+}
+fn make_column(def: &ast::ColumnDef, names: &[String], role: Role) -> Result<(Column, bool)> {
+    let kind = Kind::from_name(&def.data_type.to_string())?;
+    let mut c = Column::new(syntax::ident(&def.name), kind, role);
+    let mut key = false;
+    for o in &def.options {
+        match &o.option {
+            ColumnOption::NotNull => c.nullable = false,
+            ColumnOption::Null => c.nullable = true,
+            ColumnOption::PrimaryKey(_) => {
+                key = true;
+                c.nullable = false
+            }
+            ColumnOption::Generated {
+                generation_expr: Some(e),
+                generation_expr_mode: Some(ast::GeneratedExpressionMode::Stored),
+                ..
+            } => c.generated = Some(projection(e, names, kind)?),
+            other => {
+                return Err(Error::unsupported(format!(
+                    "unsupported column constraint {other}"
+                )));
+            }
+        }
+    }
+    Ok((c, key))
+}
+pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<Schema> {
+    if def.temporary
+        || def.external
+        || def.unlogged
+        || def.query.is_some()
+        || def.or_replace
+        || def.like.is_some()
+        || def.inherits.is_some()
+        || def.partition_by.is_some()
+    {
+        return Err(Error::unsupported(
+            "expected a persistent table with explicit columns",
+        ));
+    }
+    let names = def
+        .columns
+        .iter()
+        .map(|d| syntax::ident(&d.name))
+        .collect::<Vec<_>>();
+    let mut cols = vec![];
+    let mut primary = vec![];
+    if let Some(s) = series {
+        for tag in &s.tags {
+            if tag == &s.time || !names.contains(tag) {
+                return Err(Error::column(tag));
+            }
+        }
+    }
+    for (i, d) in def.columns.iter().enumerate() {
+        let role = match series {
+            None => Role::Attribute,
+            Some(s) if names[i] == s.time => Role::Time,
+            Some(s) if s.tags.contains(&names[i]) => Role::Tag,
+            _ => Role::Field,
+        };
+        let (c, key) = make_column(d, &names, role)?;
+        if key {
+            if !primary.is_empty() {
+                return Err(Error::new("42P16", "multiple primary keys"));
+            }
+            primary.push(i);
+        }
+        cols.push(c);
+    }
+    for constraint in &def.constraints {
+        let TableConstraint::PrimaryKey(pk) = constraint else {
+            return Err(Error::unsupported(
+                "only PRIMARY KEY constraints are supported",
+            ));
+        };
+        if !primary.is_empty() {
+            return Err(Error::new("42P16", "multiple primary keys"));
+        }
+        for c in &pk.columns {
+            let col = syntax::column(&c.column.expr)
+                .ok_or_else(|| Error::unsupported("expected a primary key column"))?;
+            primary.push(
+                names
+                    .iter()
+                    .position(|n| *n == col)
+                    .ok_or_else(|| Error::column(&col))?,
+            );
+        }
+    }
+    if series.is_some() && !primary.is_empty() {
+        return Err(Error::invalid(
+            "time-series keys are determined by tags and time",
+        ));
+    }
+    Schema::new(syntax::name(&def.name)?, series.is_some(), cols, primary)
+}
+
+pub fn create(state: &State, db: &str, schema: Schema) -> Result<Command> {
+    let d = state.database(db)?;
+    if d.tables.contains_key(&schema.name) {
+        return Err(Error::new(
+            "42P07",
+            format!("table {} already exists", schema.name),
+        ));
+    }
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::Schema {
+            schema,
+            expected: None,
+            guard_data: false,
+        },
+    ))
+}
+/// Precompute an added generated column for old rows at the leader. A concurrent
+/// write invalidates this snapshot. No reader can observe a partially filled column.
+pub fn add_column(state: &State, db: &str, table: &str, column: Column) -> Result<Command> {
+    let d = state.database(db)?;
+    let t = d.table(table)?;
+    if column.role == Role::Tag || column.role == Role::Time {
+        return Err(Error::unsupported(
+            "changing point identity requires migration",
+        ));
+    }
+    let backfill = column.generated.is_some();
+    if !backfill && !column.nullable && t.rows != 0 {
+        return Err(Error::new(
+            "23502",
+            "cannot add required column to a populated table",
+        ));
+    }
+    let mut schema = (*t.schema).clone();
+    schema.columns.push(column);
+    schema.revision += 1;
+    schema.validate()?;
+    let mut cmd = Command::ddl(
+        d,
+        state.index,
+        Change::Schema {
+            schema: schema.clone(),
+            expected: Some(t.schema.revision),
+            guard_data: backfill || !schema.columns.last().unwrap().nullable,
+        },
+    );
+    if backfill && t.rows != 0 {
+        let mut rows = vec![];
+        let mut size = 0;
+        t.visit(&Filter::default(), &t.columns(), |chunk| {
+            for mut row in chunk {
+                schema.complete(&mut row)?;
+                let mutation = Mutation {
+                    key: schema.key(&row)?,
+                    row: Some(row.into()),
+                };
+                size += mutation.bytes();
+                if size > MAX_COMMAND {
+                    return Err(Error::limit("projection backfill exceeds one commit"));
+                }
+                rows.push(mutation);
+            }
+            Ok(true)
+        })?;
+        cmd.changes.push(Change::write(&schema, rows));
+    }
+    cmd.check_size()?;
+    Ok(cmd)
+}
+pub fn create_view(state: &State, db: &str, v: View) -> Result<Command> {
+    let d = state.database(db)?;
+    let t = d.table(&v.table)?;
+    v.validate(&t.schema)?;
+    if d.views.contains_key(&v.name) {
+        return Err(Error::new("42P07", "measurement already exists"));
+    }
+    let tags = v.tags.iter().map(|m| m.idx).collect::<Vec<_>>();
+    if !tags.is_empty() {
+        t.visit(&Filter::default(), &tags, |rows| {
+            if rows
+                .iter()
+                .flatten()
+                .any(|v| v.text().is_none_or(str::is_empty))
+            {
+                return Err(Error::invalid("empty tags in source table"));
+            }
+            Ok(true)
+        })?;
+    }
+    Ok(Command::ddl(d, state.index, Change::CreateView(v)))
+}
+pub fn drop_view(state: &State, db: &str, name: &str) -> Result<Command> {
+    let d = state.database(db)?;
+    let (v, _) = d.view(name)?;
+    if !v.read_only {
+        return Err(Error::unsupported(
+            "drop the native time-series table instead",
+        ));
+    }
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::DropView {
+            name: v.name.clone(),
+            id: v.id.clone(),
+            revision: v.revision,
+        },
+    ))
+}
+pub fn drop_table(state: &State, db: &str, name: &str) -> Result<Command> {
+    let d = state.database(db)?;
+    let s = &d.table(name)?.schema;
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::DropTable {
+            name: s.name.clone(),
+            id: s.id.clone(),
+            revision: s.revision,
+        },
+    ))
+}
+pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Command>)> {
+    let (tag, cmd) = match sql {
+        Sql::CreateView(input) => {
+            let s = &state.table(db, &input.table)?.schema;
+            let convert = |m: &[(String, String)]| {
+                m.iter()
+                    .map(|(k, alias)| {
+                        Ok(Mapping {
+                            idx: s.idx(k)?,
+                            alias: alias.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            };
+            let view = View {
+                id: format!("view-{}", uuid::Uuid::new_v4().simple()),
+                revision: 1,
+                table: input.table.clone(),
+                name: input.name.clone(),
+                time: s.idx(&input.time)?,
+                tags: convert(&input.tags)?,
+                fields: convert(&input.fields)?,
+                read_only: true,
+            };
+            ("CREATE VIEW", create_view(state, db, view)?)
+        }
+        Sql::DropView(name) => ("DROP VIEW", drop_view(state, db, name)?),
+        Sql::Series(create_def, series) => (
+            "CREATE TABLE",
+            create(state, db, create_schema(create_def, Some(series))?)?,
+        ),
+        Sql::Standard(stmt) => match stmt.as_ref() {
+            Statement::CreateDatabase {
+                db_name,
+                if_not_exists,
+                ..
+            } => {
+                let name = syntax::name(db_name)?;
+                if *if_not_exists && state.databases.contains_key(&name) {
+                    return Ok((Output::command("CREATE DATABASE"), None));
+                }
+                (
+                    "CREATE DATABASE",
+                    Command::new(&name, state.index, vec![Change::CreateDatabase]),
+                )
+            }
+            Statement::CreateTable(def) => {
+                if def.if_not_exists && state.table(db, &syntax::name(&def.name)?).is_ok() {
+                    return Ok((Output::command("CREATE TABLE"), None));
+                }
+                (
+                    "CREATE TABLE",
+                    create(state, db, create_schema(def, None)?)?,
+                )
+            }
+            Statement::AlterTable(a) => {
+                let name = syntax::name(&a.name)?;
+                let t = state.table(db, &name)?;
+                let [
+                    AlterTableOperation::AddColumn {
+                        column_def,
+                        if_not_exists,
+                        ..
+                    },
+                ] = a.operations.as_slice()
+                else {
+                    return Err(Error::unsupported("expected ALTER TABLE ADD COLUMN"));
+                };
+                let names = t
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>();
+                let role = if t.schema.series {
+                    Role::Field
+                } else {
+                    Role::Attribute
+                };
+                let (column, pk) = make_column(column_def, &names, role)?;
+                if pk {
+                    return Err(Error::unsupported("key migration required"));
+                }
+                if *if_not_exists && names.contains(&column.name) {
+                    return Ok((Output::command("ALTER TABLE"), None));
+                }
+                ("ALTER TABLE", add_column(state, db, &name, column)?)
+            }
+            Statement::Drop {
+                object_type: ObjectType::Table,
+                names,
+                if_exists,
+                cascade: false,
+                ..
+            } if names.len() == 1 => {
+                let name = syntax::name(&names[0])?;
+                if *if_exists && state.table(db, &name).is_err() {
+                    return Ok((Output::command("DROP TABLE"), None));
+                }
+                ("DROP TABLE", drop_table(state, db, &name)?)
+            }
+            _ => return Err(Error::unsupported("unsupported SQL statement")),
+        },
+    };
+    Ok((Output::command(tag), Some(cmd)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn schema_from_manual() {
+        let text = include_str!("../../JSON_SQL.md")
+            .split("\u{60}\u{60}\u{60}sql\n")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let sql = syntax::one(text).unwrap();
+        let mut state = State::initial("lab");
+        let (_, cmd) = prepare(&state, "lab", &sql).unwrap();
+        state.apply(&cmd.unwrap(), 1).unwrap();
+        let s = &state.table("lab", "telemetry").unwrap().schema;
+        assert_eq!(s.primary, [0, 1]);
+        assert_eq!(s.columns[3].generated.as_ref().unwrap().source, 2);
+        let sql=syntax::one("CREATE INFLUX VIEW readings ON telemetry TIME recorded_at TAGS (machine) FIELDS (temp_c AS temperature)").unwrap();
+        let (_, cmd) = prepare(&state, "lab", &sql).unwrap();
+        state.apply(&cmd.unwrap(), 2).unwrap();
+        assert_eq!(
+            state
+                .database("lab")
+                .unwrap()
+                .view("readings")
+                .unwrap()
+                .0
+                .lookup("temperature")
+                .unwrap(),
+            3
+        );
+    }
+}

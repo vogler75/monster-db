@@ -1,0 +1,27 @@
+{
+  "name": "monsterdb-api-contract",
+  "private": true,
+  "scripts": {
+    "format": "prettier --write \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
+    "format:check": "prettier --check \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
+    "test": "node --test schema.test.cjs docs.test.cjs && node report.mjs --check",
+    "package:windows": "node package.mjs",
+    "test:server": "node suite.mjs server",
+    "test:clients": "node clients.mjs",
+    "test:ui": "node ui.mjs",
+    "test:reference": "node suite.mjs reference",
+    "test:release": "node release.mjs",
+    "test:production": "node suite.mjs production",
+    "test:soak": "node soak.mjs",
+    "test:upgrade": "node upgrade.mjs",
+    "test:all": "node suite.mjs all",
+    "bench:quick": "node suite.mjs quick",
+    "bench": "node suite.mjs bench"
+  },
+  "devDependencies": {
+    "graphql": "^16.11.0",
+    "pg": "^8.23.1",
+    "playwright-core": "^1.58.2",
+    "prettier": "^3.10.3"
+  }
+}

@@ -1,0 +1,271 @@
+// Real browser, embedded resources and GraphQL on a follower. No mock API.
+import assert from "node:assert/strict"
+import { readFile, mkdir } from "node:fs/promises"
+import { join } from "node:path"
+import { chromium } from "playwright-core"
+import { root, testLab, fixture } from "./lab.mjs"
+
+const executablePath =
+  process.env.MDB_CHROME ||
+  (process.platform === "win32"
+    ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+    : process.platform === "darwin"
+      ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      : "/usr/bin/chromium")
+const shots = join(root, ".local", "screens")
+await mkdir(shots, { recursive: true })
+const browser = await chromium.launch({ executablePath, headless: true })
+try {
+  await testLab(async (lab, leader) => {
+    const follower = lab.nodes.find((n) => n !== leader)
+    const pg = await follower.pg()
+    await leader.lp(await fixture("readings.lp"))
+    await pg.query(
+      "CREATE TABLE telemetry (machine TEXT, recorded_at TIMESTAMPTZ NOT NULL, payload JSONB, source JSON, temp_c DOUBLE PRECISION, PRIMARY KEY (machine, recorded_at))"
+    )
+    const literal = ' { "n" : 9007199254740993, "d":1, "d":2, "tag":"<script>bad()</script>" } '
+    for (const [m, s, v] of [
+      ["M7", 0, 20],
+      ["M7", 30, 22],
+      ["M7", 60, 24],
+      ["M8", 0, 30],
+    ]) {
+      const t = new Date((1735689600 + s) * 1000).toISOString()
+      await pg.query("INSERT INTO telemetry VALUES ($1,$2,$3,$4,$5)", [m, t, literal, literal, v])
+    }
+    await follower.persist()
+    const page = await browser.newPage({ viewport: { width: 1440, height: 940 }, locale: "en-US" })
+    page.setDefaultTimeout(11000)
+    const external = [],
+      errors = [],
+      seen = new Set()
+    page.on("pageerror", (error) => errors.push(error.message))
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text())
+    })
+    page.on("request", (r) => {
+      if (
+        ["http:", "https:"].includes(new URL(r.url()).protocol) &&
+        !r.url().startsWith(follower.admin + "/")
+      )
+        external.push(r.url())
+      if (r.url().endsWith("/graphql")) seen.add(r.postDataJSON().operationName)
+    })
+    const at = (s) => page.locator(s)
+    const label = (s) => page.getByLabel(s, { exact: true })
+    const button = (name, area = page) => area.getByRole("button", { name, exact: true })
+    const click = async (name, area) => button(name, area).click()
+    const nav = async (name) => page.getByRole("link", { name, exact: true }).click()
+    const shown = async (s, area = page) =>
+      area.getByText(s, { exact: true }).first().waitFor({ state: "visible" })
+    const snap = (name) =>
+      page.screenshot({ path: join(shots, name + ".png"), fullPage: true, animations: "disabled" })
+    const dialog = page.getByRole("dialog")
+    const saved = async (name) => {
+      await click(name, dialog)
+      await dialog.waitFor({ state: "hidden" })
+    }
+    const run = async (statement, language = "SQL", fail = false) => {
+      await label("Query language").selectOption(language)
+      await label("Statement").fill(statement)
+      const result = page.waitForResponse(
+        (r) => r.url().endsWith("/graphql") && r.request().postDataJSON().operationName === "Execute"
+      )
+      await click("Run query")
+      await result
+      await at(fail ? ".results .query-failure" : ".results .page-data").waitFor()
+      if (fail) return
+      await at(".results .data").waitFor()
+    }
+    const viewport = async (width, height, name) => {
+      await page.setViewportSize({ width, height })
+      await page.waitForTimeout(140)
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+      assert.equal(overflow, 0, "page overflow on " + name)
+      await snap(name)
+    }
+    try {
+      await page.goto(follower.admin + "/")
+      await at(".activity .plot svg").waitFor()
+      assert.equal(new URL(page.url()).pathname, "/ui/")
+      assert.ok((await at(".page").innerText()).includes("3 / 3"))
+      await label("Metric").selectOption("memoryBytes")
+      await at(".activity .chart-readout").getByText("Process memory", { exact: false }).first().waitFor()
+      await snap("overview")
+      await click("Node " + leader.id)
+      await shown("Commit index", dialog)
+      await click("Close", dialog)
+      await viewport(390, 844, "overview-phone")
+      await page.setViewportSize({ width: 1440, height: 940 })
+      await nav("Databases")
+      await click("telemetry")
+      await shown("payload")
+      await snap("catalog")
+      await click("Publish measurement")
+      await label("Measurement name").fill("devices")
+      await label("Alias for temp_c").fill("temperature")
+      await saved("Publish measurement")
+      await shown("devices")
+      const report = await follower.influx('SELECT mean("temperature") FROM devices WHERE "machine"=\'M7\'')
+      assert.equal(report.results[0].series[0].values[0][1], 22)
+      await click("Remove measurement")
+      await label("Type devices to confirm").fill("devices")
+      await saved("Remove measurement")
+      assert.equal((await pg.query("SELECT COUNT(*) AS n FROM telemetry")).rows[0].n, "4")
+      await click("Query")
+      await run(
+        "SELECT machine, recorded_at, payload, source, temp_c FROM telemetry ORDER BY machine, recorded_at"
+      )
+      await at(".document-cell").first().click()
+      await click("Tree", dialog)
+      await shown("9007199254740993", dialog)
+      assert.equal(await dialog.locator("script").count(), 0)
+      await click("Close", dialog)
+      await at(".document-cell").nth(1).click()
+      assert.equal(await dialog.locator("pre").textContent(), literal)
+      const download = page.waitForEvent("download")
+      await click("Download JSON", dialog)
+      assert.equal(await readFile(await (await download).path(), "utf8"), literal)
+      await click("Tree", dialog)
+      assert.equal(await dialog.getByText('"d"', { exact: true }).count(), 2)
+      await snap("document")
+      await click("Close", dialog)
+      await click("Chart")
+      await at(".chart-view .plot svg").waitFor()
+      assert.equal(await at(".legend-key").count(), 2)
+      await snap("editor")
+      await viewport(390, 844, "editor-phone")
+      await page.setViewportSize({ width: 1280, height: 880 })
+      await click("Table")
+      await run(
+        "SELECT NULL::jsonb AS sql_null, 'null'::jsonb AS literal_null, '" +
+          '"null"' +
+          "'::json AS string_null"
+      )
+      await shown("NULL", at(".data"))
+      assert.deepEqual(await at(".document-cell").allTextContents(), ["null", '"null"'])
+      await run("SELECT * FROM generate_series(1,111)")
+      assert.equal(await at(".data tbody tr").count(), 50)
+      await click("Next")
+      await shown("Page 2")
+      await click("Next")
+      await shown("Page 3")
+      assert.equal(await at(".data tbody tr").count(), 11)
+      await click("Previous")
+      await shown("Page 2")
+      await click("Parameter")
+      await label("Parameter value").fill("M8")
+      await run("SELECT temp_c FROM telemetry WHERE machine=$1")
+      await shown("30", at(".data"))
+      await click("Remove parameter")
+      await run("DELETE FROM telemetry", "SQL", true)
+      await run(await fixture("rollup.influxql"), "INFLUXQL")
+      await shown("21", at(".data"))
+      await shown("24", at(".data"))
+      await label("Query language").selectOption("PROMQL")
+      await label("Evaluation time").fill("2025-01-01T00:01:00Z")
+      await run('readings_temperature{machine="M7"}', "PROMQL")
+      await shown("24", at(".data"))
+      await click("Active queries")
+      await click("Close", dialog)
+      console.info(
+        "PASS dashboard, read-only Influx mapping, all query languages, parameters, chart, pagination and exact JSON export"
+      )
+      await nav("Databases")
+      await click("Create database")
+      await label("Database name").fill("console_lab")
+      await saved("Create database")
+      await shown("Create a relational or time-series table to get started.")
+      await click("Create table", at(".title"))
+      await label("Table name").fill("docs")
+      await click("Add column", dialog)
+      await label("Column name").nth(1).fill("doc")
+      await page.getByRole("combobox", { name: "Data type" }).nth(1).selectOption("JSONB")
+      await click("Add column", dialog)
+      await label("Column name").nth(2).fill("weight")
+      await page.getByRole("combobox", { name: "Data type" }).nth(2).selectOption("FLOAT64")
+      await label("From JSON").nth(2).check()
+      await label("Source column").last().fill("doc")
+      await label("JSON path").last().fill("$.weight")
+      await snap("create")
+      await saved("Create table")
+      await shown("doc → $.weight")
+      await click("Add column")
+      await label("Column name").fill("note")
+      await saved("Add column")
+      await shown("note", at(".table-detail"))
+      await click("Drop table")
+      await label("Type docs to confirm").fill("wrong")
+      await click("Drop table", dialog)
+      await dialog.getByRole("alert").waitFor()
+      await label("Type docs to confirm").fill("docs")
+      await saved("Drop table")
+      await click("Create table", at(".title"))
+      await label("Table name").fill("observations")
+      await page.getByRole("combobox", { name: /Table kind/ }).selectOption("TIME_SERIES")
+      await saved("Create table")
+      await shown("Series time")
+      await follower.lp("observations,machine=M7 value=42.5 1735689600", "s", "console_lab")
+      await click("Query")
+      await run("SELECT * FROM observations")
+      await shown("42.5", at(".data"))
+      await nav("Settings")
+      await label("Configuration scope").selectOption(String(follower.id))
+      await label("Compaction workers").fill("0")
+      await click("Review changes")
+      await shown("Enter a whole number in the permitted range for every setting.")
+      await label("Compaction workers").fill("3")
+      await click("Review changes")
+      await shown("These settings take effect immediately.")
+      await saved("Apply changes")
+      await shown("3", at(".config-table"))
+      await snap("settings")
+      await nav("Overview")
+      await at(".activity").waitFor()
+      const old = (await leader.status()).term
+      await leader.kill()
+      const next = await lab.ready(lab.live(), old + 1)
+      await click("Refresh data")
+      await shown("Leader · Node " + next.id)
+      await shown("2 / 3")
+      await leader.start()
+      await lab.ready()
+      await click("Refresh data")
+      await shown("3 / 3")
+      for (const k of [
+        "Dashboard",
+        "NodeHistory",
+        "ExploreDatabase",
+        "InspectTable",
+        "NewTable",
+        "NewDatabase",
+        "ExtendTable",
+        "PublishMeasurement",
+        "RemoveMeasurement",
+        "RemoveTable",
+        "Execute",
+        "Poll",
+        "Results",
+        "RunningQueries",
+        "Configuration",
+        "PreviewConfiguration",
+        "SaveConfiguration",
+      ])
+        assert(seen.has(k), k)
+      assert.deepEqual(errors, [])
+      assert.deepEqual(external, [])
+      console.info(
+        "PASS schema changes, JSON projection, native measurement, form validation, node settings, leader election and rejoin in Chromium",
+        browser.version()
+      )
+    } catch (e) {
+      await snap("failure").catch(() => {})
+      console.error((await at("body").innerText()).slice(-900), errors)
+      throw e
+    } finally {
+      await page.close()
+    }
+  })
+} finally {
+  await browser.close()
+}
