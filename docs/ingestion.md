@@ -7,9 +7,9 @@
 | Rows already in MonsterDB | [INSERT SELECT](#insert-from-a-query) | Copy a bounded query result within one database. |
 | Historical Parquet files | [Native bulk import](#historical-parquet-files) | Load immutable time ranges that will need no further writes. |
 
-The examples use the [standalone quick start](README.md#start-a-local-database) with database and user `lab`, HTTP port `8086` and PostgreSQL port `8087`. Run commands from the repository root. Start with an unused `telemetry` table name. The examples share one schema and use fixed UTC timestamps so you can compare clients.
+The examples use the [standalone quick start](../README.md#start-a-local-database) with database and user `lab`, HTTP port `8086` and PostgreSQL port `8087`. Run commands from the repository root. Start with an unused `telemetry` table name. The examples share one schema and use fixed UTC timestamps so you can compare clients.
 
-For a node initialized with `--base-port 18080`, use HTTP `18080`, PostgreSQL `18081` and management `18083`. Change the database and user to match your deployment. For authenticated nodes, follow [Operations](OPERATIONS.md) for credentials and verified TLS.
+For a node initialized with `--base-port 18080`, use HTTP `18080`, PostgreSQL `18081` and management `18083`. Change the database and user to match your deployment. For authenticated nodes, follow [Operations](operations.md) for credentials and verified TLS.
 
 ## Influx Line Protocol
 
@@ -69,7 +69,7 @@ Four lines produce three points. Within a measurement the key is **timestamp plu
 
 ## SQL inserts
 
-Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or a [supported driver](COMPATIBILITY.md). The web SQL editor is read-only. Use autocommit for DDL and time-series inserts.
+Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or a [supported driver](compatibility.md). The web SQL editor is read-only. Use autocommit for DDL and time-series inserts.
 
 **Skip this CREATE if you already wrote the Line Protocol batch.** Otherwise create the matching table once.
 
@@ -93,7 +93,7 @@ INSERT INTO telemetry (time, machine, temperature, pressure) VALUES
     ('2025-01-01T00:03:00Z', 'M8', 29.0, 4.9);
 ```
 
-Use explicit SQL `NULL` to clear a nullable field. Omit a field to preserve it on an existing point. Explicit NULL tags are rejected. Ordinary tables support transactions and reject duplicate primary keys with SQLSTATE `23505`. See the [ordinary table example](README.md#join-readings-to-machines).
+Use explicit SQL `NULL` to clear a nullable field. Omit a field to preserve it on an existing point. Explicit NULL tags are rejected. Ordinary tables support transactions and reject duplicate primary keys with SQLSTATE `23505`. See the [ordinary table example](../README.md#join-readings-to-machines).
 
 ### Insert from a query
 
@@ -199,9 +199,9 @@ func main() {
 
 ## Historical Parquet files
 
-Use the [native loader and schema mapping guide](BULK_IMPORT.md) for historical time-series files. Start with `--dry-run` to check conversions and point keys. The loader sends each segment to the management endpoint `POST /bulk?db=lab&table=telemetry`. Each segment commits independently. Use `--resume` to skip matching committed content.
+Use the [native loader and schema mapping guide](bulk-import.md) for historical time-series files. Start with `--dry-run` to check conversions and point keys. The loader sends each segment to the management endpoint `POST /bulk?db=lab&table=telemetry`. Each segment commits independently. Use `--resume` to skip matching committed content.
 
-**Imported time ranges are sealed, including both endpoints.** Keep live writes and late corrections outside those ranges. Plan the schema before importing. See [SCADA layouts](SCADA.md) for preserving repeated samples at the same timestamp.
+**Imported time ranges are sealed, including both endpoints.** Keep live writes and late corrections outside those ranges. Plan the schema before importing. See [SCADA layouts](scada-import.md) for preserving repeated samples at the same timestamp.
 
 ## Batch sizing and retries
 
@@ -213,7 +213,7 @@ As a starting experiment, flush at 1,000 points or 500 ms, whichever comes first
 | SQL request | 8 MiB, 200,000 tokens and 256 statements. A prepared command contains one statement. |
 | Commit | Up to 100,000 mutations and 16 MiB estimated logical size, including keys and in-memory values. |
 
-The first limit reached determines the usable batch size. See [protocol limits and retry semantics](COMPATIBILITY.md).
+The first limit reached determines the usable batch size. See [protocol limits and retry semantics](compatibility.md).
 
 - **HTTP timeout or lost reply** — the write may have committed. For safe retries, assign a unique `Idempotency-Key` before the first attempt. Resend the same body, database, precision and other parameters as the same principal with the original key. Back off between attempts. Receipts last 24 hours and a cluster restore resets retry history.
 - **SQL timeout** — check the affected keys and values before replaying. An ordinary insert may now encounter a duplicate key. Replaying a time-series insert could overwrite a later correction.

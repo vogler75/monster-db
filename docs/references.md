@@ -1,18 +1,18 @@
 # Technical references for MonsterDB
 
-[Architecture](ARCHITECTURE.md) · [Test plan](TESTING.md)
+[Architecture](architecture.md) · [Test plan](testing.md)
 
-These entry points distinguish libraries for the Rust project from implementations used to study semantics and architecture. MonsterDB has its own database core. Development branch links can change. [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock) identify the actual direct and transitive dependencies of this implementation. The [cluster test harness](tests/cluster/Cargo.toml) builds independently.
+These entry points distinguish libraries for the Rust project from implementations used to study semantics and architecture. MonsterDB has its own database core. Development branch links can change. [Cargo.toml](../Cargo.toml) and [Cargo.lock](../Cargo.lock) identify the actual direct and transitive dependencies of this implementation. The [cluster test harness](../tests/cluster/Cargo.toml) builds independently.
 
 ## Implemented components
 
 | Layer | Implementation | Check |
 |---|---|---|
-| SQL | [DataFusion with a custom table provider](src/sql/provider.rs), sqlparser PostgreSQL syntax and [JSON expressions](src/sql/json.rs) | Compare indexed queries against a forced full scan and document operations against PostgreSQL |
-| Protocols | [pgwire](src/postgres/mod.rs) with MonsterDB sessions, [Line Protocol](src/ingest.rs), a [dedicated InfluxQL implementation](src/influx/mod.rs) and [promql-parser](src/prometheus.rs) | Standard clients and real Grafana, InfluxDB and Prometheus reference processes |
-| Storage | [Arrow and Parquet](src/columnar.rs) for rows, [redb](https://github.com/cberner/redb) for the Raft log and checkpoint metadata | Lossless readback, forced restarts and damaged files |
-| Replication | [OpenRaft](src/replication/cluster.rs) with a custom [log](src/replication/log.rs), [state machine](src/replication/machine.rs) and [transport](src/replication/network.rs) | Block durable writes, force elections, stream a snapshot to a new node and compare fingerprints |
-| Management | [Axum and async-graphql](src/management/gql.rs) and [embedded browser assets](src/ui.rs) | Introspection, subscriptions, settings and a browser test on running nodes |
+| SQL | [DataFusion with a custom table provider](../src/sql/provider.rs), sqlparser PostgreSQL syntax and [JSON expressions](../src/sql/json.rs) | Compare indexed queries against a forced full scan and document operations against PostgreSQL |
+| Protocols | [pgwire](../src/postgres/mod.rs) with MonsterDB sessions, [Line Protocol](../src/ingest.rs), a [dedicated InfluxQL implementation](../src/influx/mod.rs) and [promql-parser](../src/prometheus.rs) | Standard clients and real Grafana, InfluxDB and Prometheus reference processes |
+| Storage | [Arrow and Parquet](../src/columnar.rs) for rows, [redb](https://github.com/cberner/redb) for the Raft log and checkpoint metadata | Lossless readback, forced restarts and damaged files |
+| Replication | [OpenRaft](../src/replication/cluster.rs) with a custom [log](../src/replication/log.rs), [state machine](../src/replication/machine.rs) and [transport](../src/replication/network.rs) | Block durable writes, force elections, stream a snapshot to a new node and compare fingerprints |
+| Management | [Axum and async-graphql](../src/management/gql.rs) and [embedded browser assets](../src/ui.rs) | Introspection, subscriptions, settings and a browser test on running nodes |
 
 ## 1. InfluxDB 3 Core as a reference for the full data path
 
@@ -49,10 +49,10 @@ These entry points distinguish libraries for the Rust project from implementatio
 
 ## 4. JSON in the SQL dialect
 
-The [SQL design](JSON_SQL.md) uses [PostgreSQL types](https://www.postgresql.org/docs/current/datatype-json.html), [JSON operators and SQL/JSON functions](https://www.postgresql.org/docs/current/functions-json.html) and [stored generated columns](https://www.postgresql.org/docs/current/ddl-generated-columns.html) as behavioral references. The examples use [date_bin](https://www.postgresql.org/docs/current/functions-datetime.html) for time buckets.
+The [SQL design](json-sql.md) uses [PostgreSQL types](https://www.postgresql.org/docs/current/datatype-json.html), [JSON operators and SQL/JSON functions](https://www.postgresql.org/docs/current/functions-json.html) and [stored generated columns](https://www.postgresql.org/docs/current/ddl-generated-columns.html) as behavioral references. The examples use [date_bin](https://www.postgresql.org/docs/current/functions-datetime.html) for time buckets.
 
 Check the Rust [SQL parser operators](https://docs.rs/sqlparser/latest/sqlparser/ast/enum.BinaryOperator.html) and [datafusion-functions-json](https://github.com/datafusion-contrib/datafusion-functions-json) against the null and precision tests. The library includes path functions and several PostgreSQL operators. Independently validate the distinction between SQL NULL and JSON null, type identifiers, numeric precision and complete expression planning.
 
 ## 5. Selection criteria
 
-The implemented [test suites](TESTING.md) send real InfluxQL requests, check transaction boundaries with concurrent PostgreSQL sessions and block both follower flushes before allowing a second copy to become durable. [Compatibility](COMPATIBILITY.md) records the tested clients. The other engines and adapters above remain design references.
+The implemented [test suites](testing.md) send real InfluxQL requests, check transaction boundaries with concurrent PostgreSQL sessions and block both follower flushes before allowing a second copy to become durable. [Compatibility](compatibility.md) records the tested clients. The other engines and adapters above remain design references.

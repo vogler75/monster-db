@@ -1,6 +1,6 @@
 # MonsterDB in Rust
 
-[Requirements](README.md) · [Source code](SOURCES.md) · [Test plan](TESTING.md) · [Three local nodes](tests/cluster/README.md)
+[Requirements](../README.md) · [Source code](references.md) · [Test plan](testing.md) · [Three local nodes](../tests/cluster/README.md)
 
 **Implemented architecture.** The standard cluster has one process per node, one Raft group with three full replicas and a single replicated write log. This gives both kinds of tables a common ordering. A SQL transaction can change several tables without a second distributed commit protocol. The constraints are the leader's throughput and the storage capacity of a single node. Distribution across several groups remains open.
 
@@ -33,19 +33,19 @@ Replicate **logical changes**. Each node may choose its own file sizes, compress
 
 ## 2. Responsibilities in the Rust project
 
-The [server package](Cargo.toml) builds one executable. The [library](src/lib.rs) exposes the engine and protocol modules. The [test harness](tests/cluster/) remains an independent client.
+The [server package](../Cargo.toml) builds one executable. The [library](../src/lib.rs) exposes the engine and protocol modules. The [test harness](../tests/cluster/) remains an independent client.
 
 | Module | Responsibility | Contract |
 |---|---|---|
-| [server](src/server.rs), [config](src/config.rs), [tls](src/tls.rs) | Configuration, startup, separate listeners, role changes and shutdown | Start recovery and Raft first. Enable public writes once ready. |
-| [postgres](src/postgres/), [influx](src/influx/), [prometheus](src/prometheus.rs) | Transport, sessions, permissions, error formats and limits | Produce typed requests. Never write raw network input straight to table files. |
-| [schema](src/schema.rs), [DDL](src/sql/ddl.rs) | Databases, tables, stable column IDs, schemas, tag roles and metric names | Immutable version per read snapshot. DDL goes through Raft. |
-| [SQL](src/sql/query.rs), [InfluxQL](src/influx/fusion.rs), [PromQL](src/prometheus/fusion.rs) | Translate reads into DataFusion plans over the [same table provider](src/sql/provider.rs). Each protocol handles its own result format. | One immutable catalog and data snapshot per query |
-| [session](src/sql/session.rs), [ingest](src/ingest.rs), [receipts](src/receipts.rs) | Session state, local write set, conflicts and retryable requests | One complete command per transaction or measurement batch |
-| [replication](src/replication/) | OpenRaft, elections, transport, durable log entries and snapshots | Deliver only committed entries in index order |
-| [engine](src/engine.rs) | Deterministic application, versions, conflict checks and publication | Shared state for the catalog, rows, tags and retry records |
-| [storage](src/storage.rs), [table](src/table.rs), [columnar](src/columnar.rs) | Arrow batches, Parquet, manifests, recovery and compaction | Read published generations and pin files for active readers |
-| [management](src/management/), [UI](ui/) | [GraphQL and web dashboard](MANAGEMENT.md), node status, settings and monitoring | Separate management access per node. Queries and mutations share the engine used by the data protocols. |
+| [server](../src/server.rs), [config](../src/config.rs), [tls](../src/tls.rs) | Configuration, startup, separate listeners, role changes and shutdown | Start recovery and Raft first. Enable public writes once ready. |
+| [postgres](../src/postgres/), [influx](../src/influx/), [prometheus](../src/prometheus.rs) | Transport, sessions, permissions, error formats and limits | Produce typed requests. Never write raw network input straight to table files. |
+| [schema](../src/schema.rs), [DDL](../src/sql/ddl.rs) | Databases, tables, stable column IDs, schemas, tag roles and metric names | Immutable version per read snapshot. DDL goes through Raft. |
+| [SQL](../src/sql/query.rs), [InfluxQL](../src/influx/fusion.rs), [PromQL](../src/prometheus/fusion.rs) | Translate reads into DataFusion plans over the [same table provider](../src/sql/provider.rs). Each protocol handles its own result format. | One immutable catalog and data snapshot per query |
+| [session](../src/sql/session.rs), [ingest](../src/ingest.rs), [receipts](../src/receipts.rs) | Session state, local write set, conflicts and retryable requests | One complete command per transaction or measurement batch |
+| [replication](../src/replication/) | OpenRaft, elections, transport, durable log entries and snapshots | Deliver only committed entries in index order |
+| [engine](../src/engine.rs) | Deterministic application, versions, conflict checks and publication | Shared state for the catalog, rows, tags and retry records |
+| [storage](../src/storage.rs), [table](../src/table.rs), [columnar](../src/columnar.rs) | Arrow batches, Parquet, manifests, recovery and compaction | Read published generations and pin files for active readers |
+| [management](../src/management/), [UI](../ui/) | [GraphQL and web dashboard](management.md), node status, settings and monitoring | Separate management access per node. Queries and mutations share the engine used by the data protocols. |
 
 Separate network tasks, blocking file access and CPU-intensive queries. Bound queues and memory per request to protect writes. Throttle compaction and large scans first under load. When log or memory budgets are exhausted, return a retryable error before accepting more batches. Keep Raft traffic independent of query budgets.
 
@@ -62,7 +62,7 @@ Separate network tasks, blocking file access and CPU-intensive queries. Bound qu
 
 **Identity.** Order tags by stable column ID. Reordering the same tag set preserves the series identity. A hash can speed comparisons, but equality must include the complete tag set. Keep missing tags, empty strings and SQL NULL distinct. Reject empty tags in the initial protocol profile. The receiving node supplies one timestamp for missing times in the batch before replication.
 
-**Field updates.** For the same point, keep previously stored fields when the client omits them. When a field is supplied repeatedly, the last entry in log-index and batch-position order wins. For example, a later pressure reading supplements an existing temperature. Replacing the complete row would lose the temperature. In strict mode a type error rejects the entire batch. The [compatibility guide](COMPATIBILITY.md) covers strict acceptance. Sparse corrections share column reads across keys with the same missing fields. Complete replacements skip prior values.
+**Field updates.** For the same point, keep previously stored fields when the client omits them. When a field is supplied repeatedly, the last entry in log-index and batch-position order wins. For example, a later pressure reading supplements an existing temperature. Replacing the complete row would lose the temperature. In strict mode a type error rejects the entire batch. The [compatibility guide](compatibility.md) covers strict acceptance. Sparse corrections share column reads across keys with the same missing fields. Complete replacements skip prior values.
 
 **Catalog.** On the first Line Protocol write, the receiving node proposes a measurement, tags and fields. Schema additions and data form a single command. Validate against the catalog present at apply time. A conflict publishes neither columns nor data. Never reuse column IDs after a drop. This release supports adding columns. Renaming is outside its DDL profile. Avoid implicit conversions from text to numbers.
 
@@ -70,7 +70,7 @@ Separate network tasks, blocking file access and CPU-intensive queries. Bound qu
 
 ### JSON documents and derived columns
 
-The [JSON and SQL design](JSON_SQL.md) distinguishes `JSON`, which preserves original text, from `JSONB` for structured operations. Both can be attributes or measurement fields. Time and identity come from dedicated scalar columns. JSON object keys do not alter the catalog. Only explicitly declared typed projections create extra columns.
+The [JSON and SQL design](json-sql.md) distinguishes `JSON`, which preserves original text, from `JSONB` for structured operations. Both can be attributes or measurement fields. Time and identity come from dedicated scalar columns. JSON object keys do not alter the catalog. Only explicitly declared typed projections create extra columns.
 
 Validate the complete document on write. Compute the affected stored projections and publish the document and derived values in the same change. The schema includes the projection rule version. Replicas receive typed values, including the computed columns. Local compaction must never recompute them with a different rule. When a partial time-series write omits a document, its projections also remain unchanged. A supplied document replaces the entire previous document. A change to an individual path requires an explicit SQL operation.
 
@@ -108,7 +108,7 @@ WHERE time >= '2025-01-01T00:00:00Z' AND time < '2025-01-01T00:02:00Z'
 GROUP BY time(1m), "machine" fill(null)
 ```
 
-The adapter resolves the view, plans the time filter, groups by minute and machine and averages only available temperatures. It fills empty windows for each matching group and returns one Influx series per machine with `name`, `tags`, `columns` and `values`. With `epoch=ms` the first window starts at `1735689600000`. For the [test points](tests/cluster/fixtures/readings.lp), M7 has 21 and 24, M8 has 30 and null. Filtering a tag alone adds no grouping.
+The adapter resolves the view, plans the time filter, groups by minute and machine and averages only available temperatures. It fills empty windows for each matching group and returns one Influx series per machine with `name`, `tags`, `columns` and `values`. With `epoch=ms` the first window starts at `1735689600000`. For the [test points](../tests/cluster/fixtures/readings.lp), M7 has 21 and 24, M8 has 30 and null. Filtering a tag alone adds no grouping.
 
 **Editor lists** follow the [InfluxQL schema model](https://docs.influxdata.com/influxdb/v1/query_language/explore-schema/). Apply the same visibility rules as for data queries.
 
@@ -120,7 +120,7 @@ The adapter resolves the view, plans the time filter, groups by minute and machi
 | `SHOW FIELD KEYS FROM "readings"` | `temperature` and `pressure`, both `float` | Field roles and Influx data types |
 | `SHOW RETENTION POLICIES ON "lab"` | `autogen` as default | Database policies |
 
-Verify the adapter's supported InfluxQL expressions and response format with a real [Grafana test](TESTING.md).
+Verify the adapter's supported InfluxQL expressions and response format with a real [Grafana test](testing.md).
 
 #### Existing SQL tables as Influx views
 
@@ -141,7 +141,7 @@ Registration validates data types, unique external names, stable column IDs and 
 
 ### Index strategy
 
-**Time-series queries have priority.** Each UTC partition has an ordered key map, series prefixes and a minute-to-key map. Full tag sets select a range directly. Partial tags and regex filters select matching prefixes. Short cross-series windows examine the corresponding minutes before applying exact boundaries. Both paths use the same Parquet files. The scanner resolves the visible row versions before batching offsets by file and reading projected columns. Parquet offset indexes and row selection skip unrelated pages when possible. The [priority tests](TESTING.md#time-series-queries) determine suitable sort order and block size.
+**Time-series queries have priority.** Each UTC partition has an ordered key map, series prefixes and a minute-to-key map. Full tag sets select a range directly. Partial tags and regex filters select matching prefixes. Short cross-series windows examine the corresponding minutes before applying exact boundaries. Both paths use the same Parquet files. The scanner resolves the visible row versions before batching offsets by file and reading projected columns. Parquet offset indexes and row selection skip unrelated pages when possible. The [priority tests](testing.md#time-series-queries) determine suitable sort order and block size.
 
 The two automatic access paths include data waiting to be written to Parquet. Rebuilding the indexes from scratch must produce the same logical table contents.
 
@@ -174,13 +174,13 @@ If a concurrent transaction changes a written key after the snapshot, the later 
 
 ### Read visibility
 
-For a current read, verify leadership with a Raft read barrier and wait until the corresponding index has been applied. Pin one immutable object containing the catalog, manifest generation, buffer segments and read index for the entire query. Route new requests to the current leader after a leadership change. The test client discovers it through the local management port. A stable address can use the [quorum health probes](OPERATIONS.md#routing-and-diagnostics).
+For a current read, verify leadership with a Raft read barrier and wait until the corresponding index has been applied. Pin one immutable object containing the catalog, manifest generation, buffer segments and read index for the entire query. Route new requests to the current leader after a leadership change. The test client discovers it through the local management port. A stable address can use the [quorum health probes](operations.md#routing-and-diagnostics).
 
 The DataFusion table provider reads the necessary columns along with key, version and deletion information. Push key and time filters down early. Resolve versions before filtering mutable fields, aggregating or limiting results. Otherwise a search for “Hall 2” might return an obsolete row after a move. A long-running reader pins its generation. Bound the number of old generations through maximum transaction duration and memory pressure controls.
 
 ## 5. Parquet, compression and recovery
 
-Each node has a separate locked data directory. The [redb log store](src/replication/log.rs) uses immediate durability and validates a checksum over each versioned record. The current manifest and Raft progress share this metadata store. The table files are immutable and content-addressed. A [snapshot](src/replication/machine.rs) pins all referenced files for the lifetime of the transfer.
+Each node has a separate locked data directory. The [redb log store](../src/replication/log.rs) uses immediate durability and validates a checksum over each versioned record. The current manifest and Raft progress share this metadata store. The table files are immutable and content-addressed. A [snapshot](../src/replication/machine.rs) pins all referenced files for the lifetime of the transfer.
 
 ```text
 data/
@@ -205,13 +205,13 @@ Verify file and directory synchronization and atomic replacement separately on W
 
 **Restart.** Verify identity and the directory lock. Validate the latest published state and every referenced file. Reject a missing or invalid committed generation. Avoid guessing a replacement from the directory listing. The Raft layer determines the committed range. Apply only entries after H through the durable commit position. A complete yet uncommitted tail remains subject to Raft agreement. If segments are missing or committed data is corrupt, block service and rebuild from a healthy replica.
 
-**Online integrity.** Each new file handle checks the stored length and modification time. A changed timestamp triggers full verification before data is returned. A background sweep also validates file digests independently of metadata. Detected corruption quarantines the replica by stopping service. [Recovery procedures](OPERATIONS.md#return-or-replace-a-member) describe replacement.
+**Online integrity.** Each new file handle checks the stored length and modification time. A changed timestamp triggers full verification before data is returned. A background sweep also validates file digests independently of metadata. Detected corruption quarantines the replica by stopping service. [Recovery procedures](operations.md#return-or-replace-a-member) describe replacement.
 
 **Compaction.** Read and sort several small files from the same partition. Merge visible versions and publish the replacements in one manifest change. Recheck the source generation at swap time to preserve a concurrent checkpoint. Remove tombstones only once no older hidden version can reappear.
 
 **Conflicts after compaction.** A local compaction schedule must never affect the outcome of a replicated commit. Initially retain the last modification index of each key, including deleted keys, in logical state and snapshots. Later cleanup requires a replicated lower bound for valid read snapshots that is identical across replicas. All nodes must then reject older transactions consistently.
 
-**Measuring cost.** Compare two sort orders, multiple row group sizes and Zstandard versus Snappy on identical data. Try Parquet statistics and dictionaries for repetitive tags. The ratio between the overall min/max range and the query time window affects how many row groups a dashboard can skip. Better compression can make cross-device queries slower. Use the [measurement plan](TESTING.md) to choose.
+**Measuring cost.** Compare two sort orders, multiple row group sizes and Zstandard versus Snappy on identical data. Try Parquet statistics and dictionaries for repetitive tags. The ratio between the overall min/max range and the query time window affects how many row groups a dashboard can skip. Better compression can make cross-device queries slower. Use the [measurement plan](testing.md) to choose.
 
 ## 6. Cluster operation and boundaries
 
@@ -246,7 +246,7 @@ Verify file and directory synchronization and atomic replacement separately on W
 
 **Deployment boundaries.** Three local processes demonstrate process failures and recovery. Use independent machines, disks and failure domains for high availability. Create off-cluster backups from consistent snapshots and restore them in an isolated environment. Before exposing services beyond loopback, require encrypted transport, mutual node identification, authorization and restricted access to management ports.
 
-**Diagnostics.** Record per-node role, term, membership, durable log progress, commit, apply and checkpoint indexes, queues, flush latency, snapshot progress and available storage. After each election, measure time to the first successfully acknowledged point. See [measured results](BENCHMARKS.md) for this local setup. There is no production service-level guarantee.
+**Diagnostics.** Record per-node role, term, membership, durable log progress, commit, apply and checkpoint indexes, queues, flush latency, snapshot progress and available storage. After each election, measure time to the first successfully acknowledged point. See [measured results](benchmarks.md) for this local setup. There is no production service-level guarantee.
 
 ## 7. Implementation stages and acceptance
 
@@ -256,9 +256,9 @@ Verify file and directory synchronization and atomic replacement separately on W
 | B | Local log, Arrow buffer, first Parquet generation and recovery | Termination at each publication boundary preserves all acknowledged changes without duplicates. |
 | C | Three processes, OpenRaft, fixed membership and snapshots | No success with one copy. A member can rejoin after log truncation. |
 | C1 | GraphQL on each node and an initial web overview | Local diagnostics and cluster-wide status remain clearly distinguishable during elections. |
-| D | DataFusion, PGWire, Influx Line Protocol and Grafana queries | Basic inserts and queries against the [shared dataset](TESTING.md) yield the same results before and after a leader change. |
+| D | DataFusion, PGWire, Influx Line Protocol and Grafana queries | Basic inserts and queries against the [shared dataset](testing.md) yield the same results before and after a leader change. |
 | E | Multiple SQL sessions, versions, conflicts and compaction | Full `check` run with commit and rollback. No visible partial commit or reappearing deletion. Stable older snapshots. |
 | E1 | GraphQL catalog, configuration, queries and web editor | Create a table in the browser, populate it with SQL and query the same values through the browser and Grafana. |
 | F | Prometheus profile, reference dashboards and benchmarks | A compatibility matrix and measurement results guide release and optimization decisions. |
 
-Use the [recorded throughput, log bandwidth and data sizes](BENCHMARKS.md) together with deployment measurements before committing to sharding. One extension could use independent Raft groups per database or tenant. This keeps common joins and transactions local. Cross-group reads, global snapshots, partition migration and distributed commits would need a separate design.
+Use the [recorded throughput, log bandwidth and data sizes](benchmarks.md) together with deployment measurements before committing to sharding. One extension could use independent Raft groups per database or tenant. This keeps common joins and transactions local. Cross-group reads, global snapshots, partition migration and distributed commits would need a separate design.

@@ -6,17 +6,17 @@
 
 MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
 
-[Quick start](#start-a-local-database) · [Ingestion](INGESTION.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
+[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
 
-[Node configuration](CONFIGURATION.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
+[Node configuration](docs/configuration.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
 
 ## Start a local database
 
 **Version 0.1.1** · Rust 1.95+ · Native compiler toolchain · CMake
 
-Download a [GitHub release](https://github.com/vogler75/monster-db/releases) for Debian amd64 or Windows x86-64. See [release builds](TESTING.md#github-releases) for tag and verification instructions.
+Download a [GitHub release](https://github.com/vogler75/monster-db/releases) for Debian amd64 or Windows x86-64. See [release builds](docs/testing.md#github-releases) for tag and verification instructions.
 
-If you have the Windows ZIP, follow the [packaged quick start](START-HERE.md). To build from source, run these commands from the repository root in PowerShell. The console is embedded in the binary.
+If you have the Windows ZIP, follow the [packaged quick start](docs/getting-started.md). To build from source, run these commands from the repository root in PowerShell. The console is embedded in the binary.
 
 ```powershell
 cargo build --locked --release
@@ -33,7 +33,7 @@ On Linux or macOS, use `./target/release/monsterdb` and forward slashes. Choose 
 | `http://127.0.0.1:8086` | Influx writes, InfluxQL and the supported Prometheus APIs |
 | `http://127.0.0.1:8089/graphql` | Manage schema, settings and queries through GraphQL |
 
-The default lab binds to loopback. See [Operations](OPERATIONS.md) for authenticated TLS deployments.
+The default lab binds to loopback. See [Operations](docs/operations.md) for authenticated TLS deployments.
 
 ### Five writes, four points
 
@@ -61,7 +61,7 @@ Why four points? The last two lines report temperature and pressure for M7 at th
 
 ## Join readings to machines
 
-Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or another [supported PostgreSQL client](COMPATIBILITY.md). Use the client for table creation and inserts. The web SQL editor is read-only.
+Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or another [supported PostgreSQL client](docs/compatibility.md). Use the client for table creation and inserts. The web SQL editor is read-only.
 
 ```sql
 CREATE TABLE machines (
@@ -105,7 +105,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='la
 | **OpenRaft** | Order committed changes and recover returning voters through log replay or snapshots. |
 | **GraphQL + embedded console** | Inspect replication, create tables, change settings and page through results. |
 
-Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [Parquet import guide](BULK_IMPORT.md) covers creating a table, mapping files to an existing schema and resuming verified uploads. Imported historical ranges are sealed against overlapping writes.
+Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [Parquet import guide](docs/bulk-import.md) covers creating a table, mapping files to an existing schema and resuming verified uploads. Imported historical ranges are sealed against overlapping writes.
 
 ## Test a failover
 
@@ -122,16 +122,20 @@ Three processes on one computer exercise elections and recovery. They share the 
 
 ## Documentation
 
+Guides are in [docs](docs/). Design goals and implementation plans are in [plans](plans/).
+
 | I want to… | Read |
 | --- | --- |
-| Write points, batch SQL inserts and retry safely | [Ingestion guide](INGESTION.md) |
-| Check SQL, driver, InfluxQL and PromQL support | [Compatibility](COMPATIBILITY.md) |
-| Work with JSON, JSONB and generated columns | [JSON and SQL](JSON_SQL.md) |
-| Import historical measurements | [Native Parquet import](BULK_IMPORT.md) · [SCADA examples](SCADA.md) |
-| Automate the console or explore the API | [Management](MANAGEMENT.md) · [API files](api/) |
-| Operate, back up or restore a cluster | [Operations](OPERATIONS.md) |
-| Understand storage, indexing and consensus | [Architecture](ARCHITECTURE.md) · [Design goals](DESIGN.md) |
-| Reproduce tests and performance measurements | [Testing](TESTING.md) · [Benchmarks](BENCHMARKS.md) |
-| Explore implementation choices and dependencies | [Source guide](SOURCES.md) |
+| Start from the Windows ZIP | [Getting started](docs/getting-started.md) |
+| Configure a node | [Configuration](docs/configuration.md) |
+| Write points, batch SQL inserts and retry safely | [Ingestion guide](docs/ingestion.md) |
+| Check SQL, driver, InfluxQL and PromQL support | [Compatibility](docs/compatibility.md) |
+| Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |
+| Import historical measurements | [Native Parquet import](docs/bulk-import.md) · [SCADA examples](docs/scada-import.md) |
+| Automate the console or explore the API | [Management](docs/management.md) · [API files](api/) |
+| Operate, back up or restore a cluster | [Operations](docs/operations.md) |
+| Understand storage, indexing and consensus | [Architecture](docs/architecture.md) · [Design goals](plans/design-goals.md) |
+| Reproduce tests and performance measurements | [Testing](docs/testing.md) · [Benchmarks](docs/benchmarks.md) |
+| Explore implementation choices and dependencies | [Source guide](docs/references.md) |
 
-For a first development check, run `cargo test --locked --lib`. The [test plan](TESTING.md) covers protocol clients, crash recovery, Grafana and cluster behavior.
+For a first development check, run `cargo test --locked --lib`. The [test plan](docs/testing.md) covers protocol clients, crash recovery, Grafana and cluster behavior.

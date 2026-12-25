@@ -30,7 +30,7 @@ fn setup() -> (Local, Session, Session) {
     )
 }
 fn examples() -> Vec<&'static str> {
-    include_str!("../../JSON_SQL.md")
+    include_str!("../../docs/json-sql.md")
         .split("\u{60}\u{60}\u{60}sql\n")
         .skip(1)
         .map(|p| p.split("\u{60}\u{60}\u{60}").next().unwrap())

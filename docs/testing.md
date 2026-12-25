@@ -1,6 +1,6 @@
 # Testing MonsterDB
 
-[Requirements](README.md) · [Architecture](ARCHITECTURE.md) · [Local startup](tests/cluster/README.md)
+[Requirements](../README.md) · [Architecture](architecture.md) · [Local startup](../tests/cluster/README.md)
 
 Verify that external clients see the same results while data moves from memory into Parquet and cluster leadership changes. A successful election alone cannot demonstrate data retention.
 
@@ -42,14 +42,14 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/ui.mjs` | Browser flows and screenshots for large and narrow viewports |
 | `node api/reference.mjs` | PostgreSQL, InfluxDB, Prometheus and Grafana references |
 | `node api/documents.mjs` | Compare 2,000 generated JSONB pairs with PostgreSQL 17 on the leader, a follower after checkpoint and after a full restart |
-| `node api/parquet.mjs` | Use [PyArrow](tests/clients/parquet_check.py) to read the stopped replicas independently and verify compression, document metadata, large integers, UTC nanoseconds and exact decimals |
+| `node api/parquet.mjs` | Use [PyArrow](../tests/clients/parquet_check.py) to read the stopped replicas independently and verify compression, document metadata, large integers, UTC nanoseconds and exact decimals |
 | `node api/gateway.mjs` | HAProxy routing through an election and a network partition |
 
 Each lab creates unique directories and ports, stops its own processes and preserves failed lab directories for diagnosis. `KEEP_MONSTERDB_LAB=1` also keeps successful labs. Treat saved lab files as private because they can contain disposable keys. For a longer repeatable run set `MDB_SEED=42` and `MDB_ROUNDS=300` before invoking `node api/consistency.mjs`.
 
 ### External client and browser setup
 
-The [compatibility table](COMPATIBILITY.md) records tested versions. Install a JDK (tested with Java 21), Python with psycopg, the .NET 11 SDK, Chrome and Docker with Linux containers. The JDBC test defaults to PostgreSQL JDBC 42.7.12 in the local Maven cache. Set `MDB_JDBC_JAR`, `MDB_PYTHON`, `MDB_CHROME` or `MDB_PSQL` to override individual paths. The default psql client runs in the PostgreSQL container image. For example, on Windows use the following commands.
+The [compatibility table](compatibility.md) records tested versions. Install a JDK (tested with Java 21), Python with psycopg, the .NET 11 SDK, Chrome and Docker with Linux containers. The JDBC test defaults to PostgreSQL JDBC 42.7.12 in the local Maven cache. Set `MDB_JDBC_JAR`, `MDB_PYTHON`, `MDB_CHROME` or `MDB_PSQL` to override individual paths. The default psql client runs in the PostgreSQL container image. For example, on Windows use the following commands.
 
 ```powershell
 mvn dependency:get "-Dartifact=org.postgresql:postgresql:42.7.12"
@@ -59,11 +59,11 @@ dotnet build tests/clients/npgsql/Client.csproj --artifacts-path .local/clients/
 node api/suite.mjs all
 ```
 
-The reference runs use temporary containers on Docker Desktop. Container clients must be able to reach the test listeners through `host.docker.internal`. The desktop DBeaver check uses `node api/desktop.mjs` and the printed connection details with a separate DBeaver workspace. Open the public schema, inspect the columns and execute [report.sql](tests/cluster/fixtures/report.sql). Exit the fixture after the check. The automated catalog test replays the metadata requests separately.
+The reference runs use temporary containers on Docker Desktop. Container clients must be able to reach the test listeners through `host.docker.internal`. The desktop DBeaver check uses `node api/desktop.mjs` and the printed connection details with a separate DBeaver workspace. Open the public schema, inspect the columns and execute [report.sql](../tests/cluster/fixtures/report.sql). Exit the fixture after the check. The automated catalog test replays the metadata requests separately.
 
 ### Release and benchmark checks
 
-Build the release with default features and use a fully qualified executable path. The release check compares the Rust-generated schema with the [checked-in schema](schemas/monsterdb-config.schema.json), validates YAML defaults, rejects JSON node files and initializes a fresh directory, rejects invalid configuration and duplicate bootstrap, exercises a standalone node, restarts it and checks persisted SQL, JSON and measurements. Follow the [cluster launcher](tests/cluster/README.md) to test the same binary with replication.
+Build the release with default features and use a fully qualified executable path. The release check compares the Rust-generated schema with the [checked-in schema](../schemas/monsterdb-config.schema.json), validates YAML defaults, rejects JSON node files and initializes a fresh directory, rejects invalid configuration and duplicate bootstrap, exercises a standalone node, restarts it and checks persisted SQL, JSON and measurements. Follow the [cluster launcher](../tests/cluster/README.md) to test the same binary with replication.
 
 ```powershell
 cargo build --locked --release
@@ -75,11 +75,11 @@ Run `node api/suite.mjs production` with that path to exercise the actual distri
 
 Run `node api/soak.mjs` to fill an entire five-minute chart interval with real activity. This uses the selected binary, logs its SHA-256, performs SQL checks as points arrive, retries writes, stops the leader and verifies the console sees both the missing member and its recovery. The run finishes with a JSONB join and compares aggregates on all three nodes before and after a full restart. Find the results and screenshots under `.local/soak-release/`. Set `MDB_SOAK_SECONDS` between 60 and 3,600 to adjust the duration.
 
-For the measurements, build a **separate** release with `--features test-controls` and select that executable. See [measurements and commands](BENCHMARKS.md). Avoid running builds or other benchmarks at the same time.
+For the measurements, build a **separate** release with `--features test-controls` and select that executable. See [measurements and commands](benchmarks.md). Avoid running builds or other benchmarks at the same time.
 
 ### GitHub releases
 
-[Build and release MonsterDB](.github/workflows/release.yml) runs two native builds in parallel. Debian 12 (Bookworm) amd64 produces a gzip-compressed tar archive. Windows x86-64 (MSVC) produces a ZIP. Each includes the server, cluster launcher, example configurations, editor schema, notices and a file manifest. The build extracts its package, verifies every file and runs both standalone and replicated checks before uploading the archive and SHA-256 checksum.
+[Build and release MonsterDB](../.github/workflows/release.yml) runs two native builds in parallel. Debian 12 (Bookworm) amd64 produces a gzip-compressed tar archive. Windows x86-64 (MSVC) produces a ZIP. Each includes the server, cluster launcher, example configurations, editor schema, notices and a file manifest. The build extracts its package, verifies every file and runs both standalone and replicated checks before uploading the archive and SHA-256 checksum.
 
 1. Update the server version in `Cargo.toml`, refresh `Cargo.lock` and commit both with the release changes. Leave the launcher's independent version alone.
 2. For a rehearsal, choose **Actions > Build and release MonsterDB > Run workflow** on the desired branch. Download the two artifacts from the run. Manual runs never publish.
@@ -88,7 +88,7 @@ For the measurements, build a **separate** release with `--features test-control
 
 ### Local package verification
 
-Run `npm ci --prefix api` and install the Rust documentation component with `rustup component add rust-docs`. Use a native x86-64 environment with Windows MSVC and Windows `tar.exe`, or Debian Bookworm, GNU Rust and GNU tar. Run `node api/package.mjs` from the repository root. The [package builder](api/package.mjs) writes verified packages under `target/dist`. Repeat verification with `node api/package.mjs --check <archive>` and its adjacent checksum file. Only verify trusted packages because verification runs the packaged executables.
+Run `npm ci --prefix api` and install the Rust documentation component with `rustup component add rust-docs`. Use a native x86-64 environment with Windows MSVC and Windows `tar.exe`, or Debian Bookworm, GNU Rust and GNU tar. Run `node api/package.mjs` from the repository root. The [package builder](../api/package.mjs) writes verified packages under `target/dist`. Repeat verification with `node api/package.mjs --check <archive>` and its adjacent checksum file. Only verify trusted packages because verification runs the packaged executables.
 
 ### Upgrade check
 
@@ -96,7 +96,7 @@ Set `MDB_PREVIOUS_BIN` to an absolute path to the 0.1.0 executable and `MONSTERD
 
 ## Shared dataset
 
-The test window starts on January 1, 2025 at 00:00:00 UTC. A fixed start avoids dependencies on the local time zone or system clock. Two machines are initially located at sites A and B. The [five Line Protocol lines](tests/cluster/fixtures/readings.lp) arrive deliberately out of time order. The last two supply different fields at the same timestamp.
+The test window starts on January 1, 2025 at 00:00:00 UTC. A fixed start avoids dependencies on the local time zone or system clock. Two machines are initially located at sites A and B. The [five Line Protocol lines](../tests/cluster/fixtures/readings.lp) arrive deliberately out of time order. The last two supply different fields at the same timestamp.
 
 | Time UTC | Machine | Temperature | Pressure |
 |---|---|---:|---:|
@@ -117,11 +117,11 @@ These four points must remain visible after sending the same batch twice, mergin
 | DBeaver with PostgreSQL JDBC | Test the connection, expand the schema, display columns and query data in the SQL editor |
 | JDBC, psycopg and Npgsql | Repeatedly execute a parameterized query with M7 and M8. Verify types, NULL, timestamps and error handling. |
 
-The [catalog adapter](src/sql/catalog.rs) implements the parts of `pg_catalog` and `information_schema` used for discovery in these tests. MonsterDB's transaction guarantees apply independently of support for PostgreSQL-specific extensions.
+The [catalog adapter](../src/sql/catalog.rs) implements the parts of `pg_catalog` and `information_schema` used for discovery in these tests. MonsterDB's transaction guarantees apply independently of support for PostgreSQL-specific extensions.
 
 ### JSON and SQL
 
-The [SQL examples](JSON_SQL.md) define the reference behavior. Check the following expectations before the corrective UPDATE. Record PostgreSQL reference results and MonsterDB execution separately.
+The [SQL examples](json-sql.md) define the reference behavior. Check the following expectations before the corrective UPDATE. Record PostgreSQL reference results and MonsterDB execution separately.
 
 | Test | Expected result |
 |---|---|
@@ -150,11 +150,11 @@ Generate enough data to cover these intervals. Four sample points only test func
 
 ### Indexes
 
-Compare the three queries in the [index design](ARCHITECTURE.md#index-strategy) with the index and a forced full scan. Both paths must agree after insert, relocation, deletion, late measurement, compaction and restart. Keep an older snapshot open during compaction. Record bytes read, row groups skipped, latency, index size and cost per insert. At most one concurrent insert of the same primary key may succeed.
+Compare the three queries in the [index design](architecture.md#index-strategy) with the index and a forced full scan. Both paths must agree after insert, relocation, deletion, late measurement, compaction and restart. Keep an older snapshot open during compaction. Record bytes read, row groups skipped, latency, index size and cost per insert. At most one concurrent insert of the same primary key may succeed.
 
 ### SQL through a PostgreSQL driver
 
-The [Rust client](tests/cluster/src/cases.rs) uses the PostgreSQL protocol and the `lab` database. It expects simple and parameterized queries, text parameters, BIGINT counts and DOUBLE PRECISION measurements.
+The [Rust client](../tests/cluster/src/cases.rs) uses the PostgreSQL protocol and the `lab` database. It expects simple and parameterized queries, text parameters, BIGINT counts and DOUBLE PRECISION measurements.
 
 | Action in `check` | Expected result |
 |---|---|
@@ -162,7 +162,7 @@ The [Rust client](tests/cluster/src/cases.rs) uses the PostgreSQL protocol and t
 | Prepared `INSERT INTO machines (machine, site) VALUES ($1, $2)` | M7 via autocommit and M8 via explicit commit. Each reports exactly one inserted row. |
 | Insert M9 in an open transaction | The writing session counts 3 rows, the other counts 2. Rollback leaves 2. |
 | Reinsert M7 | SQLSTATE `23505`, site unchanged |
-| [Join and aggregate](tests/cluster/fixtures/report.sql) | M7 has 3 points, mean temperature 22 and 3 pressures. M8 has 1 point, mean temperature 30 and 1 pressure. |
+| [Join and aggregate](../tests/cluster/fixtures/report.sql) | M7 has 3 points, mean temperature 22 and 3 pressures. M8 has 1 point, mean temperature 30 and 1 pressure. |
 | Parameterized selection for M7 ordered by time | Exactly the three temperature and pressure pairs in the table above, including the late point |
 | After a leadership change, change M7's site to D | Exactly one row changes. The join shows D with unchanged temperatures, including after the former leader returns and after a full restart. |
 
@@ -173,10 +173,10 @@ The initial client test uses the following expectations for the [v1 HTTP profile
 | Request | Expected result |
 |---|---|
 | `GET /ping` | HTTP 204 |
-| `POST /write?db=lab&precision=s` with [readings.lp](tests/cluster/fixtures/readings.lp) | HTTP 204. The first write creates the measurement and column types. |
+| `POST /write?db=lab&precision=s` with [readings.lp](../tests/cluster/fixtures/readings.lp) | HTTP 204. The first write creates the measurement and column types. |
 | A valid point and a text temperature in one batch | HTTP 400 or 422 in the strict profile. No part of the batch appears in SQL or InfluxQL. |
 | `GET /query` with `SHOW MEASUREMENTS` | The result includes `readings`. |
-| `POST /query` as form data with `db=lab`, `epoch=ms` and [rollup.influxql](tests/cluster/fixtures/rollup.influxql) | Series `readings` with columns `time` and `avg_c`. Milliseconds 1735689600000, 1735689660000 and 1735689720000. Values 21, 24 and null. |
+| `POST /query` as form data with `db=lab`, `epoch=ms` and [rollup.influxql](../tests/cluster/fixtures/rollup.influxql) | Series `readings` with columns `time` and `avg_c`. Milliseconds 1735689600000, 1735689660000 and 1735689720000. Values 21, 24 and null. |
 
 Temperatures 20 and 22 fall in the first minute. The reading of 24 exactly at the boundary belongs to the next minute. The last window is empty and distinct from a measured zero. Inspect JSON body errors even for successful HTTP responses.
 
@@ -186,7 +186,7 @@ The reference behaviors are [duplicate points](https://docs.influxdata.com/influ
 
 ### The same measurement from a SQL table
 
-This acceptance test complements the native write path. Use two separate labs to allow the same measurement name. Load the five Line Protocol lines in one. In the other, insert the four resulting points through SQL into `sensor_log` with primary key `(device_id, recorded_at)` and register the [Influx view](ARCHITECTURE.md#existing-sql-tables-as-influx-views).
+This acceptance test complements the native write path. Use two separate labs to allow the same measurement name. Load the five Line Protocol lines in one. In the other, insert the four resulting points through SQL into `sensor_log` with primary key `(device_id, recorded_at)` and register the [Influx view](architecture.md#existing-sql-tables-as-influx-views).
 
 1. Compare measurement, tag and field lists as well as individual and grouped queries across the two labs. Normalize the order of different series. Check timestamps, tags, values and gaps exactly.
 2. Update a temperature in a second SQL session. Grafana should see the old value before commit and the new one afterwards. Rollback must leave the series unchanged.
@@ -197,14 +197,14 @@ This acceptance test complements the native write path. Use two separate labs to
 For this test the temperature metric is `readings_temperature`. The `machine` label identifies the series. Use the measurement and field name separated by an underscore. Test collisions where different name pairs produce the same metric.
 
 - `GET /api/v1/query` with `readings_temperature{machine="M7"}` at 1735689660 returns a vector with value 24.
-- `GET /api/v1/query_range` evaluates [window.promql](tests/cluster/fixtures/window.promql) from 1735689600 through 1735689660 inclusive in 30-second steps. The matrix contains 20, 21 and 23. Encode values as strings and timestamps as seconds.
+- `GET /api/v1/query_range` evaluates [window.promql](../tests/cluster/fixtures/window.promql) from 1735689600 through 1735689660 inclusive in 30-second steps. The matrix contains 20, 21 and 23. Encode values as strings and timestamps as seconds.
 - The last [PromQL range](https://prometheus.io/docs/prometheus/latest/querying/basics/) excludes its left endpoint and includes its right endpoint. Values 22 and 24 contribute. This explains the different result from InfluxQL on the same points.
 
 Extensions include [series and label queries](https://prometheus.io/docs/prometheus/latest/querying/api/), missing series, older samples, lookback, timestamp precision collisions and comparison with Prometheus. An internal scrape endpoint and Prometheus Remote Write are separate interfaces outside the requirements of these two query tests.
 
 ## Replication and recovery acceptance
 
-The local [cluster runner](tests/cluster/README.md) starts three processes, verifies external results, kills the leader, tests writing with two nodes, restarts the previous leader and waits for its applied index. It then stops both followers. A new measurement for a separate test device must return HTTP 503 on the remaining node within ten seconds. Repeat all read checks after restarting every process. Readings for M7 and M8 remain unambiguous even if the outcome of the last attempt is unknown.
+The local [cluster runner](../tests/cluster/README.md) starts three processes, verifies external results, kills the leader, tests writing with two nodes, restarts the previous leader and waits for its applied index. It then stops both followers. A new measurement for a separate test device must return HTTP 503 on the remaining node within ten seconds. Repeat all read checks after restarting every process. Readings for M7 and M8 remain unambiguous even if the outcome of the last attempt is unknown.
 
 ### Proving the second durable copy
 
@@ -236,7 +236,7 @@ Local testing covers process failures. Before production approval, repeat the se
 
 ## Management and dashboard
 
-Run the [GraphQL and dashboard acceptance cases](MANAGEMENT.md#acceptance) with three processes and the same points. Keep diagnostics through the status endpoint independently testable.
+Run the [GraphQL and dashboard acceptance cases](management.md#acceptance) with three processes and the same points. Keep diagnostics through the status endpoint independently testable.
 
 ## Compression and throughput measurement plan
 

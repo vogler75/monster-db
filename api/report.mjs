@@ -58,7 +58,7 @@ const write = (t) => output.push(t.trim())
 const inputInfo = s.load.value.input
 // Standalone SCADA and import measurements have their own fixtures. Preserve
 // those sections when refreshing the generated three-node report.
-const doc = join(root, "BENCHMARKS.md")
+const doc = join(root, "docs/benchmarks.md")
 const current = (await readFile(doc, "utf8")).replaceAll("\r\n", "\n")
 const start = current.indexOf("## InfluxQL on DataFusion,")
 const end = current.indexOf("## Three-node synthetic tests")
@@ -66,19 +66,19 @@ assert(start >= 0 && end > start, "Missing standalone benchmark section boundari
 const standalone = current.slice(start, end).trimEnd()
 write(`# MonsterDB benchmark results
 
-[Home](README.md) · [Test instructions](TESTING.md) · [Raw reports](tests/evidence/)
+[Home](../README.md) · [Test instructions](testing.md) · [Raw reports](../tests/evidence/)
 
 ${standalone}
 
 ## Three-node synthetic tests
 
-Measured on ${s.generatedAt.slice(0, 10)} with MonsterDB ${s.version ?? "0.1.0"}, ${s.host.os} ${s.host.arch}, ${s.host.cpu}, ${s.host.threads} logical CPUs, ${n(s.host.ramBytes / 2 ** 30, 1)} GiB RAM and Node ${s.client}. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.
+Measured on ${s.generatedAt.slice(0, 10)} with MonsterDB ${s.version ?? "0.1.0"}, ${s.host.os} ${s.host.arch}, ${s.host.cpu}, ${s.host.threads} logical CPUs, ${n(s.host.ramBytes / 2 ** 30, 1)} GiB RAM and Node ${s.client}. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](../tests/evidence/bench-series.json) includes the exact executable hash and query text.
 
 These synthetic, local results are useful for regression checks. Shared storage, short loopback paths, repeated values and warm operating-system caches affect timing and compression. A real network, separate hosts, persistent disks and production measurements require separate validation.
 
 ## Time-series queries
 
-[The generator](api/bench-series.mjs) sent ${n(s.points)} points from ${s.devices} devices spanning ${s.days} days, with two fields and ${s.latePercent}% late data. SQL and InfluxQL outputs were checked against generated answers and a forced full scan before timing. The extra 100 rows in the join come from the machine table.
+[The generator](../api/bench-series.mjs) sent ${n(s.points)} points from ${s.devices} devices spanning ${s.days} days, with two fields and ${s.latePercent}% late data. SQL and InfluxQL outputs were checked against generated answers and a forced full scan before timing. The extra 100 rows in the join come from the machine table.
 
 Each latency triple gives p50 / p95 / p99 in milliseconds from ${s.runs} requests. The last column gives the median and range of the first call for each query shape across five process restarts. Queries ran in sequence after each restart, so later calls can reuse earlier reads. The OS page cache was left intact. With few samples the p99 is close to the observed maximum.`)
 write(
@@ -139,7 +139,7 @@ write(
 )
 write(`## JSONB
 
-[The document test](api/bench-json.mjs) writes documents with small and large extra fields. It compares tables with and without a stored temperature column. For the stored case it reads the same snapshot both ways, checks equal aggregates, verifies which column was decoded and repeats after restart. Read bytes measure requests to the Parquet reader. They exclude OS cache effects. The [JSONB report](tests/evidence/bench-json.json) contains every case.`)
+[The document test](../api/bench-json.mjs) writes documents with small and large extra fields. It compares tables with and without a stored temperature column. For the stored case it reads the same snapshot both ways, checks equal aggregates, verifies which column was decoded and repeats after restart. Read bytes measure requests to the Parquet reader. They exclude OS cache effects. The [JSONB report](../tests/evidence/bench-json.json) contains every case.`)
 write(
   table(
     [
@@ -168,7 +168,7 @@ write(
 )
 write(`## Acknowledgment and recovery
 
-[The write ledger](api/bench-ledger.mjs) exercises one outstanding request at a time in each throughput run. The point rate is the median and range of five repetitions. All modes require a durable majority. [Raw results](tests/evidence/bench-ledger.json) include the outcomes and failed attempts.`)
+[The write ledger](../api/bench-ledger.mjs) exercises one outstanding request at a time in each throughput run. The point rate is the median and range of five repetitions. All modes require a durable majority. [Raw results](../tests/evidence/bench-ledger.json) include the outcomes and failed attempts.`)
 write(
   table(
     ["Batch", "Requests", "Points/s", "Acknowledgment ms"],
@@ -184,7 +184,7 @@ write(`Across five forced leader stops, the first acknowledged retry took ${spre
 
 ## Parquet encoding
 
-[The file benchmark](examples/parquet_bench.rs) uses seed 42. Each of five datasets contains one million points. The normal case uses 100 devices with 10,000 readings each. Short series use 10,000 devices. The sparse case has 32 measurement fields. Late writes put 5% of points in a separate delta. Every ordering, codec and group size has five runs. The first run verifies the keys and columns and repeat runs check identical output. The [200 measurements](tests/evidence/parquet-tuned.jsonl) include sort, write, CPU, RSS and read timings.
+[The file benchmark](../examples/parquet_bench.rs) uses seed 42. Each of five datasets contains one million points. The normal case uses 100 devices with 10,000 readings each. Short series use 10,000 devices. The sparse case has 32 measurement fields. Late writes put 5% of points in a separate delta. Every ordering, codec and group size has five runs. The first run verifies the keys and columns and repeat runs check identical output. The [200 measurements](../tests/evidence/parquet-tuned.jsonl) include sort, write, CPU, RSS and read timings.
 
 The table reports median file size in MiB. The last column is the write time in milliseconds for device-first Zstandard with 16,384-row groups. The server uses this layout to preserve efficient series access and limit group size for narrow queries. The isolated file workload differs from the 30-day cluster data above.`)
 const scenarios = ["regular", "events", "late", "short", "sparse"]
@@ -233,7 +233,7 @@ write(`The early device-first layout repeated the live key in every row. It used
 
 ## Reproduce
 
-Run from the repository root with the [test prerequisites](TESTING.md#run-the-suites). The following PowerShell sequence builds the instrumented binary into its own target directory. The long file test produces 200 measurements. The three server workloads run sequentially. Run each with the host otherwise idle.`)
+Run from the repository root with the [test prerequisites](testing.md#run-the-suites). The following PowerShell sequence builds the instrumented binary into its own target directory. The long file test produces 200 measurements. The three server workloads run sequentially. Run each with the host otherwise idle.`)
 write(
   [
     "~~~powershell",

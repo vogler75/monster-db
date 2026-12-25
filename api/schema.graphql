@@ -1,4 +1,4 @@
-# MonsterDB management contract v0.1. See MANAGEMENT.md.
+# MonsterDB management contract v0.1. See docs/management.md.
 schema {
   query: Query
   mutation: Mutation

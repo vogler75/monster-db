@@ -1,6 +1,6 @@
 # MonsterDB benchmark results
 
-[Home](README.md) · [Test instructions](TESTING.md) · [Raw reports](tests/evidence/)
+[Home](../README.md) · [Test instructions](testing.md) · [Raw reports](../tests/evidence/)
 
 ## InfluxQL on DataFusion, December 25, 2026
 
@@ -19,11 +19,11 @@ All six comparisons passed. Grouping by tag showed the largest gain. For the one
 
 Both paths run in one release test process against the same table. Timings cover InfluxQL parsing through result series construction, including a new DataFusion context and plan per query on the prototype path. They exclude inventory retrieval, startup checksum verification, HTTP, JSON serialization and rendering. One warm-up pair precedes five measured pairs with alternating execution order. Each pair is checked for equal series names, tag sets, fields, types, timestamps, nulls and values. Floating-point comparisons allow an absolute error of 1e-8 plus 1e-9 times the larger magnitude.
 
-The former executor converted Arrow batches to owned rows and constructed tag maps per point. [InfluxQL execution](src/influx/fusion.rs) now uses the SQL provider and DataFusion for data queries. The previous executor and its side-by-side benchmark have been retired. The numbers above describe the original experiment. See [SCADA](SCADA.md) for a bounded sample and live cross-protocol checks.
+The former executor converted Arrow batches to owned rows and constructed tag maps per point. [InfluxQL execution](../src/influx/fusion.rs) now uses the SQL provider and DataFusion for data queries. The previous executor and its side-by-side benchmark have been retired. The numbers above describe the original experiment. See [SCADA](scada-import.md) for a bounded sample and live cross-protocol checks.
 
 ## Standalone SCADA history, December 25, 2026
 
-The [read-only benchmark](scripts/bench_scada.py) used 2,616,735,926 readings across 10,472 native Parquet segments on a single Windows host. Both builds used release dependencies and optimization level 1 for the MonsterDB crate. One local PostgreSQL connection fetched all result rows. Each successful query ran once to warm up and seven more times for the median. The server was restarted between builds. Timeouts stop a case on the first attempt, so the exact baseline times for those queries are unknown.
+The [read-only benchmark](../scripts/bench_scada.py) used 2,616,735,926 readings across 10,472 native Parquet segments on a single Windows host. Both builds used release dependencies and optimization level 1 for the MonsterDB crate. One local PostgreSQL connection fetched all result rows. Each successful query ran once to warm up and seven more times for the median. The server was restarted between builds. Timeouts stop a case on the first attempt, so the exact baseline times for those queries are unknown.
 
 | Query | Before | With time pruning |
 | --- | ---: | ---: |
@@ -39,7 +39,7 @@ The time index is an ordered map of disjoint segment intervals. Within an import
 
 The first request for the newest ten took 17.72 ms. The dashboard API also returned ten rows in 12.14 ms of server job time. These are local results with a warm filesystem cache. For repeatable ordering at equal timestamps add the remaining series keys to the sort. A tag absent from recent history may still require many file probes.
 
-Run from the repository root with the Python client dependencies in [SCADA.md](SCADA.md).
+Run from the repository root with the Python client dependencies in [scada-import.md](scada-import.md).
 
 ```powershell
 python scripts/limited.py 384 bench_scada.py --runs 7 --timeout 5000
@@ -65,7 +65,7 @@ The original SQL scan hit the five-second statement deadline. The InfluxQL value
 | type | 4 | 1.34 ms | 16.76 ms |
 | occurrence | 111 | 1.45 ms | 14.79 ms |
 
-These are seven-run medians after one warm-up, including response decoding. SQL reused a PostgreSQL connection. Each InfluxQL request used a separate local HTTP POST. The [tag benchmark](scripts/bench_tags.py) compares the complete sorted results across both interfaces. It also measured 33.28 ms for 105 tags in the last recorded hour. LAN-address GET requests were checked from the database host. These timings exclude the Grafana frontend.
+These are seven-run medians after one warm-up, including response decoding. SQL reused a PostgreSQL connection. Each InfluxQL request used a separate local HTTP POST. The [tag benchmark](../scripts/bench_tags.py) compares the complete sorted results across both interfaces. It also measured 33.28 ms for 105 tags in the last recorded hour. LAN-address GET requests were checked from the database host. These timings exclude the Grafana frontend.
 
 ```powershell
 python scripts/limited.py 384 bench_tags.py
@@ -77,7 +77,7 @@ Each node builds its own checksummed cache in the background. Matching segment h
 
 ## Native Parquet import
 
-The [bulk import test](scripts/test_bulk_server.py) sent the same three 50,000-row files per fixture to two standalone Windows release builds on loopback. Each run verified 150,000 rows, their sum and the segment hashes. The new server also reopened each old data directory and accepted an identical retry with zero affected rows.
+The [bulk import test](../scripts/test_bulk_server.py) sent the same three 50,000-row files per fixture to two standalone Windows release builds on loopback. Each run verified 150,000 rows, their sum and the segment hashes. The new server also reopened each old data directory and accepted an identical retry with zero affected rows.
 
 | Synthetic fixture | Before rows/s | After rows/s | Before peak MiB | After peak MiB |
 | --- | ---: | ---: | ---: | ---: |
@@ -85,17 +85,17 @@ The [bulk import test](scripts/test_bulk_server.py) sent the same three 50,000-r
 | SCADA with occurrence | 563,068 | 520,483 | 26.9 | 26.8 |
 | SCADA with seq | 510,794 | 549,139 | 26.6 | 26.7 |
 
-These are single runs. Rates include HTTP, validation and commit, excluding client encoding. Peak memory is the server process peak working set through the final receipt. The original SCADA fixture was about 8% slower in this sample. Repeat on the deployment hardware before tuning. Server batch and duplicate detection limits remain unchanged. See [reproduction instructions](BULK_IMPORT.md#verification).
+These are single runs. Rates include HTTP, validation and commit, excluding client encoding. Peak memory is the server process peak working set through the final receipt. The original SCADA fixture was about 8% slower in this sample. Repeat on the deployment hardware before tuning. Server batch and duplicate detection limits remain unchanged. See [reproduction instructions](bulk-import.md#verification).
 
 ## Three-node synthetic tests
 
-Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.
+Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](../tests/evidence/bench-series.json) includes the exact executable hash and query text.
 
 These synthetic, local results are useful for regression checks. Shared storage, short loopback paths, repeated values and warm operating-system caches affect timing and compression. A real network, separate hosts, persistent disks and production measurements require separate validation.
 
 ## Time-series queries
 
-[The generator](api/bench-series.mjs) sent 1,000,000 points from 100 devices spanning 30 days, with two fields and 5% late data. SQL and InfluxQL outputs were checked against generated answers and a forced full scan before timing. The extra 100 rows in the join come from the machine table.
+[The generator](../api/bench-series.mjs) sent 1,000,000 points from 100 devices spanning 30 days, with two fields and 5% late data. SQL and InfluxQL outputs were checked against generated answers and a forced full scan before timing. The extra 100 rows in the join come from the machine table.
 
 Each latency triple gives p50 / p95 / p99 in milliseconds from 25 requests. The last column gives the median and range of the first call for each query shape across five process restarts. Queries ran in sequence after each restart, so later calls can reuse earlier reads. The OS page cache was left intact. With few samples the p99 is close to the observed maximum.
 
@@ -135,7 +135,7 @@ Per-node application writes divided by input bytes were 1.29×, 1.29×, 1.29×. 
 
 ## JSONB
 
-[The document test](api/bench-json.mjs) writes documents with small and large extra fields. It compares tables with and without a stored temperature column. For the stored case it reads the same snapshot both ways, checks equal aggregates, verifies which column was decoded and repeats after restart. Read bytes measure requests to the Parquet reader. They exclude OS cache effects. The [JSONB report](tests/evidence/bench-json.json) contains every case.
+[The document test](../api/bench-json.mjs) writes documents with small and large extra fields. It compares tables with and without a stored temperature column. For the stored case it reads the same snapshot both ways, checks equal aggregates, verifies which column was decoded and repeats after restart. Read bytes measure requests to the Parquet reader. They exclude OS cache effects. The [JSONB report](../tests/evidence/bench-json.json) contains every case.
 
 | Rows | Padding bytes | Stored | Read column | Parquet bytes | Rows/s written | Bytes read | Warm ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -148,7 +148,7 @@ Per-node application writes divided by input bytes were 1.29×, 1.29×, 1.29×. 
 
 ## Acknowledgment and recovery
 
-[The write ledger](api/bench-ledger.mjs) exercises one outstanding request at a time in each throughput run. The point rate is the median and range of five repetitions. All modes require a durable majority. [Raw results](tests/evidence/bench-ledger.json) include the outcomes and failed attempts.
+[The write ledger](../api/bench-ledger.mjs) exercises one outstanding request at a time in each throughput run. The point rate is the median and range of five repetitions. All modes require a durable majority. [Raw results](../tests/evidence/bench-ledger.json) include the outcomes and failed attempts.
 
 | Batch | Requests | Points/s | Acknowledgment ms |
 | --- | ---: | ---: | ---: |
@@ -160,7 +160,7 @@ Across five forced leader stops, the first acknowledged retry took 2,322.42 (2,3
 
 ## Parquet encoding
 
-[The file benchmark](examples/parquet_bench.rs) uses seed 42. Each of five datasets contains one million points. The normal case uses 100 devices with 10,000 readings each. Short series use 10,000 devices. The sparse case has 32 measurement fields. Late writes put 5% of points in a separate delta. Every ordering, codec and group size has five runs. The first run verifies the keys and columns and repeat runs check identical output. The [200 measurements](tests/evidence/parquet-tuned.jsonl) include sort, write, CPU, RSS and read timings.
+[The file benchmark](../examples/parquet_bench.rs) uses seed 42. Each of five datasets contains one million points. The normal case uses 100 devices with 10,000 readings each. Short series use 10,000 devices. The sparse case has 32 measurement fields. Late writes put 5% of points in a separate delta. Every ordering, codec and group size has five runs. The first run verifies the keys and columns and repeat runs check identical output. The [200 measurements](../tests/evidence/parquet-tuned.jsonl) include sort, write, CPU, RSS and read timings.
 
 The table reports median file size in MiB. The last column is the write time in milliseconds for device-first Zstandard with 16,384-row groups. The server uses this layout to preserve efficient series access and limit group size for narrow queries. The isolated file workload differs from the 30-day cluster data above.
 
@@ -188,7 +188,7 @@ The early device-first layout repeated the live key in every row. It used 11,463
 
 ## Reproduce
 
-Run from the repository root with the [test prerequisites](TESTING.md#run-the-suites). The following PowerShell sequence builds the instrumented binary into its own target directory. The long file test produces 200 measurements. The three server workloads run sequentially. Run each with the host otherwise idle.
+Run from the repository root with the [test prerequisites](testing.md#run-the-suites). The following PowerShell sequence builds the instrumented binary into its own target directory. The long file test produces 200 measurements. The three server workloads run sequentially. Run each with the host otherwise idle.
 
 ~~~powershell
 cargo build --locked --release --features test-controls --bin monsterdb --example parquet_bench --target-dir target/measure

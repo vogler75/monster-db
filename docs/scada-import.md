@@ -6,11 +6,11 @@ The deployed server is `D:\MonsterDB\bin\monsterdb.exe`. The instance directory 
 
 Standalone defaults to loopback. This lab binds HTTP to `0.0.0.0:18080` and admin to `0.0.0.0:18083`, with `network.advertise_address` set to `127.0.0.1` and a `security.anonymous_read_access` for `scada` at `192.168.1.7`. Clients matched by `allowed_cidrs: [192.168.1.0/24]` can use the [LAN dashboard](http://192.168.1.7:18083/ui/) and [GraphQL endpoint](http://192.168.1.7:18083/graphql) for passwordless monitoring and read-only queries. Use the server’s private IPv4 address as the host. LAN query jobs are scoped by source IP, so clients sharing one address share job visibility. Traffic is unencrypted. Keep this profile on a trusted test network.
 
-Use loopback for administrator permissions, bulk uploads and backups. PostgreSQL and Raft still listen on loopback only. To verify both access levels from this server with Chrome and the API test dependencies installed, run `node api/lan-dashboard.mjs 192.168.1.7 18083 scada`. See [SCADA benchmarks](BENCHMARKS.md#standalone-scada-history-december-25-2026).
+Use loopback for administrator permissions, bulk uploads and backups. PostgreSQL and Raft still listen on loopback only. To verify both access levels from this server with Chrome and the API test dependencies installed, run `node api/lan-dashboard.mjs 192.168.1.7 18083 scada`. See [SCADA benchmarks](benchmarks.md#standalone-scada-history-december-25-2026).
 
 ### GraphQL clients
 
-Use `POST http://127.0.0.1:18083/graphql` on this computer or `POST http://192.168.1.7:18083/graphql` from the LAN. The test node sets `graphql.allowed_origins` to `["*"]`. All cross-origin requests have read-only access to `scada`, including those sent to localhost. Any website that can reach the node through your browser can read that data. Use the same-origin localhost dashboard for administration. See [GraphQL CORS](MANAGEMENT.md#graphql-cors).
+Use `POST http://127.0.0.1:18083/graphql` on this computer or `POST http://192.168.1.7:18083/graphql` from the LAN. The test node sets `graphql.allowed_origins` to `["*"]`. All cross-origin requests have read-only access to `scada`, including those sent to localhost. Any website that can reach the node through your browser can read that data. Use the same-origin localhost dashboard for administration. See [GraphQL CORS](management.md#graphql-cors).
 
 ### Restart
 
@@ -22,7 +22,7 @@ To restart existing storage from PowerShell, run the following command once the 
 
 ## Generic native import
 
-Both layouts use the same [native bulk endpoint and schema validator](BULK_IMPORT.md). The loader assigns duplicate labels and converts nonfinite readings before sending the file. The server treats these as ordinary columns.
+Both layouts use the same [native bulk endpoint and schema validator](bulk-import.md). The loader assigns duplicate labels and converts nonfinite readings before sending the file. The server treats these as ordinary columns.
 
 Run from `mdb` with PyArrow and psycopg 3. This example reads at most 50,000 rows from one file. Use a fresh destination name for a new run. Add `--dry-run` to validate and encode without connecting. The Windows launcher applies a memory cap before loading Python dependencies.
 
@@ -32,7 +32,7 @@ python -u scripts/limited.py 512 import_parquet.py T:\export\data\2026_12_24.par
 python -u scripts/limited.py 384 test_influx_datafusion.py --database scada --table readings_sample --tag tag --field value --expected-rows 50000
 ```
 
-[import_parquet.py](scripts/import_parquet.py) creates a native table in an existing database, with a UTC time column, zero or more text tags and one or more typed fields. Repeat `--tag` and `--field` as needed. Integer time requires `--epoch` with s, ms, us or ns. Optional `--duplicate-tag seq` numbers rows sharing a time and tag tuple from 1. Without a sequence tag the importer keeps the last row per matching point by default. Select `--duplicate-policy reject` to fail on duplicates or see [all five policies](BULK_IMPORT.md#duplicate-policies). `--preserve-nonfinite` stores nonfinite labels in companion text columns and numeric NULLs. The sample uses tags `tag` and `seq`, with `type` as a field. The original `readings` keeps its existing schema.
+[import_parquet.py](../scripts/import_parquet.py) creates a native table in an existing database, with a UTC time column, zero or more text tags and one or more typed fields. Repeat `--tag` and `--field` as needed. Integer time requires `--epoch` with s, ms, us or ns. Optional `--duplicate-tag seq` numbers rows sharing a time and tag tuple from 1. Without a sequence tag the importer keeps the last row per matching point by default. Select `--duplicate-policy reject` to fail on duplicates or see [all five policies](bulk-import.md#duplicate-policies). `--preserve-nonfinite` stores nonfinite labels in companion text columns and numeric NULLs. The sample uses tags `tag` and `seq`, with `type` as a field. The original `readings` keeps its existing schema.
 
 Each batch is committed independently to the local admin endpoint. The default batch size is 50,000 rows. Use time-ordered input. The loader carries the final timestamp into the next batch before assigning duplicate numbers. A timestamp with more rows than the batch limit requires a larger batch. The client rejects overlapping ranges and splits payloads over 7 MiB between timestamps. Earlier commits survive a later error. Use `--resume` only with the intended existing table and identical batch boundaries. The server recognizes identical retries by content hash. The default create-only mode refuses an existing table.
 
@@ -54,7 +54,7 @@ SELECT mean("value") FROM "readings_sample" WHERE time >= '2026-12-24T00:00:00Z'
 
 ## Verify PromQL with SCADA data
 
-The [read-only test](scripts/test_promql_datafusion.py) uses the local PostgreSQL, Prometheus and GraphQL endpoints. It expects both tables above and tests historical windows on December 24, 2026. Run from `mdb` with psycopg 3 on the Python path.
+The [read-only test](../scripts/test_promql_datafusion.py) uses the local PostgreSQL, Prometheus and GraphQL endpoints. It expects both tables above and tests historical windows on December 24, 2026. Run from `mdb` with psycopg 3 on the Python path.
 
 ```powershell
 $env:PYTHONPATH=".local\clients\python"

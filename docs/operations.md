@@ -1,6 +1,6 @@
 # Operating MonsterDB 0.1
 
-[Quick start](README.md) · [Compatibility](COMPATIBILITY.md) · [Cluster lab](tests/cluster/README.md) · [Storage model](ARCHITECTURE.md#5-parquet-compression-and-recovery)
+[Quick start](../README.md) · [Compatibility](compatibility.md) · [Cluster lab](../tests/cluster/README.md) · [Storage model](architecture.md#5-parquet-compression-and-recovery)
 
 ## Deployment choices
 
@@ -35,7 +35,7 @@ monsterdb serve --config lab-one/node.yaml
 
 For a **fresh replicated cluster**, prepare a distinct directory and configuration on each host. Start nodes 2 and 3 first without `--bootstrap`. Start only node 1 with `--bootstrap` once. Raft initializes the shared voter set. Install the service command without this flag for every normal startup. Never initialize another cluster to fix a failed election. Keep the original data directories and restore the missing quorum or recover a backup to a separate identity.
 
-For three development processes on one computer, the [launcher](tests/cluster/README.md) does the first-start ordering and remembers whether startup has occurred.
+For three development processes on one computer, the [launcher](../tests/cluster/README.md) does the first-start ordering and remembers whether startup has occurred.
 
 ```powershell
 cargo build --locked --release --manifest-path tests/cluster/Cargo.toml
@@ -47,11 +47,11 @@ Create the parent `.local` directory first if needed. The management endpoints i
 
 ## Upgrading from 0.1.0
 
-Version 0.1.1 corrects SQL integer indexing of scalar JSONB values. Its storage format is compatible with the 0.1.0 files. The [upgrade test](api/upgrade.mjs) covers a stopped standalone node and a stopped three-voter cluster. Use a coordinated restart for this update. Mixed-version rolling upgrades have no compatibility guarantee.
+Version 0.1.1 corrects SQL integer indexing of scalar JSONB values. Its storage format is compatible with the 0.1.0 files. The [upgrade test](../api/upgrade.mjs) covers a stopped standalone node and a stopped three-voter cluster. Use a coordinated restart for this update. Mixed-version rolling upgrades have no compatibility guarantee.
 
 1. Stop application writes and scheduled queries. Take a [verified backup](#backup-and-restore) and keep the original configuration files and credentials in a protected location.
 2. Stop all nodes. Extract the new release into a separate directory. Keep the existing data and configuration directories in place. If the original database lives inside the old release folder, keep that folder.
-3. [Regroup any old flat configuration](CONFIGURATION.md#upgrading-an-existing-node) before starting the new version. Check the new executable with `monsterdb --version`. Run `monsterdb validate --config <existing-node.yaml>` on each host. Check the absolute configuration paths and stored node IDs.
+3. [Regroup any old flat configuration](configuration.md#upgrading-an-existing-node) before starting the new version. Check the new executable with `monsterdb --version`. Run `monsterdb validate --config <existing-node.yaml>` on each host. Check the absolute configuration paths and stored node IDs.
 4. Start every node with the new executable and its validated YAML configuration. Use `monsterdb serve --config <existing-node.yaml>` without `--bootstrap`. For a launcher lab already using YAML, run the new `mdb-cluster-test.exe up <existing-lab> <new-monsterdb.exe>` with absolute paths.
 5. Confirm the elected leader and ready voter count. Compare table counts, recent measurements and stored projections with the pre-upgrade results. Check `SELECT '42'::jsonb ->> 0 AS result` returns the text 42. Resume applications once checks pass.
 
@@ -63,7 +63,7 @@ Run `monsterdb token` for each service identity. It prints a random token and it
 
 The production template shows node 1. Substitute actual addresses, certificates, token digests and fingerprints before validation. The placeholders fail validation deliberately. On nodes 2 and 3 change `cluster.node_id`, the four listener IPs and the public and peer credential paths. Give every node the same ordered voter list, cluster ID, default database, access policy and peer fingerprints. For custom port assignments provide complete `cluster.peers` entries for those IDs. Each entry has `http`, `postgres`, `raft` and `admin` socket addresses. Each initial node's `raft` address must agree with its position in `cluster.voters`.
 
-See the [secure YAML configuration](examples/production.yaml) and [configuration reference](CONFIGURATION.md).
+See the [secure YAML configuration](../examples/production.yaml) and [configuration reference](configuration.md).
 
 `validate` checks local configuration, key loading and local peer identity before the node binds any listeners. Confirm remote reachability and trust by starting the cluster, checking voter progress and testing real client connections. Administrative identities, transport and secrets live in the local configuration. To change them, coordinate the policy across hosts and restart one voter at a time, waiting for quorum and catch-up before proceeding.
 
@@ -81,19 +81,19 @@ Every non-administrator needs an explicit database list. Use a PostgreSQL accoun
 
 ## Routing and diagnostics
 
-[examples/haproxy.cfg](examples/haproxy.cfg) is a working TCP passthrough configuration for the default three-node lab. It exposes management on `127.0.0.1:28083`, PostgreSQL on `127.0.0.1:28081` and time-series HTTP on `127.0.0.1:28080`. Use `haproxy -c -f examples/haproxy.cfg` before starting it on the lab host. [HAProxy's configuration manual](https://docs.haproxy.org/3.2/configuration.html) describes health checks and TLS options. For secure nodes, use private backend addresses and configure the checks themselves to use TLS with CA and service-name verification. Use redundant routing infrastructure if the entry point itself must tolerate failure.
+[examples/haproxy.cfg](../examples/haproxy.cfg) is a working TCP passthrough configuration for the default three-node lab. It exposes management on `127.0.0.1:28083`, PostgreSQL on `127.0.0.1:28081` and time-series HTTP on `127.0.0.1:28080`. Use `haproxy -c -f examples/haproxy.cfg` before starting it on the lab host. [HAProxy's configuration manual](https://docs.haproxy.org/3.2/configuration.html) describes health checks and TLS options. For secure nodes, use private backend addresses and configure the checks themselves to use TLS with CA and service-name verification. Use redundant routing infrastructure if the entry point itself must tolerate failure.
 
 | Management path | Use |
 |---|---|
 | `GET /health/leader` | Empty HTTP 200 after leadership and a quorum read barrier. Other nodes return 503. |
 | `GET /health/ready` | Empty HTTP 200 when a voter can obtain a current read position and apply it locally. Otherwise 503. |
 | `GET /cluster/status` | Local identity, role, term, leader, membership and log, apply, checkpoint and transfer progress. A fast diagnostics snapshot can be stale during partitions. |
-| `POST /graphql` | [Management contract](MANAGEMENT.md) with cluster diagnostics, schema, settings, query execution and paging |
+| `POST /graphql` | [Management contract](management.md) with cluster diagnostics, schema, settings, query execution and paging |
 | `GET /ui/` | Embedded browser application |
 | `POST /cluster/membership` | Explicit membership operations by a cluster administrator |
 | `POST /cluster/backup` | Binary backup stream by a cluster administrator |
 
-The two content-free health probes, HTTP `/ping` and console assets are public on their respective listeners. The load balancer checks the management port independently for every backend. An isolated leader fails its quorum check. Existing sessions can be closed during failover. Reconnect using the stable address, re-establish session settings and resolve ambiguous outcomes before retrying. Never transparently replay a SQL transaction after a lost commit response. The [compatibility guide](COMPATIBILITY.md) describes idempotent request handling.
+The two content-free health probes, HTTP `/ping` and console assets are public on their respective listeners. The load balancer checks the management port independently for every backend. An isolated leader fails its quorum check. Existing sessions can be closed during failover. Reconnect using the stable address, re-establish session settings and resolve ambiguous outcomes before retrying. Never transparently replay a SQL transaction after a lost commit response. The [compatibility guide](compatibility.md) describes idempotent request handling.
 
 Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including catalog and settings changes. Explicit filters at `warn` or above can suppress these events. Capture the process output, restrict access to logs and monitor available disk, pending data, log flush latency, progress gaps and quorum. The dashboard reads recent per-process metrics. Export externally for a longer audit history. Use the same binary version across voters. Test upgrades and restores on isolated copies before changing production storage.
 

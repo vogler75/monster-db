@@ -1,6 +1,6 @@
 # Three local MonsterDB nodes
 
-[Project](../../README.md) · [Test cases](../../TESTING.md) · [Architecture](../../ARCHITECTURE.md)
+[Project](../../README.md) · [Test cases](../../docs/testing.md) · [Architecture](../../docs/architecture.md)
 
 This independent Rust client generates three isolated configurations, starts the supplied server binary and verifies its behavior. There is no simulated success mode. Building, unit tests and `init` can run independently of the server.
 
@@ -15,7 +15,7 @@ Open a terminal in the extracted directory. Start a persistent local cluster for
 .\mdb-cluster-test.exe up lab .\monsterdb.exe
 ```
 
-Open [the console on node 1](http://127.0.0.1:18083/ui/) while `up` is running. Stop with Ctrl+C and run the same `up` command to resume. These local profiles are for trusted loopback testing. Use [the operations guide](../../OPERATIONS.md) for a secure deployment.
+Open [the console on node 1](http://127.0.0.1:18083/ui/) while `up` is running. Stop with Ctrl+C and run the same `up` command to resume. These local profiles are for trusted loopback testing. Use [the operations guide](../../docs/operations.md) for a secure deployment.
 
 ## Building the harness
 
@@ -68,7 +68,7 @@ cargo run --locked -- check ../../.local/check-b ../../target/debug/monsterdb.ex
 5. Stop both followers. The single remaining node must reject a new measurement with HTTP 503. Success and silence both fail the test. A previously submitted command may still have an unknown outcome.
 6. Stop the last process too. Start all three without bootstrap and recheck the location and measurements. Success returns exit code 0. Failed checks report errors and clean up processes.
 
-**Limits of this test.** Reads go through the current leader. The test checks follower progress, which alone cannot prove synchronization on two physical disks. Use the delayed flush described in the [test plan](../../TESTING.md) to verify that condition.
+**Limits of this test.** Reads go through the current leader. The test checks follower progress, which alone cannot prove synchronization on two physical disks. Use the delayed flush described in the [test plan](../../docs/testing.md) to verify that condition.
 
 ## Server contract
 

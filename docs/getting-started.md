@@ -2,9 +2,9 @@
 
 The x86-64 bundle contains the database, its built-in browser console, the three-node launcher and the Rust source. Extract the ZIP into a writable folder and open PowerShell there. No separate database, web server, Node.js or Rust installation is needed to run the executables.
 
-If you already created data with version 0.1.0, use [the upgrade instructions](OPERATIONS.md#upgrading-from-010) instead of initializing another directory. Version 0.1.1 corrects integer subscripts on scalar JSONB values.
+If you already created data with version 0.1.0, use [the upgrade instructions](operations.md#upgrading-from-010) instead of initializing another directory. Version 0.1.1 corrects integer subscripts on scalar JSONB values.
 
-[Node configuration](CONFIGURATION.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
+[Node configuration](configuration.md) | [Standalone YAML](../examples/standalone.yaml) | [Generated JSON Schema](../schemas/monsterdb-config.schema.json)
 
 ## One node
 
@@ -43,7 +43,7 @@ FROM readings GROUP BY machine ORDER BY machine;
 | M7 | 3 | 22 |
 | M8 | 1 | 30 |
 
-Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GROUP BY machine`. The two averages should match. For relational data, JSONB projections and transactions, connect using a PostgreSQL driver and follow [JSON and SQL](JSON_SQL.md). The web editor runs read-only queries. Catalog changes are available in the table editor.
+Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GROUP BY machine`. The two averages should match. For relational data, JSONB projections and transactions, connect using a PostgreSQL driver and follow [JSON and SQL](json-sql.md). The web editor runs read-only queries. Catalog changes are available in the table editor.
 
 Stop the process with Ctrl+C. To keep the data, restart the same directory without `--bootstrap`.
 
@@ -53,9 +53,9 @@ Stop the process with Ctrl+C. To keep the data, restart the same directory witho
 
 ## Single-node configuration examples
 
-[Standalone](examples/standalone.yaml) uses the loopback ports above. [Standalone LAN](examples/standalone-lan.yaml) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `security.anonymous_read_access.allowed_cidrs` to the trusted client networks. Clients in those networks can open the dashboard at port 8089 using the server’s private IPv4 address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
+[Standalone](../examples/standalone.yaml) uses the loopback ports above. [Standalone LAN](../examples/standalone-lan.yaml) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `security.anonymous_read_access.allowed_cidrs` to the trusted client networks. Clients in those networks can open the dashboard at port 8089 using the server’s private IPv4 address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
 
-The localhost example allows a separate GraphQL frontend at `http://localhost:5173`. The LAN example demonstrates `["*"]` for a test database. **Any website reachable from a browser with access to that node can read its data.** Replace the wildcard with your trusted origins or `[]` for same-origin only. See [GraphQL CORS](MANAGEMENT.md#graphql-cors).
+The localhost example allows a separate GraphQL frontend at `http://localhost:5173`. The LAN example demonstrates `["*"]` for a test database. **Any website reachable from a browser with access to that node can read its data.** Replace the wildcard with your trusted origins or `[]` for same-origin only. See [GraphQL CORS](management.md#graphql-cors).
 
 For a fresh installation, copy one example into a new directory as `node.yaml`, choose a unique `cluster.cluster_id` and validate the file before starting. Relative `storage.data_dir` paths resolve beside the configuration file. Both examples use the same ports, so run only one at a time.
 
@@ -85,8 +85,8 @@ Open [node 1](http://127.0.0.1:18083/ui/), [node 2](http://127.0.0.1:18093/ui/) 
 .\mdb-cluster-test.exe check lab-check .\monsterdb.exe --prometheus
 ```
 
-The check runs SQL and time-series requests, stops a leader, rejoins it, removes quorum and restarts the cluster. A new check requires a fresh lab name. Local processes on the same host share a failure domain. For a real deployment, place the three voters on independent hosts and configure the [secure profile](OPERATIONS.md) before opening network access.
+The check runs SQL and time-series requests, stops a leader, rejoins it, removes quorum and restarts the cluster. A new check requires a fresh lab name. Local processes on the same host share a failure domain. For a real deployment, place the three voters on independent hosts and configure the [secure profile](operations.md) before opening network access.
 
 ## Check the download
 
-Compare the ZIP's `Get-FileHash -Algorithm SHA256` value with its accompanying `.sha256` file. The bundle includes `MANIFEST.json` with individual file hashes, `third-party.json` with dependency sources and checksums, and `THIRD-PARTY-NOTICES.txt`. For tested features and limitations see [Compatibility](COMPATIBILITY.md), [Test procedures](TESTING.md) and [Measurements](BENCHMARKS.md).
+Compare the ZIP's `Get-FileHash -Algorithm SHA256` value with its accompanying `.sha256` file. The bundle includes `MANIFEST.json` with individual file hashes, `third-party.json` with dependency sources and checksums, and `THIRD-PARTY-NOTICES.txt`. For tested features and limitations see [Compatibility](compatibility.md), [Test procedures](testing.md) and [Measurements](benchmarks.md).

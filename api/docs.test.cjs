@@ -6,8 +6,14 @@ const root = path.resolve(__dirname, "..")
 const load = (name) => fs.readFileSync(path.resolve(root, name), "utf8")
 
 test("local links, heading anchors and fenced examples in the English guides", () => {
-  const files = [...fs.readdirSync(root).filter((name) => name.endsWith(".md")), "tests/cluster/README.md"]
-  assert(files.includes("ARCHITECTURE.md") && files.includes("JSON_SQL.md"))
+  const guides = (dir) =>
+    fs
+      .readdirSync(path.join(root, dir))
+      .filter((name) => name.endsWith(".md"))
+      .map((name) => path.posix.join(dir, name))
+  assert.deepEqual(guides("."), ["AGENTS.md", "README.md"], "Keep other documents in docs or plans")
+  const files = [...guides("."), ...guides("docs"), ...guides("plans"), "tests/cluster/README.md"]
+  assert(files.includes("docs/architecture.md") && files.includes("docs/json-sql.md"))
   for (const name of files) {
     const text = load(name)
     assert.equal((text.match(/^\x60\x60\x60/gm) ?? []).length % 2, 0, name)
@@ -30,5 +36,5 @@ test("local links, heading anchors and fenced examples in the English guides", (
     }
     for (const [, body] of text.matchAll(/^\x60{3}json\r?\n([\s\S]*?)^\x60{3}/gm)) JSON.parse(body)
   }
-  assert.equal((load("JSON_SQL.md").match(/^\x60{3}sql$/gm) ?? []).length, 6)
+  assert.equal((load("docs/json-sql.md").match(/^\x60{3}sql$/gm) ?? []).length, 6)
 })

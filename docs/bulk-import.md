@@ -1,6 +1,6 @@
 # Native Parquet import
 
-Use the [loader](scripts/import_parquet.py) for historical time-series data. Each POST is one independently committed, immutable segment. The leader replicates the bytes through Raft. Each node stores its own checksummed copy. The source files can go offline after verification.
+Use the [loader](../scripts/import_parquet.py) for historical time-series data. Each POST is one independently committed, immutable segment. The leader replicates the bytes through Raft. Each node stores its own checksummed copy. The source files can go offline after verification.
 
 ## Existing table
 
@@ -96,7 +96,7 @@ The loader reports resolved duplicates before upload. `--limit` counts input row
 
 - The server accepts unsorted rows, 1–600,000 per file, up to 8 MiB per request, 128 MiB of uncompressed row groups and a 96 MiB key budget. Each encoded key is limited to 16 KiB.
 - Point identity uses the time and all present tags. Null tags are absent. Empty tag strings fail. The server rejects duplicate keys in a submitted Parquet payload, even across row groups.
-- Supply the loader with time-ordered files and compatible source types. It sorts each batch and carries its final timestamp across batch and file boundaries. Use `--duplicate-tag seq` to generate a text tag numbered from 1 per matching time and remaining tags in input order. See [both SCADA layouts](SCADA.md#generic-native-import).
+- Supply the loader with time-ordered files and compatible source types. It sorts each batch and carries its final timestamp across batch and file boundaries. Use `--duplicate-tag seq` to generate a text tag numbered from 1 per matching time and remaining tags in input order. See [both SCADA layouts](scada-import.md#generic-native-import).
 - The loader defaults to 50,000 input rows and splits oversized payloads only between timestamps, targeting at most 7 MiB compressed. A timestamp group exceeding `--batch-rows` requires a larger batch. A group that cannot fit a request must be reduced or repartitioned into separate tables. Choose a row limit ending at a complete timestamp if you plan to append later.
 
 ## Verification
@@ -111,4 +111,4 @@ python -m pip install PyYAML
 python scripts/limited.py 1280 test_bulk_server.py
 ```
 
-On Windows add `--before .local/bulk-before.exe` to the last command with a saved pre-change executable to reproduce the [comparison](BENCHMARKS.md#native-parquet-import). It also checks that the current server can reopen the old segments without migration. The [TLS suite](api/secure.mjs) exercises permission checks separately.
+On Windows add `--before .local/bulk-before.exe` to the last command with a saved pre-change executable to reproduce the [comparison](benchmarks.md#native-parquet-import). It also checks that the current server can reopen the old segments without migration. The [TLS suite](../api/secure.mjs) exercises permission checks separately.

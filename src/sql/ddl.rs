@@ -374,7 +374,7 @@ mod tests {
     use super::*;
     #[test]
     fn schema_from_manual() {
-        let text = include_str!("../../JSON_SQL.md")
+        let text = include_str!("../../docs/json-sql.md")
             .split("\u{60}\u{60}\u{60}sql\n")
             .nth(1)
             .unwrap()

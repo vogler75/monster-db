@@ -1,6 +1,6 @@
 # MonsterDB design and acceptance criteria
 
-[Project overview](README.md) · [Architecture](ARCHITECTURE.md) · [Compatibility](COMPATIBILITY.md)
+[Project overview](../README.md) · [Architecture](../docs/architecture.md) · [Compatibility](../docs/compatibility.md)
 
 ## Requirements
 
@@ -15,7 +15,7 @@
 | Grafana | Prioritize the InfluxDB 1.8 query interface with InfluxQL. Existing Grafana dashboards should work without a custom plugin. Use real dashboards to define the exact scope. |
 | Management API | Use GraphQL as the common interface for node status, cluster overview, configuration, table management and queries. |
 | Web dashboard | Monitor MonsterDB, edit settings, create tables and run queries in the browser. The UI uses the same API as external management tools. |
-| SQL access | Common PostgreSQL clients should connect and query through their standard drivers. Define the scope through [client tests](TESTING.md#postgresql-clients). Full PostgreSQL compatibility is outside the scope. |
+| SQL access | Common PostgreSQL clients should connect and query through their standard drivers. Define the scope through [client tests](../docs/testing.md#postgresql-clients). Full PostgreSQL compatibility is outside the scope. |
 | Additional interfaces | Keep the model open to other time-series interfaces. Prometheus and PromQL are candidates for an extension. |
 | Storage | Store durable table data as compressed Apache Parquet from the first file. A durable, temporary write log and metadata complement the table files. |
 | Compression | High lossless compression is a primary design goal. Evaluate disk space, write throughput and query latency together. |
@@ -37,7 +37,7 @@ Two logically separate tables share a machine identifier.
 
 A SQL query can join measurements to a machine's current location. InfluxQL sees the same points as a measurement with one tag and two fields. The Prometheus interface exposes the two numeric fields as separate metrics with the same machine identifier.
 
-The [InfluxDB 1.8 and Grafana mapping](ARCHITECTURE.md#influxdb-18-and-grafana) shows the same data in Line Protocol and as a table row, the expected editor lists and a query that draws one curve per machine.
+The [InfluxDB 1.8 and Grafana mapping](../docs/architecture.md#influxdb-18-and-grafana) shows the same data in Line Protocol and as a table row, the expected editor lists and a query that draws one curve per machine.
 
 When a machine moves, a regular join also returns its current location for historical readings. To report its location at the time of each measurement, retain location history and look up the latest applicable entry. A temporal join like QuestDB's is a possible extension.
 
@@ -88,9 +88,9 @@ Full replication assumes that the entire dataset fits on one node. Distributing 
 
 - A point is unique by measurement, complete tag set and UTC nanosecond time. Omitting a field preserves its previous value. Later assignments in a batch win. Use a stable `Idempotency-Key` for retries inside the 24-hour window.
 - Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series inserts and DDL use autocommit. A transaction can join a stable snapshot of both kinds of tables. Concurrent changes to the same key can return `40001`.
-- Primary keys, time partitions, time buckets and series ranges provide automatic [access paths](ARCHITECTURE.md#index-strategy). Declare stored typed projections for frequently used JSON paths.
+- Primary keys, time partitions, time buckets and series ranges provide automatic [access paths](../docs/architecture.md#index-strategy). Declare stored typed projections for frequently used JSON paths.
 - Each voter must fit the whole dataset. Sharding, cross-cluster synchronization, automatic age-based retention, arbitrary secondary indexes and full PostgreSQL or PromQL emulation are outside this version.
-- [Client coverage](COMPATIBILITY.md) specifies tested drivers and dashboards. The [benchmark results](BENCHMARKS.md) describe generated workloads on one machine. Choose deployment targets for capacity, retention and downtime against representative traffic.
+- [Client coverage](../docs/compatibility.md) specifies tested drivers and dashboards. The [benchmark results](../docs/benchmarks.md) describe generated workloads on one machine. Choose deployment targets for capacity, retention and downtime against representative traffic.
 
 ## Acceptance criteria
 

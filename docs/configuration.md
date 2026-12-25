@@ -17,17 +17,17 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | Root | `profile` selects the deployment mode. `database` names the initial database. |
 | `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters` and optional `peers` keyed by integer IDs. |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
-| `storage` | `data_dir` and optional [checkpoint, retention, snapshot and scrub settings](OPERATIONS.md). |
+| `storage` | `data_dir` and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
 | `security` | Optional `accounts`, `tls`, `anonymous_read_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
-| `graphql` | [Browser origins](MANAGEMENT.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
+| `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
 
 Use separate data directories for each process. Relative paths, including TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
 
 ## Examples
 
-- [Standalone](examples/standalone.yaml) uses loopback. [LAN test](examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
-- [Local cluster](examples/cluster.yaml) shows node 1. The [launcher](tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
-- [Secure cluster](examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](OPERATIONS.md) for credential provisioning.
+- [Standalone](../examples/standalone.yaml) uses loopback. [LAN test](../examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
+- [Local cluster](../examples/cluster.yaml) shows node 1. The [launcher](../tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
+- [Secure cluster](../examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](operations.md) for credential provisioning.
 
 ## Passwordless LAN reads
 
@@ -46,7 +46,7 @@ The list is required and cannot be empty. Clients can connect to any private IPv
 
 ## Editor validation
 
-The examples point YAML Language Server to the [generated schema](schemas/monsterdb-config.schema.json). Adjust the relative path after copying an example. The [Rust file types](src/config/file.rs) define the schema. Regenerate it from the repository root with a UTF-8 shell after changing settings.
+The examples point YAML Language Server to the [generated schema](../schemas/monsterdb-config.schema.json). Adjust the relative path after copying an example. The [Rust file types](../src/config/file.rs) define the schema. Regenerate it from the repository root with a UTF-8 shell after changing settings.
 
 ```sh
 cargo run --locked --bin monsterdb -- config schema > schemas/monsterdb-config.schema.json
@@ -67,4 +67,4 @@ Run `npm test` in `api` for example checks and `npm run test:release` with `MONS
 
 1. Save the original configuration and back up the data. Use the table above to regroup the original values in a new YAML file beside the old file. Keep the existing identity, profile, database, voter order, listener addresses, storage directory and credentials. Renaming a JSON file fails.
 2. Update service arguments and scripts to use the new path. For a launcher lab, rewrite the plan as a block-style `cluster.yaml` with the original `cluster_id` and `base_port`, and regroup each node file. Preserve first-start markers and data directories.
-3. Validate every YAML file with the new executable. Follow the [coordinated upgrade procedure](OPERATIONS.md). Start existing nodes without `--bootstrap`. Verify membership, data and client access before resuming writes.
+3. Validate every YAML file with the new executable. Follow the [coordinated upgrade procedure](operations.md). Start existing nodes without `--bootstrap`. Verify membership, data and client access before resuming writes.

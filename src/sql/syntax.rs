@@ -385,7 +385,7 @@ mod tests {
     use super::*;
     #[test]
     fn parse_examples() {
-        for block in include_str!("../../JSON_SQL.md")
+        for block in include_str!("../../docs/json-sql.md")
             .split("\u{60}\u{60}\u{60}sql\n")
             .skip(1)
         {

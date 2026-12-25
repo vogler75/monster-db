@@ -154,7 +154,10 @@ function copyProject(stage) {
     assert(lstatSync(src).isFile(), from)
     // The standalone archive has no sibling broker repositories.
     if (from.endsWith(".md")) {
-      const doc = text(src).replace(/\[([^\]]+)\]\(\.\.\/(?:edge|main)\/[^)]+\)/g, "$1 (workspace reference)")
+      const doc = text(src).replace(
+        /\[([^\]]+)\]\((?:\.\.\/)+(?:edge|main)\/[^)]+\)/g,
+        "$1 (workspace reference)"
+      )
       append(stage, to, doc)
     } else {
       const dest = join(stage, to)
@@ -166,18 +169,6 @@ function copyProject(stage) {
   copy("tests/cluster/target/release/mdb-cluster-test" + exe, "mdb-cluster-test" + exe)
   for (const path of [
     "README.md",
-    "docs/monsterdb.svg",
-    "INGESTION.md",
-    "BULK_IMPORT.md",
-    "START-HERE.md",
-    "OPERATIONS.md",
-    "ARCHITECTURE.md",
-    "BENCHMARKS.md",
-    "COMPATIBILITY.md",
-    "JSON_SQL.md",
-    "MANAGEMENT.md",
-    "SOURCES.md",
-    "TESTING.md",
     "Cargo.toml",
     "Cargo.lock",
     ".gitignore",
@@ -201,11 +192,13 @@ function copyProject(stage) {
     "examples/cluster.yaml",
     "examples/production.yaml",
     "schemas/monsterdb-config.schema.json",
-    "CONFIGURATION.md",
     "examples/parquet_bench.rs",
     "tests/grafana/machines.json",
   ])
     copy(path)
+  for (const dir of ["docs", "plans"]) {
+    for (const rel of listFiles(join(root, dir))) copy(dir + "/" + rel)
+  }
   for (const dir of [
     "src",
     "ui",

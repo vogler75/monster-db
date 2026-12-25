@@ -79,7 +79,7 @@ async function postgres(node) {
       }
       return actual.rows
     }
-    const doc = await readFile(join(root, "JSON_SQL.md"), "utf8")
+    const doc = await readFile(join(root, "docs/json-sql.md"), "utf8")
     const blocks = [...doc.matchAll(/\x60{3}sql\r?\n([\s\S]*?)\x60{3}/g)].map((m) => m[1].trim())
     assert.equal(blocks.length, 6)
     for (const stmt of blocks[0].split(";").filter((t) => t.trim())) await compare(stmt)

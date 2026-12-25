@@ -1,8 +1,8 @@
 # JSON and the MonsterDB SQL dialect
 
-[Requirements](README.md) · [Data model](ARCHITECTURE.md) · [Acceptance tests](TESTING.md#json-and-sql) · [GraphQL](MANAGEMENT.md)
+[Requirements](../README.md) · [Data model](architecture.md) · [Acceptance tests](testing.md#json-and-sql) · [GraphQL](management.md)
 
-MonsterDB implements a PostgreSQL-oriented [SQL subset](COMPATIBILITY.md). The short forms `->` and `->>` support direct document access. SQL/JSON functions such as `JSON_VALUE` extract typed measurements. Frequently queried paths can be stored in dedicated columns alongside the document.
+MonsterDB implements a PostgreSQL-oriented [SQL subset](compatibility.md). The short forms `->` and `->>` support direct document access. SQL/JSON functions such as `JSON_VALUE` extract typed measurements. Frequently queried paths can be stored in dedicated columns alongside the document.
 
 ## One document, two kinds of query
 
@@ -62,9 +62,9 @@ ORDER BY 1, 2;
 | 00:00 | M8 | 30 | 1 |
 | 00:01 | M7 | 24 | 1 |
 
-The query plan only needs `recorded_at`, `machine` and `temp_c`. The Parquet reader skips the document column. [The benchmark](BENCHMARKS.md) records the projection, bytes requested and execution time. The SQL result includes populated windows only. An InfluxQL query with `fill(null)` fills missing windows.
+The query plan only needs `recorded_at`, `machine` and `temp_c`. The Parquet reader skips the document column. [The benchmark](benchmarks.md) records the projection, bytes requested and execution time. The SQL result includes populated windows only. An InfluxQL query with `fill(null)` fills missing windows.
 
-In the [Influx view](ARCHITECTURE.md#existing-sql-tables-as-influx-views), `recorded_at` supplies time, `machine` becomes a tag and `temp_c` becomes the `temperature` field. The primary key guarantees a unique mapping. Grafana can use its existing InfluxDB data source. Prometheus can use the same numeric projection. Whole documents are excluded from tags and Prometheus labels.
+In the [Influx view](architecture.md#existing-sql-tables-as-influx-views), `recorded_at` supplies time, `machine` becomes a tag and `temp_c` becomes the `temperature` field. The primary key guarantees a unique mapping. Grafana can use its existing InfluxDB data source. Prometheus can use the same numeric projection. Whole documents are excluded from tags and Prometheus labels.
 
 ## SQL contract
 
@@ -77,7 +77,7 @@ In the [Influx view](ARCHITECTURE.md#existing-sql-tables-as-influx-views), `reco
 
 Both types accept objects, arrays, numbers, strings, booleans and the JSON literal `null`. Storage must never silently round large integers or exact decimals through floating-point conversions. If a number cannot be represented exactly in the chosen format, fail the conversion. `JSON` retains the original spelling of each number. Converting a measurement to `DOUBLE PRECISION` is an explicit choice. Use `BIGINT` for counters or `DECIMAL` for exact quantities.
 
-Reject invalid JSON, invalid UTF-8 and invalid numbers such as unquoted `NaN` before publishing a write. Each document is limited to 1 MiB, depth 64 and 131,072 values. The [parser](src/document.rs) checks limits while reading and normalizing the input. For `JSONB` also reject invalid Unicode surrogate pairs and `\u0000`. Preserve duplicate keys in `JSON` text and extract the last match. [PostgreSQL's description of JSON types](https://www.postgresql.org/docs/current/datatype-json.html) is the user-facing reference.
+Reject invalid JSON, invalid UTF-8 and invalid numbers such as unquoted `NaN` before publishing a write. Each document is limited to 1 MiB, depth 64 and 131,072 values. The [parser](../src/document.rs) checks limits while reading and normalizing the input. For `JSONB` also reject invalid Unicode surrogate pairs and `\u0000`. Preserve duplicate keys in `JSON` text and extract the last match. [PostgreSQL's description of JSON types](https://www.postgresql.org/docs/current/datatype-json.html) is the user-facing reference.
 
 ### Expressions
 
@@ -93,7 +93,7 @@ Reject invalid JSON, invalid UTF-8 and invalid numbers such as unquoted `NaN` be
 | Extract a typed measurement | `JSON_VALUE(payload, '$.data.temperature' RETURNING DOUBLE PRECISION NULL ON EMPTY NULL ON ERROR)` | Number or SQL NULL |
 | Convert strictly | `(payload->>'rpm')::bigint` | Invalid numbers raise an error. Missing values remain SQL NULL. |
 
-PostgreSQL treats a scalar `JSONB` value as a single element for integer subscripts. Both `'42'::jsonb -> 0` and `'42'::jsonb -> -1` return the JSONB number 42. A quoted key, a path through that scalar or an index on a scalar of type `JSON` yields SQL NULL. An integer subscript on an object never searches for the corresponding string key. The [document comparison](api/documents.mjs) checks these distinctions against PostgreSQL on generated data.
+PostgreSQL treats a scalar `JSONB` value as a single element for integer subscripts. Both `'42'::jsonb -> 0` and `'42'::jsonb -> -1` return the JSONB number 42. A quoted key, a path through that scalar or an index on a scalar of type `JSON` yields SQL NULL. An integer subscript on an object never searches for the corresponding string key. The [document comparison](../api/documents.mjs) checks these distinctions against PostgreSQL on generated data.
 
 The initial SQL/JSON path subset includes the root, named and quoted object keys and fixed array indexes. A key named `a.b` is a single key when accessed through `payload->>'a.b'`. A dot in a key must never be treated automatically as a separator. Parenthesize extraction before `::`. Compare, aggregate, sort, group and join on extracted SQL types. Text and numeric ordering can differ.
 
@@ -149,15 +149,15 @@ When a time-series point is sent again, a supplied JSON field replaces the previ
 ## Storage and query planning
 
 1. **Write path.** The serving node validates input, normalizes `JSONB` and evaluates the declared projection before replication. The replicated command contains the document and its derived values as one atomic change. The schema identity includes the source column ID, path, target type and error policies. Allow only deterministic expressions over the current row.
-2. **Buffer and Parquet.** The [columnar writer](src/columnar.rs) uses [Arrow `arrow.json`](https://arrow.apache.org/docs/format/CanonicalExtensions.html) with UTF-8 and [Parquet's logical JSON type](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#json) over `BYTE_ARRAY`. `JSONB` uses deterministically serialized normalized JSON. Preserve the distinction between the SQL types in the catalog and file metadata. The PostgreSQL binary representation belongs to the wire protocol. Verify the actual Parquet footer annotation with an independent reader.
+2. **Buffer and Parquet.** The [columnar writer](../src/columnar.rs) uses [Arrow `arrow.json`](https://arrow.apache.org/docs/format/CanonicalExtensions.html) with UTF-8 and [Parquet's logical JSON type](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#json) over `BYTE_ARRAY`. `JSONB` uses deterministically serialized normalized JSON. Preserve the distinction between the SQL types in the catalog and file metadata. The PostgreSQL binary representation belongs to the wire protocol. Verify the actual Parquet footer annotation with an independent reader.
 3. **Selective reads.** Filter time, machine and stored scalar values first. Evaluate several paths of a row in one parse where possible. Resolve versions before excluding rows based on mutable document contents. Statistics for an entire JSON text cannot establish the numeric range of a subfield.
 4. **Indexes and compression.** Keep primary keys and series indexes scalar. Use a stored column first for frequently filtered JSON values. Add a secondary index when measurement supports it. Include extra bytes and write costs in the benchmark. New document keys create no automatic indexes.
 5. **Schema evolution.** `ALTER TABLE … ADD COLUMN` computes the projection on existing data as one atomic backfill before publishing the new schema. The change must fit the 16 MiB replicated command limit. For a larger migration, create a new table and populate it in batches. Concurrent readers with a pinned snapshot retain the previous schema.
 
 ## Coverage and limits
 
-1. The [data suite](api/data.mjs) tests round trips, parameter types, path operators, existence, containment, `JSON_VALUE` and stored measurements through SQL and InfluxQL.
-2. The [expression layer](src/sql/json.rs) also handles the `LATERAL` array expansion shown above, targeted changes with `jsonb_set` and simple `JSON_QUERY` and `JSON_EXISTS` paths. Compare with [PostgreSQL JSON functions](https://www.postgresql.org/docs/current/functions-json.html) and [generated columns](https://www.postgresql.org/docs/current/ddl-generated-columns.html).
+1. The [data suite](../api/data.mjs) tests round trips, parameter types, path operators, existence, containment, `JSON_VALUE` and stored measurements through SQL and InfluxQL.
+2. The [expression layer](../src/sql/json.rs) also handles the `LATERAL` array expansion shown above, targeted changes with `jsonb_set` and simple `JSON_QUERY` and `JSON_EXISTS` paths. Compare with [PostgreSQL JSON functions](https://www.postgresql.org/docs/current/functions-json.html) and [generated columns](https://www.postgresql.org/docs/current/ddl-generated-columns.html).
 3. Full JSONPath, `JSON_TABLE`, a general document index and Parquet `VARIANT` remain options after benchmarking. Typical Grafana queries should work without them.
 
-**Reference check.** The original examples ran against PostgreSQL 19.0 in [PGlite](https://pglite.dev/docs/). The [reference suite](api/reference.mjs) now runs the six SQL blocks against MonsterDB and PostgreSQL 17.12. Rust tests check the physical Parquet annotations separately.
+**Reference check.** The original examples ran against PostgreSQL 19.0 in [PGlite](https://pglite.dev/docs/). The [reference suite](../api/reference.mjs) now runs the six SQL blocks against MonsterDB and PostgreSQL 17.12. Rust tests check the physical Parquet annotations separately.
