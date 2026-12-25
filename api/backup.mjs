@@ -1,3 +1,4 @@
+import { nodeYaml } from "./node-config.mjs"
 // Online backup and isolated restore, with source traffic kept separate.
 import assert from "node:assert/strict"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
@@ -41,11 +42,11 @@ await testLab(async (source, leader) => {
     try {
       const primary = target.nodes[0]
       await mkdir(primary.dir, { recursive: true })
-      const config = join(primary.dir, "node.json")
+      const config = join(primary.dir, "node.yaml")
       const restore = () => cli("restore", "--config", config, "--backup", backup)
-      await writeFile(config, JSON.stringify({ ...primary.config, cluster_id: leader.config.cluster_id }))
+      await writeFile(config, nodeYaml({ ...primary.config, cluster_id: leader.config.cluster_id }))
       await assert.rejects(restore(), /isolated cluster ID/)
-      await writeFile(config, JSON.stringify(primary.config))
+      await writeFile(config, nodeYaml(primary.config))
       await restore()
       await assert.rejects(restore(), /new data directory/)
       // No new --bootstrap here. Only node 1 has the restored files. Empty

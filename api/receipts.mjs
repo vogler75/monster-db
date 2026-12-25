@@ -1,3 +1,4 @@
+import { nodeYaml } from "./node-config.mjs"
 // Retain a large enough ID history to require Parquet retry files, then
 // transfer it to a new voter, restart and restore into a different cluster.
 import assert from "node:assert/strict"
@@ -91,8 +92,8 @@ await testLab(
     try {
       const single = target.nodes[0]
       await mkdir(single.dir, { recursive: true })
-      const path = join(single.dir, "node.json")
-      await writeFile(path, JSON.stringify(single.config))
+      const path = join(single.dir, "node.yaml")
+      await writeFile(path, nodeYaml(single.config))
       await promisify(execFile)(binary, ["restore", "--backup", backupPath, "--config", path], {
         windowsHide: true,
         timeout: 60000,

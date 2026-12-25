@@ -27,7 +27,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked -- init ../../.local/lab-a
 ```
 
-`init` creates one new lab. Existing directories are never overwritten. The lab contains `cluster.json` and a `node.json` and `data/` directory for each node. Startup creates a `server.log` per node and a lab-wide startup lock and first-start marker. Runtime data lives outside the source tree and is ignored by Git.
+`init` creates one new lab. Existing directories are never overwritten. The lab contains `cluster.yaml` and a `node.yaml` and `data/` directory for each node. Startup creates a `server.log` per node and a lab-wide startup lock and first-start marker. Runtime data lives outside the source tree and is ignored by Git.
 
 | Process | Influx and Prometheus HTTP | PostgreSQL | Raft | Management |
 |---|---:|---:|---:|---:|
@@ -72,9 +72,9 @@ cargo run --locked -- check ../../.local/check-b ../../target/debug/monsterdb.ex
 
 ## Server contract
 
-The runner switches each process to its own node directory and invokes the binary with `serve --config node.json`. Only node 1 gets `--bootstrap` during initial setup. Nodes 2 and 3 start first and wait for shared initialization. Restarts must reuse identity, membership and log files.
+The runner switches each process to its own node directory and invokes the binary with `serve --config node.yaml`. Only node 1 gets `--bootstrap` during initial setup. Nodes 2 and 3 start first and wait for shared initialization. Restarts must reuse identity, membership and log files.
 
-`node.json` contains a shared `cluster_id`, numeric `node_id` from 1 to 3, four listener addresses and `voters` as an ordered list of Raft addresses for nodes 1, 2 and 3. `data_dir` is relative to the node directory. The `local-test` profile exposes database `lab` and PostgreSQL user `lab` without TLS or a password on loopback only. A server must never bind this mode to external network interfaces.
+`node.yaml` contains a shared `cluster.cluster_id`, numeric `cluster.node_id` from 1 to 3, four listener addresses and `cluster.voters` as an ordered list of Raft addresses for nodes 1, 2 and 3. `storage.data_dir` is relative to the node directory. The `local-test` profile exposes database `lab` and PostgreSQL user `lab` without TLS or a password on loopback only. A server must never bind this mode to external network interfaces.
 
 The management port on each node returns HTTP 200 and JSON for `GET /cluster/status`. Here is a sample from node 2 after the first election with example progress values and cluster ID.
 

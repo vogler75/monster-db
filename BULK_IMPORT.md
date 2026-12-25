@@ -107,6 +107,7 @@ Build the release server and the cluster harness first. Tests use synthetic data
 cargo build --locked --release --bin monsterdb
 cargo build --locked --manifest-path tests/cluster/Cargo.toml
 python scripts/limited.py 384 test_import_parquet.py
+python -m pip install PyYAML
 python scripts/limited.py 1280 test_bulk_server.py
 ```
 

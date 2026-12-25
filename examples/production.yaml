@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Node 1 of 3. Replace all example addresses, credentials and fingerprints before validation.
+profile: secure
+database: lab
+cluster:
+  cluster_id: replace-with-unique-cluster-id
+  node_id: 1
+  voters:
+    - 192.0.2.11:8088
+    - 192.0.2.12:8088
+    - 192.0.2.13:8088
+network:
+  http: 192.0.2.11:8086
+  postgres: 192.0.2.11:8087
+  raft: 192.0.2.11:8088
+  admin: 192.0.2.11:8089
+storage:
+  data_dir: data
+security:
+  accounts:
+    - id: operator
+      role: admin
+      token_hash: <operator-hex>
+    - id: ingest
+      role: writer
+      databases:
+        - lab
+      token_hash: <ingest-hex>
+    - id: grafana
+      role: reader
+      databases:
+        - lab
+      token_hash: <grafana-hex>
+    - id: observer
+      role: monitor
+      databases:
+        - lab
+      token_hash: <observer-hex>
+  tls:
+    certificate: pki/public1.pem
+    private_key: pki/public1.key
+    ca: pki/public-ca.pem
+    peer_certificate: pki/peer1.pem
+    peer_key: pki/peer1.key
+    peer_ca: pki/peer-ca.pem
+    peer_fingerprints:
+      1: <peer-1-hex>
+      2: <peer-2-hex>
+      3: <peer-3-hex>

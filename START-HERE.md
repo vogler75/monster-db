@@ -4,13 +4,15 @@ The x86-64 bundle contains the database, its built-in browser console, the three
 
 If you already created data with version 0.1.0, use [the upgrade instructions](OPERATIONS.md#upgrading-from-010) instead of initializing another directory. Version 0.1.1 corrects integer subscripts on scalar JSONB values.
 
+[Node configuration](CONFIGURATION.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
+
 ## One node
 
 Create a fresh local database and start it.
 
 ```powershell
 .\monsterdb.exe init --dir monsterdb-local
-.\monsterdb.exe serve --config .\monsterdb-local\node.json --bootstrap
+.\monsterdb.exe serve --config .\monsterdb-local\node.yaml --bootstrap
 ```
 
 Open [the console](http://127.0.0.1:8089/ui/). The local configuration accepts connections on loopback without credentials. Use the database and username `lab`. Keep this PowerShell window open while working.
@@ -46,23 +48,23 @@ Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GR
 Stop the process with Ctrl+C. To keep the data, restart the same directory without `--bootstrap`.
 
 ```powershell
-.\monsterdb.exe serve --config .\monsterdb-local\node.json
+.\monsterdb.exe serve --config .\monsterdb-local\node.yaml
 ```
 
 ## Single-node configuration examples
 
-[Standalone](examples/standalone.json) uses the loopback ports above. [Standalone LAN](examples/standalone-lan.json) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `lan_reader.address` to the server's private IPv4 address. Clients on that /24 subnet can open the dashboard at port 8089 using that address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
+[Standalone](examples/standalone.yaml) uses the loopback ports above. [Standalone LAN](examples/standalone-lan.yaml) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `security.lan_reader.address` to the server's private IPv4 address. Clients on that /24 subnet can open the dashboard at port 8089 using that address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
 
 The localhost example allows a separate GraphQL frontend at `http://localhost:5173`. The LAN example demonstrates `["*"]` for a test database. **Any website reachable from a browser with access to that node can read its data.** Replace the wildcard with your trusted origins or `[]` for same-origin only. See [GraphQL CORS](MANAGEMENT.md#graphql-cors).
 
-For a fresh installation, copy one example into a new directory as `node.json`, choose a unique `cluster_id` and validate the file before starting. Relative `data_dir` paths resolve beside the configuration file. Both examples use the same ports, so run only one at a time.
+For a fresh installation, copy one example into a new directory as `node.yaml`, choose a unique `cluster.cluster_id` and validate the file before starting. Relative `storage.data_dir` paths resolve beside the configuration file. Both examples use the same ports, so run only one at a time.
 
 ```powershell
 New-Item -ItemType Directory -Path .\my-node -ErrorAction Stop
-Copy-Item .\examples\standalone.json .\my-node\node.json
+Copy-Item .\examples\standalone.yaml .\my-node\node.yaml
 # Edit the copy before the first start.
-.\monsterdb.exe validate --config .\my-node\node.json
-if ($LASTEXITCODE -eq 0) { .\monsterdb.exe serve --config .\my-node\node.json --bootstrap }
+.\monsterdb.exe validate --config .\my-node\node.yaml
+if ($LASTEXITCODE -eq 0) { .\monsterdb.exe serve --config .\my-node\node.yaml --bootstrap }
 ```
 
 For an existing installation, keep its original identity and storage settings. Restart without `--bootstrap`.

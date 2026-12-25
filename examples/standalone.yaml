@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Loopback only. Choose a unique cluster_id before first use.
+profile: standalone
+database: lab
+cluster:
+  cluster_id: example-local
+  node_id: 1
+  voters:
+    - 127.0.0.1:8088
+network:
+  http: 127.0.0.1:8086
+  postgres: 127.0.0.1:8087
+  raft: 127.0.0.1:8088
+  admin: 127.0.0.1:8089
+storage:
+  data_dir: data
+  checkpoint_interval: 2048
+  retained_logs: 512
+  checkpoint_seconds: 30
+  scrub_seconds: 86400
+  snapshot_bytes_per_second: 33554432
+security:
+  test_controls: false
+graphql:
+  allowed_origins:
+    - http://localhost:5173

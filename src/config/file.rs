@@ -1,0 +1,271 @@
+//! Public YAML format. Keep file structure separate from resolved runtime paths.
+use super::*;
+use schemars::JsonSchema;
+
+/// MonsterDB node configuration. Use a single YAML block mapping.
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "MonsterDB node configuration")]
+pub struct NodeFile {
+    /// Deployment and authentication mode. Changing replication mode requires new storage.
+    pub profile: Profile,
+    /// Initial database name and local PostgreSQL username.
+    #[schemars(length(min = 1, max = 255))]
+    pub database: String,
+    /// Stable node identity and ordered initial membership.
+    pub cluster: Cluster,
+    /// Listener addresses, including port numbers.
+    pub network: Network,
+    /// Data directory and persistence policies.
+    pub storage: Storage,
+    /// Authentication, TLS and optional private test network access.
+    #[serde(default)]
+    pub security: Security,
+    /// Cross-origin policy for the management API.
+    #[serde(default)]
+    pub graphql: Graphql,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profile {
+    Standalone,
+    SecureStandalone,
+    LocalTest,
+    LanReadTest,
+    Secure,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    /// Unique deployment identifier. Keep unchanged across restarts.
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._-]+$"))]
+    cluster_id: String,
+    /// One-based node ID. A standalone node always uses 1.
+    #[schemars(range(min = 1))]
+    node_id: u64,
+    /// Raft addresses ordered by node ID. One standalone voter or 3–31 replicated voters.
+    #[schemars(length(min = 1, max = 31))]
+    voters: Vec<SocketAddr>,
+    /// Optional complete endpoint overrides, keyed by numeric node ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    peers: BTreeMap<u64, Peer>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// HTTP time-series API.
+    http: SocketAddr,
+    /// PostgreSQL wire protocol.
+    postgres: SocketAddr,
+    /// Private Raft transport.
+    raft: SocketAddr,
+    /// GraphQL, dashboard and administration.
+    admin: SocketAddr,
+    /// Override the listening IP for client ports only. Raft is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind_address: Option<IpAddr>,
+    /// Concrete IP published for client endpoints in membership records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    advertise_address: Option<IpAddr>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    /// Dedicated node directory, absolute or relative to this YAML file.
+    #[schemars(length(min = 1))]
+    data_dir: PathBuf,
+    /// Applied entries between automatic checkpoints.
+    #[serde(default = "checkpoint_interval")]
+    #[schemars(range(min = 1))]
+    checkpoint_interval: u64,
+    /// Log entries retained after a checkpoint.
+    #[serde(default = "retention")]
+    retained_logs: u64,
+    /// Maximum checkpoint interval in seconds.
+    #[serde(default = "checkpoint_seconds")]
+    #[schemars(range(min = 1, max = 86400))]
+    checkpoint_seconds: u64,
+    /// Combined outgoing snapshot bandwidth in bytes per second.
+    #[serde(default = "snapshot_rate")]
+    #[schemars(range(min = 262144, max = 1073741824))]
+    snapshot_bytes_per_second: u64,
+    /// Interval between segment integrity scans, in seconds.
+    #[serde(default = "scrub_seconds")]
+    #[schemars(range(min = 1, max = 604800))]
+    scrub_seconds: u64,
+}
+
+#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Security {
+    /// Passwordless read access from the configured private IPv4 /24. Test use only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_reader: Option<LanReader>,
+    /// Public and peer TLS files, resolved relative to this YAML file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls: Option<Tls>,
+    /// Access token digests and database grants for secure profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accounts: Vec<Account>,
+    /// Enable fault injection in instrumented test builds only.
+    #[serde(default)]
+    test_controls: bool,
+}
+
+impl NodeFile {
+    pub fn standalone(database: &str, port: u16) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=65532).contains(&port),
+            "base port must leave room for all four listeners"
+        );
+        let p = Peer::from_raft((std::net::Ipv4Addr::LOCALHOST, port + 2).into())?;
+        Ok(Self {
+            profile: Profile::Standalone,
+            database: database.into(),
+            cluster: Cluster {
+                cluster_id: format!("local-{}", uuid::Uuid::new_v4()),
+                node_id: 1,
+                voters: vec![p.raft],
+                peers: BTreeMap::new(),
+            },
+            network: Network {
+                http: p.http,
+                postgres: p.postgres,
+                raft: p.raft,
+                admin: p.admin,
+                bind_address: None,
+                advertise_address: None,
+            },
+            storage: Storage {
+                data_dir: "data".into(),
+                checkpoint_interval: checkpoint_interval(),
+                retained_logs: retention(),
+                checkpoint_seconds: checkpoint_seconds(),
+                snapshot_bytes_per_second: snapshot_rate(),
+                scrub_seconds: scrub_seconds(),
+            },
+            security: Security::default(),
+            graphql: Graphql::default(),
+        })
+    }
+
+    pub fn schema() -> anyhow::Result<String> {
+        Ok(serde_json::to_string_pretty(&schemars::schema_for!(NodeFile))? + "\n")
+    }
+
+    pub fn yaml(&self) -> anyhow::Result<String> {
+        Ok(serde_yaml_ng::to_string(self)?)
+    }
+
+    pub(super) fn read(path: &Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        anyhow::ensure!(
+            matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("yaml" | "yml")
+            ),
+            "expected a .yaml or .yml node configuration"
+        );
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text = text.trim_start_matches('\u{feff}');
+        // YAML parsers also accept JSON. Require a block mapping at the root.
+        let first = text
+            .lines()
+            .map(str::trim_start)
+            .find(|l| !l.is_empty() && !l.starts_with(['#', '%']) && *l != "---")
+            .unwrap_or_default();
+        anyhow::ensure!(
+            !first
+                .trim_start_matches("---")
+                .trim_start()
+                .starts_with(['{', '[']),
+            "expected a YAML block mapping, not a JSON or flow document"
+        );
+        let file: Self = serde_yaml_ng::from_str(text)
+            .with_context(|| format!("invalid YAML in {}", path.display()))?;
+        anyhow::ensure!(
+            !file.storage.data_dir.as_os_str().is_empty(),
+            "storage.data_dir cannot be empty"
+        );
+        Ok(file)
+    }
+}
+
+impl From<NodeFile> for Config {
+    fn from(file: NodeFile) -> Self {
+        let NodeFile {
+            profile,
+            database,
+            cluster,
+            network,
+            storage,
+            security,
+            graphql,
+        } = file;
+        let Cluster {
+            cluster_id,
+            node_id,
+            voters,
+            peers,
+        } = cluster;
+        let Network {
+            http,
+            postgres,
+            raft,
+            admin,
+            bind_address,
+            advertise_address,
+        } = network;
+        let Storage {
+            data_dir,
+            checkpoint_interval,
+            retained_logs,
+            checkpoint_seconds,
+            snapshot_bytes_per_second,
+            scrub_seconds,
+        } = storage;
+        let Security {
+            lan_reader,
+            tls,
+            accounts,
+            test_controls,
+        } = security;
+        Self {
+            profile: match profile {
+                Profile::Standalone => "standalone",
+                Profile::SecureStandalone => "secure-standalone",
+                Profile::LocalTest => "local-test",
+                Profile::LanReadTest => "lan-read-test",
+                Profile::Secure => "secure",
+            }
+            .into(),
+            database,
+            graphql,
+            cluster_id,
+            node_id,
+            voters,
+            peers,
+            http,
+            postgres,
+            raft,
+            admin,
+            bind_address,
+            advertise_address,
+            data_dir,
+            checkpoint_interval,
+            retained_logs,
+            checkpoint_seconds,
+            snapshot_bytes_per_second,
+            scrub_seconds,
+            lan_reader,
+            tls,
+            accounts,
+            test_controls,
+        }
+    }
+}

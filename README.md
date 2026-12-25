@@ -8,6 +8,8 @@ MonsterDB is a Rust database for applications that need both a history of measur
 
 [Quick start](#start-a-local-database) · [Ingestion](INGESTION.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
 
+[Node configuration](CONFIGURATION.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
+
 ## Start a local database
 
 **Version 0.1.1** · Rust 1.95+ · Native compiler toolchain · CMake
@@ -17,7 +19,7 @@ If you have the Windows ZIP, follow the [packaged quick start](START-HERE.md). T
 ```powershell
 cargo build --locked --release
 .\target\release\monsterdb.exe init --dir monsterdb-local
-.\target\release\monsterdb.exe serve --config .\monsterdb-local\node.json --bootstrap
+.\target\release\monsterdb.exe serve --config .\monsterdb-local\node.yaml --bootstrap
 ```
 
 On Linux or macOS, use `./target/release/monsterdb` and forward slashes. Choose an unused directory for `init`. **Use `--bootstrap` only once.** Stop with Ctrl+C and restart with the same `serve` command, omitting `--bootstrap`.

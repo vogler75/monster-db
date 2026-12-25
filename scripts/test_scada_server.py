@@ -53,7 +53,7 @@ def run(binary, archive=None):
                         "--database", "scada"], check=True, creationflags=flags)
         log = base / "server.log"
         with log.open("wb") as stream:
-            proc = subprocess.Popen([binary, "serve", "--config", node / "node.json",
+            proc = subprocess.Popen([binary, "serve", "--config", node / "node.yaml",
                                      "--archive", archive.resolve(), "--bootstrap"],
                                     cwd=node, creationflags=flags, stdout=stream, stderr=stream)
             try:

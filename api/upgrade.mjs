@@ -1,3 +1,4 @@
+import { mkdir, writeFile } from "node:fs/promises"
 // Check a complete stop/start upgrade with an existing on-disk database.
 // Both the old and new binaries run only in fresh lab directories.
 import assert from "node:assert/strict"
@@ -11,7 +12,10 @@ const version = (path) =>
   execFileSync(path, ["--version"], { encoding: "utf8", windowsHide: true }).trim().split(/\s+/).at(-1)
 const before = version(old),
   after = version(binary)
-assert.notEqual(before, after)
+const supportsYaml = /^\s+config\s+/m.test(
+  execFileSync(old, ["--help"], { encoding: "utf8", windowsHide: true })
+)
+assert(before !== after || !supportsYaml, "Select a previous release or a pre-YAML build")
 const source = ' { "x" : null, "x" : 9007199254740993 } '
 const sql = `SELECT id, raw::text AS original, payload->>'x' AS x, projected FROM equipment ORDER BY id`
 const expected = [{ id: 1, original: source, x: "9007199254740993", projected: "9007199254740993" }]
@@ -23,8 +27,19 @@ for (const size of [1, 3]) {
   })
   let ok = false
   try {
-    for (const node of lab.initial.slice(1)) await node.start(false, { executable: old })
-    await lab.initial[0].start(true, { executable: old })
+    // Only the historical executable consumes this fixture. New releases start with fresh YAML.
+    for (const node of [...lab.initial.slice(1), lab.initial[0]]) {
+      const legacy = !supportsYaml
+      if (legacy) {
+        await mkdir(node.dir, { recursive: true })
+        await writeFile(resolve(node.dir, "previous-version.json"), JSON.stringify(node.config))
+      }
+      await node.start(node === lab.initial[0], {
+        executable: old,
+        preserveConfig: legacy,
+        configFile: legacy ? "previous-version.json" : "node.yaml",
+      })
+    }
     const leader = await lab.ready()
     const pg = await leader.pg()
     await pg.query(`CREATE TABLE equipment (
@@ -47,7 +62,7 @@ for (const size of [1, 3]) {
     await leader.lp("readings,machine=M7 temperature=28.0 1735689720")
     await lab.stop()
     for (const iteration of [1, 2]) {
-      await Promise.all(lab.nodes.map((n) => n.start(false, { preserveConfig: true })))
+      await Promise.all(lab.nodes.map((n) => n.start(false)))
       const current = await lab.ready()
       await current.lp("other v=1i", "ns", "lab", "implicit-time")
       if (iteration === 2) await current.lp("readings,machine=M7 temperature=30.0 1735689750")

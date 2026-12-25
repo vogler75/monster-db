@@ -1,3 +1,4 @@
+import { nodeYaml } from "./node-config.mjs"
 // Real loopback processes with independent logs, storage and dynamic ports.
 // Use disposable credentials and fresh storage. Never reuse an existing lab.
 import { spawn } from "node:child_process"
@@ -60,13 +61,16 @@ export class Server {
     this.http = "http://" + config.http
     this.lab = lab
   }
-  async start(bootstrap = false, { preserveConfig = false, executable = binary } = {}) {
+  async start(
+    bootstrap = false,
+    { preserveConfig = false, executable = binary, configFile = "node.yaml" } = {}
+  ) {
     assert(!this.child)
     await mkdir(this.dir, { recursive: true })
-    if (!preserveConfig) await writeFile(join(this.dir, "node.json"), JSON.stringify(this.config, null, 2))
+    if (!preserveConfig) await writeFile(join(this.dir, "node.yaml"), nodeYaml(this.config))
     const log = await open(join(this.dir, "server.log"), "a")
     try {
-      const args = ["serve", "--config", "node.json"]
+      const args = ["serve", "--config", configFile]
       if (bootstrap) args.push("--bootstrap")
       this.child = spawn(executable, args, {
         cwd: this.dir,

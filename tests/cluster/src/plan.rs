@@ -29,6 +29,15 @@ pub struct Node {
 }
 
 impl Node {
+    fn document(&self) -> serde_yaml_ng::Value {
+        serde_yaml_ng::to_value(serde_json::json!({
+            "profile": self.profile, "database": self.database,
+            "network": {"http": self.http, "admin": self.admin, "postgres": self.postgres, "raft": self.raft},
+            "cluster": {"cluster_id": self.cluster_id, "node_id": self.node_id, "voters": self.voters},
+            "storage": {"data_dir": self.data_dir}
+        })).expect("serializable node plan")
+    }
+
     pub fn dir(&self, root: &Path) -> PathBuf {
         root.join(format!("node-{}", self.node_id))
     }
@@ -74,20 +83,24 @@ pub fn init(root: &Path, base_port: u16) -> Result<[Node; 3]> {
         let dir = n.dir(root);
         fs::create_dir(&dir)?;
         fs::create_dir(dir.join("data"))?;
-        fs::write(dir.join("node.json"), serde_json::to_vec_pretty(n)?)?;
+        fs::write(
+            dir.join("node.yaml"),
+            serde_yaml_ng::to_string(&n.document())?,
+        )?;
     }
-    fs::write(root.join("cluster.json"), serde_json::to_vec_pretty(&plan)?)?;
+    fs::write(root.join("cluster.yaml"), serde_yaml_ng::to_string(&plan)?)?;
     Ok(nodes)
 }
 
 pub fn load(root: &Path) -> Result<[Node; 3]> {
-    let plan: Plan = serde_json::from_slice(&fs::read(root.join("cluster.json"))?)?;
+    let plan: Plan = serde_yaml_ng::from_slice(&fs::read(root.join("cluster.yaml"))?)?;
     let nodes = plan.nodes()?;
     for n in &nodes {
         let dir = n.dir(root);
-        let config: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("node.json"))?)?;
+        let config: serde_yaml_ng::Value =
+            serde_yaml_ng::from_slice(&fs::read(dir.join("node.yaml"))?)?;
         ensure!(
-            config == serde_json::to_value(n)?,
+            config == n.document(),
             "unexpected config at {}",
             dir.display()
         );
@@ -132,7 +145,7 @@ mod tests {
         }
         assert!(init(&root, 22000).is_err());
         assert_eq!(load(&root)?, nodes);
-        fs::write(root.join("node-2/node.json"), "{}")?;
+        fs::write(root.join("node-2/node.yaml"), "{}")?;
         assert!(load(&root).is_err());
         Ok(())
     }

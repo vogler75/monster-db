@@ -1,5 +1,8 @@
 use clap::{Parser, Subcommand};
-use monsterdb::{config::Config, server};
+use monsterdb::{
+    config::{Config, NodeFile},
+    server,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -9,8 +12,21 @@ struct Cli {
     command: Action,
 }
 #[derive(Subcommand)]
+enum ConfigCommand {
+    /// Print JSON Schema for editors and validation of YAML node files.
+    Schema,
+    /// Print a fresh, ready-to-use standalone YAML configuration.
+    Defaults,
+}
+
+#[derive(Subcommand)]
 enum Action {
-    /// Create a new standalone loopback configuration in a fresh directory.
+    /// Inspect the YAML configuration format.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Create a new standalone loopback node.yaml in a fresh directory.
     Init {
         #[arg(long, default_value = "monsterdb-local")]
         dir: PathBuf,
@@ -25,6 +41,7 @@ enum Action {
         /// Local immutable Parquet archive directory, provisioned separately on each host.
         #[arg(long)]
         archive: Option<PathBuf>,
+        /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -39,6 +56,7 @@ enum Action {
     },
     /// Restore node 1 under a new cluster identity and a fresh directory.
     Restore {
+        /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -46,6 +64,7 @@ enum Action {
     },
     /// Verify a node configuration and TLS files without binding listeners.
     Validate {
+        /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]
         config: PathBuf,
     },
@@ -61,6 +80,10 @@ fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Action::Config { command } => match command {
+            ConfigCommand::Schema => print!("{}", NodeFile::schema()?),
+            ConfigCommand::Defaults => print!("{}", NodeFile::standalone("lab", 8086)?.yaml()?),
+        },
         Action::Init {
             dir,
             database,
@@ -72,7 +95,7 @@ fn main() -> anyhow::Result<()> {
             );
             println!(
                 "Start once with monsterdb serve --config \"{}\" --bootstrap",
-                dir.join("node.json").display()
+                dir.join("node.yaml").display()
             );
             println!(
                 "Omit --bootstrap on subsequent starts. Dashboard http://{}/ui/",

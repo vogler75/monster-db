@@ -2,7 +2,6 @@
 import argparse
 import ctypes
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +11,7 @@ import time
 import urllib.request
 from unittest.mock import patch
 
+import yaml
 import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -49,19 +49,29 @@ class Node:
     def __init__(self, path, port=None):
         if port:
             run(SERVER, "init", "--dir", path, "--base-port", str(port))
-        self.config = path / "node.json"
-        cfg = json.loads(self.config.read_text())
-        cfg.update(checkpoint_interval=8, retained_logs=1, checkpoint_seconds=3)
-        self.config.write_text(json.dumps(cfg))
-        self.admin = "http://" + cfg["admin"]
-        self.public = "http://" + cfg["http"]
-        self.pg = int(cfg["postgres"].split(":")[-1])
-        self.cluster = cfg["cluster_id"]
-        self.id = cfg["node_id"]
+        self.config = path / "node.yaml"
+        cfg = yaml.safe_load(self.config.read_text())
+        cfg["storage"].update(checkpoint_interval=8, retained_logs=1, checkpoint_seconds=3)
+        self.config.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        self.admin = "http://" + cfg["network"]["admin"]
+        self.public = "http://" + cfg["network"]["http"]
+        self.pg = int(cfg["network"]["postgres"].split(":")[-1])
+        self.cluster = cfg["cluster"]["cluster_id"]
+        self.id = cfg["cluster"]["node_id"]
 
     def start(self, fresh=False, binary=SERVER):
+        config = self.config
+        if binary != SERVER and b"  config " not in subprocess.check_output(
+                [binary, "--help"], creationflags=FLAGS):
+            # Only the historical benchmark executable reads this fixture.
+            import json
+            node = yaml.safe_load(config.read_text())
+            for key in ("cluster", "network", "storage", "security"):
+                node.update(node.pop(key, {}))
+            config = config.with_name("previous-version.json")
+            config.write_text(json.dumps(node))
         with self.config.with_suffix(".log").open("ab") as log:
-            self.proc = subprocess.Popen([binary, "serve", "--config", self.config]
+            self.proc = subprocess.Popen([binary, "serve", "--config", config]
                                          + (["--bootstrap"] if fresh else []),
                                          stdout=log, stderr=subprocess.STDOUT, creationflags=FLAGS)
 

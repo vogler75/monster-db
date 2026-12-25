@@ -2,9 +2,9 @@
 
 ## Standalone SCADA test on Windows
 
-The deployed server is `D:\MonsterDB\bin\monsterdb.exe`. The instance directory `D:\MonsterDB\single` contains `node.json`, `server.pid` and the live `data` directory. Server logs are under `D:\MonsterDB\logs` and historical import reports are under `D:\MonsterDB\import-reports`. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`.
+The deployed server is `D:\MonsterDB\bin\monsterdb.exe`. The instance directory `D:\MonsterDB\single` contains `node.yaml`, `server.pid` and the live `data` directory. Server logs are under `D:\MonsterDB\logs` and historical import reports are under `D:\MonsterDB\import-reports`. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`.
 
-Standalone defaults to loopback. This lab binds HTTP to `0.0.0.0:18080` and admin to `0.0.0.0:18083`, with `advertise_address` set to `127.0.0.1` and a `lan_reader` for `scada` at `192.168.1.7`. Clients on `192.168.1.0/24` can use the [LAN dashboard](http://192.168.1.7:18083/ui/) and [GraphQL endpoint](http://192.168.1.7:18083/graphql) for passwordless monitoring and read-only queries. Use the configured IPv4 address as the host. LAN query jobs are scoped by source IP, so clients sharing one address share job visibility. Traffic is unencrypted. Keep this profile on a trusted test network.
+Standalone defaults to loopback. This lab binds HTTP to `0.0.0.0:18080` and admin to `0.0.0.0:18083`, with `network.advertise_address` set to `127.0.0.1` and a `security.lan_reader` for `scada` at `192.168.1.7`. Clients on `192.168.1.0/24` can use the [LAN dashboard](http://192.168.1.7:18083/ui/) and [GraphQL endpoint](http://192.168.1.7:18083/graphql) for passwordless monitoring and read-only queries. Use the configured IPv4 address as the host. LAN query jobs are scoped by source IP, so clients sharing one address share job visibility. Traffic is unencrypted. Keep this profile on a trusted test network.
 
 Use loopback for administrator permissions, bulk uploads and backups. PostgreSQL and Raft still listen on loopback only. To verify both access levels from this server with Chrome and the API test dependencies installed, run `node api/lan-dashboard.mjs 192.168.1.7 18083 scada`. See [SCADA benchmarks](BENCHMARKS.md#standalone-scada-history-december-25-2026).
 
@@ -17,7 +17,7 @@ Use `POST http://127.0.0.1:18083/graphql` on this computer or `POST http://192.1
 To restart existing storage from PowerShell, run the following command once the previous process has stopped.
 
 ```powershell
-& D:\MonsterDB\bin\monsterdb.exe serve --config D:\MonsterDB\single\node.json
+& D:\MonsterDB\bin\monsterdb.exe serve --config D:\MonsterDB\single\node.yaml
 ```
 
 ## Generic native import
@@ -139,7 +139,7 @@ Start each server with the usual configuration and append `--archive <absolute-p
 
 The optional `lan-read-test` profile is for a trusted private test network. Network traffic is unencrypted. Any client in the configured private IPv4 /24 can read the selected database using the local username. Keep sensitive data on a secure profile. Administration and Raft must remain loopback-only. The ordinary `local-test` profile remains restricted to loopback.
 
-For the demo listener on node 1 use wildcard HTTP and PostgreSQL endpoints, `advertise_address` set to `127.0.0.1` for the existing local peers and `lan_reader` set to `{"address":"192.168.1.7","database":"scada"}`. Use the host's actual IPv4 address from clients. Local clients can still use loopback for writes. The demo does not install firewall rules.
+For the demo listener on node 1 use wildcard HTTP and PostgreSQL endpoints, `network.advertise_address` set to `127.0.0.1` for the existing local peers and `security.lan_reader` with `address` set to `192.168.1.7` and `database` set to `scada`. Use the host's actual IPv4 address from clients. Local clients can still use loopback for writes. The demo does not install firewall rules.
 
 ## Verification
 

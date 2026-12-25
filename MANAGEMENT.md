@@ -6,14 +6,11 @@ Every node exposes the same GraphQL API at `/graphql` on its management port and
 
 ## GraphQL CORS
 
-Set `graphql.allowed_origins` in each node's JSON configuration. Validate the file with `monsterdb validate --config node.json` and restart the node. Apply the same settings across nodes behind a load balancer.
+Set `graphql.allowed_origins` in each node's YAML configuration. Validate the file with `monsterdb validate --config node.yaml` and restart the node. Apply the same settings across nodes behind a load balancer.
 
-```json
-{
-  "graphql": {
-    "allowed_origins": ["https://console.example.com", "http://localhost:5173"]
-  }
-}
+```yaml
+graphql:
+  allowed_origins: ["https://console.example.com", "http://localhost:5173"]
 ```
 
 Omit the section or use `[]` for same-origin only. Entries match the entire origin, including scheme and any non-default port. Omit paths and trailing slashes. Custom desktop schemes are supported. Only use `["*"]` for test data that any reachable website may read. It includes opaque origins such as `null`. Partial wildcards and mixing `*` with specific entries are invalid.
@@ -37,7 +34,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Query editor | `Execute`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
-The embedded [console](ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node JSON file and use the authenticated [membership and backup endpoints](OPERATIONS.md) for operator tasks.
+The embedded [console](ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](OPERATIONS.md) for operator tasks.
 
 ## Connect a client
 

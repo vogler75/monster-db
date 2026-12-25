@@ -1,0 +1,55 @@
+# MonsterDB node configuration
+
+Use one UTF-8 YAML document per node. The server requires a `.yaml` or `.yml` filename and a block mapping at the root. Unknown settings, repeated settings, flat configurations and JSON documents fail validation. JSON Schema is for editor tooling. JSON and JSONB columns, HTTP payloads and backup formats are unaffected.
+
+## New standalone node
+
+```sh
+monsterdb init --dir lab-one --database lab --base-port 8086
+monsterdb validate --config lab-one/node.yaml
+monsterdb serve --config lab-one/node.yaml --bootstrap
+```
+
+Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap`. Use `monsterdb config defaults` to print a complete loopback example with a **new cluster ID each time**. Never overwrite an existing node file with defaults.
+
+| Location | Settings |
+| --- | --- |
+| Root | `profile` selects the deployment mode. `database` names the initial database. |
+| `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters` and optional `peers` keyed by integer IDs. |
+| `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
+| `storage` | `data_dir` and optional [checkpoint, retention, snapshot and scrub settings](OPERATIONS.md). |
+| `security` | Optional `accounts`, `tls`, `lan_reader` and `test_controls`. Fault injection requires an instrumented test build. |
+| `graphql` | [Browser origins](MANAGEMENT.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
+
+Use separate data directories for each process. Relative paths, including TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
+
+## Examples
+
+- [Standalone](examples/standalone.yaml) uses loopback. [LAN test](examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Replace the private address and restrict the wildcard origin.
+- [Local cluster](examples/cluster.yaml) shows node 1. The [launcher](tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured LAN reader to a test cluster.
+- [Secure cluster](examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](OPERATIONS.md) for credential provisioning.
+
+## Editor validation
+
+The examples point YAML Language Server to the [generated schema](schemas/monsterdb-config.schema.json). Adjust the relative path after copying an example. The [Rust file types](src/config/file.rs) define the schema. Regenerate it from the repository root with a UTF-8 shell after changing settings.
+
+```sh
+cargo run --locked --bin monsterdb -- config schema > schemas/monsterdb-config.schema.json
+```
+
+For Windows PowerShell 5, use the following command after building the release. It writes UTF-8 without a BOM.
+
+```powershell
+$schema = & .\target\release\monsterdb.exe config schema
+if ($LASTEXITCODE -eq 0) {
+  [IO.File]::WriteAllText((Join-Path $PWD "schemas/monsterdb-config.schema.json"), ($schema -join "`n") + "`n")
+}
+```
+
+Run `npm test` in `api` for example checks and `npm run test:release` with `MONSTERDB_BIN` set to the rebuilt release executable for schema drift and CLI checks. Always run `validate` before deployment. It also checks relationships between settings, listener policy and TLS material.
+
+## Upgrading an existing node
+
+1. Save the original configuration and back up the data. Use the table above to regroup the original values in a new YAML file beside the old file. Keep the existing identity, profile, database, voter order, listener addresses, storage directory and credentials. Renaming a JSON file fails.
+2. Update service arguments and scripts to use the new path. For a launcher lab, rewrite the plan as a block-style `cluster.yaml` with the original `cluster_id` and `base_port`, and regroup each node file. Preserve first-start markers and data directories.
+3. Validate every YAML file with the new executable. Follow the [coordinated upgrade procedure](OPERATIONS.md). Start existing nodes without `--bootstrap`. Verify membership, data and client access before resuming writes.

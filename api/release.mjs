@@ -1,3 +1,4 @@
+import { nodeYaml, parseNode } from "./node-config.mjs"
 // Release artifact check. Run with MONSTERDB_BIN pointing to a build made
 // with default features (also works on an extracted distribution).
 import assert from "node:assert/strict"
@@ -33,7 +34,7 @@ const lab = await Lab.create({ size: 1, controls: false })
 const cli = (...args) =>
   promisify(execFile)(binary, args, { cwd: lab.dir, windowsHide: true, timeout: 30000 })
 const nodePath = join(lab.dir, "test node")
-const configPath = join(nodePath, "node.json")
+const configPath = join(nodePath, "node.yaml")
 let passed = false
 try {
   const { stdout: version } = await cli("--version")
@@ -45,15 +46,26 @@ try {
   const { stdout } = await init()
   assert(stdout.includes("http://127.0.0.1:" + (Number(port) + 3) + "/ui/"))
   const template = await readFile(configPath, "utf8")
-  const config = JSON.parse(template)
+  const config = parseNode(template)
+  const defaults = join(nodePath, "defaults.yml")
+  await writeFile(defaults, (await cli("config", "defaults")).stdout)
+  await cli("validate", "--config", defaults)
+  const schema = await readFile(new URL("../schemas/monsterdb-config.schema.json", import.meta.url), "utf8")
+  assert.deepEqual(JSON.parse((await cli("config", "schema")).stdout), JSON.parse(schema))
+  await assert.rejects(cli("config", "defaults", "--format", "json"))
+  for (const name of ["old.json", "renamed.yaml"]) {
+    const file = join(nodePath, name)
+    await writeFile(file, JSON.stringify(config))
+    await assert.rejects(cli("validate", "--config", file), /YAML block mapping|\.yaml or \.yml/)
+  }
   assert.equal(config.profile, "standalone")
   assert.equal(config.voters.length, 1)
   await assert.rejects(init())
   assert.equal(await readFile(configPath, "utf8"), template)
   await cli("validate", "--config", configPath)
   const reject = async (patch, pattern) => {
-    const bad = join(nodePath, "invalid.json")
-    await writeFile(bad, JSON.stringify({ ...config, ...patch }))
+    const bad = join(nodePath, "invalid.yaml")
+    await writeFile(bad, nodeYaml({ ...config, ...patch }))
     await assert.rejects(cli("validate", "--config", bad), (e) => pattern.test(e.stderr))
   }
   await reject({ test_controls: true }, /test controls require a test build/)

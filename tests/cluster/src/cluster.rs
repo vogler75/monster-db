@@ -148,7 +148,7 @@ impl Cluster {
             .open(dir.join("server.log"))?;
         let mut cmd = Command::new(&self.server);
         cmd.current_dir(&dir)
-            .args(["serve", "--config", "node.json"])
+            .args(["serve", "--config", "node.yaml"])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);

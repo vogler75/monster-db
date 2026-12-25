@@ -63,7 +63,7 @@ The reference runs use temporary containers on Docker Desktop. Container clients
 
 ### Release and benchmark checks
 
-Build the release with default features and use a fully qualified executable path. The release check initializes a fresh directory, rejects invalid configuration and duplicate bootstrap, exercises a standalone node, restarts it and checks persisted SQL, JSON and measurements. Follow the [cluster launcher](tests/cluster/README.md) to test the same binary with replication.
+Build the release with default features and use a fully qualified executable path. The release check compares the Rust-generated schema with the [checked-in schema](schemas/monsterdb-config.schema.json), validates YAML defaults, rejects JSON node files and initializes a fresh directory, rejects invalid configuration and duplicate bootstrap, exercises a standalone node, restarts it and checks persisted SQL, JSON and measurements. Follow the [cluster launcher](tests/cluster/README.md) to test the same binary with replication.
 
 ```powershell
 cargo build --locked --release

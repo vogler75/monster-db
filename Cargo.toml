@@ -43,6 +43,8 @@ rust_decimal = { version = "1", features = ["db-postgres"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs","std","tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive","rc"] }
+schemars = "0.8.22"
+serde_yaml_ng = "0.10"
 serde_json = { version = "1", features = ["raw_value"] }
 serde_urlencoded = "0.7"
 sha2 = "0.11"

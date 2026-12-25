@@ -4,7 +4,7 @@
   "scripts": {
     "format": "prettier --write \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
     "format:check": "prettier --check \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
-    "test": "node --test schema.test.cjs docs.test.cjs && node report.mjs --check",
+    "test": "node --test schema.test.cjs config.test.cjs docs.test.cjs && node report.mjs --check",
     "package:windows": "node package.mjs",
     "test:server": "node suite.mjs server",
     "test:clients": "node clients.mjs",
@@ -19,9 +19,11 @@
     "bench": "node suite.mjs bench"
   },
   "devDependencies": {
+    "ajv": "^8.20.0",
     "graphql": "^16.11.0",
     "pg": "^8.23.1",
     "playwright-core": "^1.58.2",
-    "prettier": "^3.10.3"
+    "prettier": "^3.10.3",
+    "yaml": "^2.9.1"
   }
 }

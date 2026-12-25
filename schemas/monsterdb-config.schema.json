@@ -1,0 +1,398 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "MonsterDB node configuration",
+  "description": "MonsterDB node configuration. Use a single YAML block mapping.",
+  "type": "object",
+  "required": [
+    "cluster",
+    "database",
+    "network",
+    "profile",
+    "storage"
+  ],
+  "properties": {
+    "cluster": {
+      "description": "Stable node identity and ordered initial membership.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Cluster"
+        }
+      ]
+    },
+    "database": {
+      "description": "Initial database name and local PostgreSQL username.",
+      "type": "string",
+      "maxLength": 255,
+      "minLength": 1
+    },
+    "graphql": {
+      "description": "Cross-origin policy for the management API.",
+      "default": {
+        "allowed_origins": []
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/Graphql"
+        }
+      ]
+    },
+    "network": {
+      "description": "Listener addresses, including port numbers.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Network"
+        }
+      ]
+    },
+    "profile": {
+      "description": "Deployment and authentication mode. Changing replication mode requires new storage.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Profile"
+        }
+      ]
+    },
+    "security": {
+      "description": "Authentication, TLS and optional private test network access.",
+      "default": {
+        "test_controls": false
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/Security"
+        }
+      ]
+    },
+    "storage": {
+      "description": "Data directory and persistence policies.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Storage"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Access": {
+      "type": "string",
+      "enum": [
+        "monitor",
+        "reader",
+        "writer",
+        "admin"
+      ]
+    },
+    "Account": {
+      "type": "object",
+      "required": [
+        "id",
+        "role",
+        "token_hash"
+      ],
+      "properties": {
+        "databases": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/Access"
+        },
+        "token_hash": {
+          "description": "Lowercase SHA-256 digest of the token, never the secret.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Cluster": {
+      "type": "object",
+      "required": [
+        "cluster_id",
+        "node_id",
+        "voters"
+      ],
+      "properties": {
+        "cluster_id": {
+          "description": "Unique deployment identifier. Keep unchanged across restarts.",
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "node_id": {
+          "description": "One-based node ID. A standalone node always uses 1.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "peers": {
+          "description": "Optional complete endpoint overrides, keyed by numeric node ID.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/Peer"
+          }
+        },
+        "voters": {
+          "description": "Raft addresses ordered by node ID. One standalone voter or 3–31 replicated voters.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 31,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "Graphql": {
+      "type": "object",
+      "properties": {
+        "allowed_origins": {
+          "description": "Exact scheme://host[:port] origins, or a single wildcard for public test data.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "LanReader": {
+      "description": "Explicit opt-in for passwordless reads from one private IPv4 /24 in a test lab.",
+      "type": "object",
+      "required": [
+        "address",
+        "database"
+      ],
+      "properties": {
+        "address": {
+          "type": "string",
+          "format": "ipv4"
+        },
+        "database": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Network": {
+      "type": "object",
+      "required": [
+        "admin",
+        "http",
+        "postgres",
+        "raft"
+      ],
+      "properties": {
+        "admin": {
+          "description": "GraphQL, dashboard and administration.",
+          "type": "string"
+        },
+        "advertise_address": {
+          "description": "Concrete IP published for client endpoints in membership records.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ip"
+        },
+        "bind_address": {
+          "description": "Override the listening IP for client ports only. Raft is unchanged.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ip"
+        },
+        "http": {
+          "description": "HTTP time-series API.",
+          "type": "string"
+        },
+        "postgres": {
+          "description": "PostgreSQL wire protocol.",
+          "type": "string"
+        },
+        "raft": {
+          "description": "Private Raft transport.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Peer": {
+      "type": "object",
+      "required": [
+        "admin",
+        "http",
+        "postgres",
+        "raft"
+      ],
+      "properties": {
+        "admin": {
+          "type": "string"
+        },
+        "http": {
+          "type": "string"
+        },
+        "postgres": {
+          "type": "string"
+        },
+        "raft": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Profile": {
+      "type": "string",
+      "enum": [
+        "standalone",
+        "secure-standalone",
+        "local-test",
+        "lan-read-test",
+        "secure"
+      ]
+    },
+    "Security": {
+      "type": "object",
+      "properties": {
+        "accounts": {
+          "description": "Access token digests and database grants for secure profiles.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Account"
+          }
+        },
+        "lan_reader": {
+          "description": "Passwordless read access from the configured private IPv4 /24. Test use only.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LanReader"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "test_controls": {
+          "description": "Enable fault injection in instrumented test builds only.",
+          "default": false,
+          "type": "boolean"
+        },
+        "tls": {
+          "description": "Public and peer TLS files, resolved relative to this YAML file.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Tls"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Storage": {
+      "type": "object",
+      "required": [
+        "data_dir"
+      ],
+      "properties": {
+        "checkpoint_interval": {
+          "description": "Applied entries between automatic checkpoints.",
+          "default": 2048,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "checkpoint_seconds": {
+          "description": "Maximum checkpoint interval in seconds.",
+          "default": 30,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 86400.0,
+          "minimum": 1.0
+        },
+        "data_dir": {
+          "description": "Dedicated node directory, absolute or relative to this YAML file.",
+          "type": "string",
+          "minLength": 1
+        },
+        "retained_logs": {
+          "description": "Log entries retained after a checkpoint.",
+          "default": 512,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "scrub_seconds": {
+          "description": "Interval between segment integrity scans, in seconds.",
+          "default": 86400,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 604800.0,
+          "minimum": 1.0
+        },
+        "snapshot_bytes_per_second": {
+          "description": "Combined outgoing snapshot bandwidth in bytes per second.",
+          "default": 33554432,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 1073741824.0,
+          "minimum": 262144.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Tls": {
+      "type": "object",
+      "required": [
+        "ca",
+        "certificate",
+        "peer_ca",
+        "peer_certificate",
+        "peer_fingerprints",
+        "peer_key",
+        "private_key"
+      ],
+      "properties": {
+        "ca": {
+          "type": "string"
+        },
+        "certificate": {
+          "type": "string"
+        },
+        "peer_ca": {
+          "type": "string"
+        },
+        "peer_certificate": {
+          "type": "string"
+        },
+        "peer_fingerprints": {
+          "description": "SHA-256 digests of the DER leaf certificates, keyed by node ID.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "peer_key": {
+          "type": "string"
+        },
+        "private_key": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

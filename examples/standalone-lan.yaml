@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Trusted test LAN only. Set the private address and restrict browser origins before use.
+profile: standalone
+database: lab
+cluster:
+  cluster_id: example-lan
+  node_id: 1
+  voters:
+    - 127.0.0.1:8088
+network:
+  http: 0.0.0.0:8086
+  postgres: 127.0.0.1:8087
+  raft: 127.0.0.1:8088
+  admin: 0.0.0.0:8089
+  advertise_address: 127.0.0.1
+storage:
+  data_dir: lan-data
+security:
+  lan_reader:
+    address: 192.168.1.7
+    database: lab
+graphql:
+  allowed_origins:
+    - "*"

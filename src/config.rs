@@ -1,7 +1,9 @@
+mod file;
 use crate::{
     error::{Error, Result},
     schema::validate_name,
 };
+pub use file::NodeFile;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -9,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub raft: SocketAddr,
@@ -39,7 +41,7 @@ impl std::fmt::Display for Peer {
         self.raft.fmt(f)
     }
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
     pub certificate: PathBuf,
@@ -51,7 +53,7 @@ pub struct Tls {
     /// SHA-256 digests of the DER leaf certificates, keyed by node ID.
     pub peer_fingerprints: BTreeMap<u64, String>,
 }
-#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
     Monitor,
@@ -59,17 +61,19 @@ pub enum Access {
     Writer,
     Admin,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
     pub id: String,
+    /// Lowercase SHA-256 digest of the token, never the secret.
+    #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
     pub token_hash: String,
     pub role: Access,
     #[serde(default)]
     pub databases: Vec<String>,
 }
 /// Explicit opt-in for passwordless reads from one private IPv4 /24 in a test lab.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanReader {
     pub address: std::net::Ipv4Addr,
@@ -80,10 +84,11 @@ impl LanReader {
         matches!(ip, IpAddr::V4(v) if v.is_private() && v.octets()[..3] == self.address.octets()[..3])
     }
 }
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Graphql {
     #[serde(default)]
+    /// Exact scheme://host[:port] origins, or a single wildcard for public test data.
     pub allowed_origins: Vec<String>,
 }
 
@@ -117,18 +122,14 @@ impl Graphql {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// Validated runtime settings. NodeFile owns the external configuration format.
+#[derive(Clone)]
 pub struct Config {
-    #[serde(default)]
     pub graphql: Graphql,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_reader: Option<LanReader>,
     /// Overrides only the three client listener IPs, never Raft.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_address: Option<IpAddr>,
     /// Client IP published in peer records. Ports come from the endpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_address: Option<IpAddr>,
     pub cluster_id: String,
     pub node_id: u64,
@@ -140,24 +141,15 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub database: String,
     pub profile: String,
-    #[serde(default)]
     pub peers: BTreeMap<u64, Peer>,
-    #[serde(default)]
     pub tls: Option<Tls>,
-    #[serde(default)]
     pub accounts: Vec<Account>,
-    #[serde(default = "checkpoint_interval")]
     pub checkpoint_interval: u64,
-    #[serde(default = "retention")]
     pub retained_logs: u64,
-    #[serde(default = "checkpoint_seconds")]
     pub checkpoint_seconds: u64,
     /// Combined per-node budget for outgoing Parquet snapshot data.
-    #[serde(default = "snapshot_rate")]
     pub snapshot_bytes_per_second: u64,
-    #[serde(default = "scrub_seconds")]
     pub scrub_seconds: u64,
-    #[serde(default)]
     pub test_controls: bool,
 }
 fn snapshot_rate() -> u64 {
@@ -179,35 +171,20 @@ impl Config {
     /// Initialize only fresh local labs. This path never initializes Raft,
     /// reuses a data directory or generates external credentials.
     pub fn init_local(dir: &Path, database: &str, port: u16) -> anyhow::Result<Self> {
-        use std::{fs, io::Write, net::Ipv4Addr};
-        if !(1..=65532).contains(&port) {
-            anyhow::bail!("base port must leave room for all four listeners");
-        }
-        let p = Peer::from_raft((Ipv4Addr::LOCALHOST, port + 2).into())?;
-        let template = serde_json::json!({
-            "profile": "standalone",
-            "cluster_id": format!("local-{}", uuid::Uuid::new_v4()),
-            "node_id": 1,
-            "database": database,
-            "data_dir": "data",
-            "http": p.http,
-            "postgres": p.postgres,
-            "raft": p.raft,
-            "admin": p.admin,
-            "voters": [p.raft]
-        });
-        let cfg: Self = serde_json::from_value(template.clone())?;
+        use std::{fs, io::Write};
+        let template = NodeFile::standalone(database, port)?;
+        let yaml = template.yaml()?;
+        let cfg = Config::from(template);
         cfg.validate()?;
         fs::create_dir(dir)?;
-        let mut file = fs::File::create_new(dir.join("node.json"))?;
-        serde_json::to_writer_pretty(&file, &template)?;
-        writeln!(file)?;
+        let mut file = fs::File::create_new(dir.join("node.yaml"))?;
+        file.write_all(yaml.as_bytes())?;
         file.sync_all()?;
         Ok(cfg)
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let mut cfg: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut cfg = Self::from(NodeFile::read(path)?);
         if cfg.data_dir.is_relative() {
             cfg.data_dir = path.parent().unwrap_or(Path::new(".")).join(&cfg.data_dir)
         }
@@ -449,6 +426,34 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn yaml_only_strict_nested_fields_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.yml");
+        let valid = "# a comment\nprofile: standalone\ndatabase: lab\ncluster:\n  cluster_id: stable\n  node_id: 1\n  voters: ['127.0.0.1:8088']\nnetwork:\n  http: 127.0.0.1:8086\n  postgres: 127.0.0.1:8087\n  raft: 127.0.0.1:8088\n  admin: 127.0.0.1:8089\nstorage:\n  data_dir: data\n";
+        std::fs::write(&path, valid).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.data_dir, dir.path().join("data"));
+        assert_eq!(config.checkpoint_interval, checkpoint_interval());
+        assert!(config.graphql.allowed_origins.is_empty());
+        let json_path = path.with_extension("json");
+        std::fs::write(&json_path, valid).unwrap();
+        assert!(Config::load(&json_path).is_err());
+        let json = serde_json::to_string(&NodeFile::read(&path).unwrap()).unwrap();
+        for bad in [
+            json,
+            format!("{valid}  typo: true\n"),
+            format!("{valid}  data_dir: duplicate\n"),
+            format!("{valid}  checkpoint_seconds: 0\n"),
+            format!("{valid}---\n{valid}"),
+            format!("{valid}data_dir: flat\n"),
+            format!("{valid}security:\n  accounts: []\n  tls_typo: 1\n"),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(Config::load(&path).is_err(), "unexpectedly accepted {bad}");
+        }
+    }
+
+    #[test]
     fn graphql_origins_are_explicit_and_exact() {
         let mut policy = Graphql::default();
         assert!(!policy.allows("https://client.test"));
@@ -484,7 +489,7 @@ mod tests {
         assert!(!dir.exists());
         let original = Config::init_local(&dir, "plant", 8086).unwrap();
         assert!(Config::init_local(&dir, "other", 18086).is_err());
-        let copy = Config::load(&dir.join("node.json")).unwrap();
+        let copy = Config::load(&dir.join("node.yaml")).unwrap();
         assert!(copy.local() && copy.single());
         assert_eq!(copy.cluster_id, original.cluster_id);
         assert_eq!(copy.database, "plant");
@@ -511,7 +516,12 @@ mod tests {
     }
     #[test]
     fn local_only() {
-        let mut cfg:Config=serde_json::from_str(r#"{"cluster_id":"test","node_id":1,"http":"127.0.0.1:8080","postgres":"127.0.0.1:8081","raft":"127.0.0.1:8082","admin":"127.0.0.1:8083","voters":["127.0.0.1:8082","127.0.0.1:8092","127.0.0.1:8102"],"data_dir":"data","database":"test","profile":"local-test"}"#).unwrap();
+        let mut cfg = Config::from(NodeFile::standalone("test", 8080).unwrap());
+        cfg.profile = "local-test".into();
+        cfg.voters.extend([
+            "127.0.0.1:8092".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:8102".parse().unwrap(),
+        ]);
         cfg.validate().unwrap();
         cfg.bind_address = Some("0.0.0.0".parse().unwrap());
         assert!(cfg.validate().is_err());

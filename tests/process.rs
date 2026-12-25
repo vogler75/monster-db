@@ -21,7 +21,7 @@ impl Drop for Server {
 fn spawn(dir: &Path, bootstrap: bool) -> Result<Server> {
     let mut c = Command::new(env!("CARGO_BIN_EXE_monsterdb"));
     c.current_dir(dir)
-        .args(["serve", "--config", "node.json"])
+        .args(["serve", "--config", "node.yaml"])
         .stdin(Stdio::null());
     if bootstrap {
         c.arg("--bootstrap");
@@ -91,13 +91,37 @@ fn configure(dir: &Path) -> Result<Vec<std::net::SocketAddr>> {
         .iter()
         .map(|l| l.local_addr().unwrap())
         .collect::<Vec<_>>();
-    let peer = json!({"raft":addresses[0],"http":addresses[1],"admin":addresses[2],"postgres":addresses[3]});
-    let mut config = peer.clone();
-    config.as_object_mut().unwrap().extend(json!({
-        "cluster_id":"standalone-process","node_id":1,"voters":[addresses[0]],"peers":{"1":peer},
-        "data_dir":"data","database":"lab","profile":"standalone","test_controls":cfg!(feature="test-controls")
-    }).as_object().unwrap().clone());
-    std::fs::write(dir.join("node.json"), serde_json::to_vec(&config)?)?;
+    let config = format!(
+        "profile: standalone
+database: lab
+network:
+  raft: {}
+  http: {}
+  admin: {}
+  postgres: {}
+cluster:
+  cluster_id: standalone-process
+  node_id: 1
+  voters: [{}]
+  peers:
+    1: {{raft: {}, http: {}, admin: {}, postgres: {}}}
+storage:
+  data_dir: data
+security:
+  test_controls: {}
+",
+        addresses[0],
+        addresses[1],
+        addresses[2],
+        addresses[3],
+        addresses[0],
+        addresses[0],
+        addresses[1],
+        addresses[2],
+        addresses[3],
+        cfg!(feature = "test-controls")
+    );
+    std::fs::write(dir.join("node.yaml"), config)?;
     drop(listeners);
     Ok(addresses)
 }
@@ -152,7 +176,7 @@ async fn wire_json_commit_kill_restart() -> Result<()> {
 async fn refuses(dir: &Path, message: &str) -> Result<()> {
     let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_monsterdb"))
         .current_dir(dir)
-        .args(["serve", "--config", "node.json"])
+        .args(["serve", "--config", "node.yaml"])
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();

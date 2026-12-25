@@ -21,16 +21,16 @@ The commands below assume `monsterdb` is on the executable search path. On Windo
 
 ```powershell
 monsterdb init --dir lab-one --database lab --base-port 8086
-monsterdb validate --config lab-one/node.json
-monsterdb serve --config lab-one/node.json --bootstrap
+monsterdb validate --config lab-one/node.yaml
+monsterdb serve --config lab-one/node.yaml --bootstrap
 ```
 
-`init` creates a fresh directory, a random cluster ID and a standalone `node.json`. It leaves storage initialization to `serve`. Use an existing parent directory and a base port between 1 and 65532. The four ports, in order, carry time-series HTTP, PostgreSQL, Raft and management. The data path and TLS files resolve relative to the configuration file. Keep the node ID, cluster ID, database name and replication mode stable across restarts.
+`init` creates a fresh directory, a random cluster ID and a standalone `node.yaml`. It leaves storage initialization to `serve`. Use an existing parent directory and a base port between 1 and 65532. The four ports, in order, carry time-series HTTP, PostgreSQL, Raft and management. The data path and TLS files resolve relative to the configuration file. Keep the node ID, cluster ID, database name and replication mode stable across restarts.
 
 After the first successful startup stop the process with Ctrl+C. Unix builds also handle SIGTERM. Restart with the same configuration.
 
 ```powershell
-monsterdb serve --config lab-one/node.json
+monsterdb serve --config lab-one/node.yaml
 ```
 
 For a **fresh replicated cluster**, prepare a distinct directory and configuration on each host. Start nodes 2 and 3 first without `--bootstrap`. Start only node 1 with `--bootstrap` once. Raft initializes the shared voter set. Install the service command without this flag for every normal startup. Never initialize another cluster to fix a failed election. Keep the original data directories and restore the missing quorum or recover a backup to a separate identity.
@@ -51,8 +51,8 @@ Version 0.1.1 corrects SQL integer indexing of scalar JSONB values. Its storage 
 
 1. Stop application writes and scheduled queries. Take a [verified backup](#backup-and-restore) and keep the original configuration files and credentials in a protected location.
 2. Stop all nodes. Extract the new release into a separate directory. Keep the existing data and configuration directories in place. If the original database lives inside the old release folder, keep that folder.
-3. Check the new executable with `monsterdb --version`. Run `monsterdb validate --config <existing-node.json>` on each host. Check the absolute configuration paths and stored node IDs.
-4. Start every node with the new executable and its original configuration. Use `monsterdb serve --config <existing-node.json>` without `--bootstrap`. For a launcher lab, run the new `mdb-cluster-test.exe up <existing-lab> <new-monsterdb.exe>` with absolute paths.
+3. [Regroup any old flat configuration](CONFIGURATION.md#upgrading-an-existing-node) before starting the new version. Check the new executable with `monsterdb --version`. Run `monsterdb validate --config <existing-node.yaml>` on each host. Check the absolute configuration paths and stored node IDs.
+4. Start every node with the new executable and its validated YAML configuration. Use `monsterdb serve --config <existing-node.yaml>` without `--bootstrap`. For a launcher lab already using YAML, run the new `mdb-cluster-test.exe up <existing-lab> <new-monsterdb.exe>` with absolute paths.
 5. Confirm the elected leader and ready voter count. Compare table counts, recent measurements and stored projections with the pre-upgrade results. Check `SELECT '42'::jsonb ->> 0 AS result` returns the text 42. Resume applications once checks pass.
 
 ## Secure deployment
@@ -61,39 +61,9 @@ Provision a separate client-facing certificate and private key on each host. Use
 
 Run `monsterdb token` for each service identity. It prints a random token and its lowercase SHA-256 digest. Give the token to the client through a secret store and put only `token_hash` in the node configurations. Do not use a human password in place of a random token. For peer fingerprints, take the SHA-256 digest of the DER leaf certificate. For example, take the hex value printed by `openssl x509 -in peer1.pem -noout -fingerprint -sha256`, remove the separators and use lowercase.
 
-This template shows node 1. Substitute actual addresses, certificates, token digests and fingerprints before validation. The placeholders fail validation deliberately. On nodes 2 and 3 change `node_id`, the four listener IPs and the public and peer credential paths. Give every node the same ordered voter list, cluster ID, default database, access policy and peer fingerprints. For custom port assignments provide complete `peers` entries for those IDs. Each entry has `http`, `postgres`, `raft` and `admin` socket addresses. Each initial node's `raft` address must agree with its position in `voters`.
+The production template shows node 1. Substitute actual addresses, certificates, token digests and fingerprints before validation. The placeholders fail validation deliberately. On nodes 2 and 3 change `cluster.node_id`, the four listener IPs and the public and peer credential paths. Give every node the same ordered voter list, cluster ID, default database, access policy and peer fingerprints. For custom port assignments provide complete `cluster.peers` entries for those IDs. Each entry has `http`, `postgres`, `raft` and `admin` socket addresses. Each initial node's `raft` address must agree with its position in `cluster.voters`.
 
-```json
-{
-  "profile": "secure",
-  "cluster_id": "replace-with-unique-cluster-id",
-  "node_id": 1,
-  "database": "lab",
-  "data_dir": "data",
-  "http": "192.0.2.11:8086",
-  "postgres": "192.0.2.11:8087",
-  "raft": "192.0.2.11:8088",
-  "admin": "192.0.2.11:8089",
-  "voters": ["192.0.2.11:8088","192.0.2.12:8088","192.0.2.13:8088"],
-  "tls": {
-    "certificate": "pki/public1.pem",
-    "private_key": "pki/public1.key",
-    "ca": "pki/public-ca.pem",
-    "peer_certificate": "pki/peer1.pem",
-    "peer_key": "pki/peer1.key",
-    "peer_ca": "pki/peer-ca.pem",
-    "peer_fingerprints": {
-      "1": "<peer-1-hex>", "2": "<peer-2-hex>", "3": "<peer-3-hex>"
-    }
-  },
-  "accounts": [
-    {"id":"operator", "role":"admin", "token_hash":"<operator-hex>"},
-    {"id":"ingest", "role":"writer", "databases":["lab"], "token_hash":"<ingest-hex>"},
-    {"id":"grafana", "role":"reader", "databases":["lab"], "token_hash":"<grafana-hex>"},
-    {"id":"observer", "role":"monitor", "databases":["lab"], "token_hash":"<observer-hex>"}
-  ]
-}
-```
+See the [secure YAML configuration](examples/production.yaml) and [configuration reference](CONFIGURATION.md).
 
 `validate` checks local configuration, key loading and local peer identity before the node binds any listeners. Confirm remote reachability and trust by starting the cluster, checking voter progress and testing real client connections. Administrative identities, transport and secrets live in the local configuration. To change them, coordinate the policy across hosts and restart one voter at a time, waiting for quorum and catch-up before proceeding.
 
@@ -129,7 +99,7 @@ Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including cata
 
 ### Configuration limits
 
-The following settings in `node.json` require a restart. Supply values as JSON numbers.
+The following settings in `node.yaml` require a restart. Place them under `storage` as unquoted integers.
 
 | Field | Default | Effect |
 |---|---:|---|
@@ -156,7 +126,7 @@ If the process reports a damaged segment, a damaged log, a missing metadata stor
 
 For example, to replace failed voter 3 with node 4 in a three-voter cluster, take these steps.
 
-1. Provision node 4 with an unused ID, unique certificate, fresh empty directory, the original `voters` list, matching default database, account order, server version and cluster ID. Add its complete listener map under `peers["4"]` and its fingerprint to the configurations in advance. Use the same map on all nodes. Plan spare identities before losing a voter so updating the trust configuration does not interrupt the surviving majority.
+1. Provision node 4 with an unused ID, unique certificate, fresh empty directory, the original `cluster.voters` list, matching default database, account order, server version and cluster ID. Add its complete listener map under `cluster.peers[4]` and its fingerprint to the configurations in advance. Use the same map on all nodes. Plan spare identities before losing a voter so updating the trust configuration does not interrupt the surviving majority.
 2. Start node 4 **without** `--bootstrap`. Connect to the management port of an active voter with an unrestricted admin token. Read `/cluster/status` for the current voter set. Always use that exact set as `expected_voters`. Do not edit the initial voter list on disk to simulate a membership change.
 3. Submit the following JSON to `POST /cluster/membership` with `Content-Type: application/json`. Replace `plant-a` with the actual cluster ID.
 
@@ -200,8 +170,8 @@ Keep the backup only after the verifier has checked the stream, catalog and file
 
 ```powershell
 monsterdb init --dir recovered-lab --database lab --base-port 9086
-monsterdb restore --config recovered-lab/node.json --backup $backup
-monsterdb serve --config recovered-lab/node.json
+monsterdb restore --config recovered-lab/node.yaml --backup $backup
+monsterdb serve --config recovered-lab/node.yaml
 ```
 
 The restore command creates an initialized snapshot. **All restored nodes start without `--bootstrap`.** For a replicated recovery, prepare separate configurations with the new cluster ID and the desired initial voters. Restore only node 1. Start the remaining empty members and node 1, check quorum and catch-up, and compare the recovered catalog and application totals to the backup's recorded point. Keep clients off the recovered cluster until verification succeeds. Recreate any node-scoped overrides and account policy. Never reuse old retry responses as evidence of writes on the restored cluster.
