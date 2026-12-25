@@ -36,6 +36,7 @@ def main():
         # The monthly file overlaps a daily file, and predates the text column.
         export(source / "2024_08.parquet", [
             ("A.Num", "Original", "2024-08-01T00:00:00+00:00", 1.0),
+            ("Empty", "Original", "2024-08-01T00:00:00+00:00", nan),
             ("A.Num", "Original", "2024-08-03T00:00:00.5+00:00", 2.0),
             ("A.Text", "Original", "2024-08-03T00:00:00+00:00", nan)], text=False)
         export(source / "2024_08_03.parquet", [
@@ -90,6 +91,7 @@ def main():
                 for _ in range(2):  # The second run must verify, not duplicate or move the cutoff.
                     out = run()
                     assert "7 rows stored, 2 duplicates removed, 1 left to live data" in out, out
+                    assert "SKIPPED Empty" in out and "Empty" not in tables()
                     assert values("A.Num") == [1.0, 3.0, 2.0]
                     assert values("A.Text") == ["67 YES"]
                     assert values("Live.Num") == [10.0, 11.0, 99.0]
@@ -97,6 +99,10 @@ def main():
                 write("Live.Num,Type=Original value=100 1725278401000000000")
                 assert values("Live.Num")[-1] == 100.0
 
+                export(source / "2024_11_01.parquet", [])
+                assert "Missing daily files" in run("--dry-run", code=2)
+                run("--dry-run", "--until", "2024-09")
+                (source / "2024_11_01.parquet").unlink()
                 export(source / "2024_10.parquet", [("A.Num", "Original", "2024-11-01T00:00:00+00:00", 1.0, "")])
                 assert "outside its month" in run("--dry-run", code=1)
                 (source / "2024_10.parquet").write_bytes(b"open export")
@@ -108,7 +114,7 @@ def main():
         finally:
             server.terminate()
             server.wait(20)
-    print("PASS dry run, cutoff at live data, value types, overlap, resume and rejected files")
+    print("PASS dry run, cutoff at live data, value types, overlap, resume, missing days and rejected files")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ endpoint, so memory is bounded by one month and a rerun resumes safely. History
 is only loaded up to the first live row of each table.
 """
 import argparse
+import calendar
 import collections
 import concurrent.futures
 import contextlib
@@ -34,16 +35,25 @@ SOURCE = ("tag", "type", "ts", "value", "text")
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
 
-def months(folder, years=()):
+def months(folder, first="", last="9999-12"):
     """Source files by (year, month). Monthly files sort before daily files."""
     found = collections.defaultdict(list)
     for path in sorted(folder.glob("*.parquet")):
-        match = re.fullmatch(r"(\d{4})_(\d\d)(_\d\d)?", path.stem)
+        match = re.fullmatch(r"(\d{4})_(\d\d)(_\d\d(_part\d+)?)?", path.stem)
         if not match:
             raise ValueError(f"Unexpected file name {path.name}")
-        if not years or int(match[1]) in years:
+        if first <= f"{match[1]}-{match[2]}" <= last:
             found[match[1], match[2]].append(path)
     return dict(sorted(found.items()))
+
+
+def missing_days(year, month, group):
+    """Days without a file in a month which has no monthly file."""
+    stems = {path.stem for path in group}
+    if f"{year}_{month}" in stems:
+        return []
+    days = calendar.monthrange(int(year), int(month))[1]
+    return [d for d in range(1, days + 1) if f"{year}_{month}_{d:02}" not in stems]
 
 
 def load(path, recover=()):
@@ -187,6 +197,20 @@ def by_tag(data):
         offset += item["counts"]
 
 
+def upload(url, runs, batch, raw, attempts=10):
+    """Publish one run. Retries are safe, the server recognizes identical content."""
+    for attempt in range(1, attempts + 1):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return publish(url, runs, batch, "time", raw)
+        except (OSError, RuntimeError) as error:
+            # request() reports HTTP errors as RuntimeError. Only 5xx may pass.
+            if attempt == attempts or isinstance(error, RuntimeError) and not str(error).startswith("HTTP 5"):
+                raise
+            print(f"RETRY {attempt} in 5 s: {error}", flush=True)
+            time.sleep(5)
+
+
 def text_tables(db, tags):
     """Existing destination tables: name -> value is text. Reject other layouts."""
     columns = collections.defaultdict(dict)
@@ -215,7 +239,10 @@ def first_live(db, table, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", type=Path)
-    parser.add_argument("--year", type=int, action="append", default=[], help="Repeat to select years (default: all)")
+    parser.add_argument("--from", dest="first", default="", metavar="YYYY-MM", help="First month to import")
+    parser.add_argument("--until", dest="last", default="9999-12", metavar="YYYY-MM", help="Last month to import")
+    parser.add_argument("--allow-incomplete", action="store_true",
+                        help="Import months with missing daily files. Missing days cannot be added later")
     parser.add_argument("--database", required=True)
     parser.add_argument("--user", default="scada")
     parser.add_argument("--port", type=int, default=18081)
@@ -229,13 +256,20 @@ def main():
 
     # Types depend on all files, also when only some years are imported.
     everything = [f for group in months(args.folder).values() for f in group]
-    found = months(args.folder, args.year)
+    found = months(args.folder, args.first, args.last)
     if not found:
         parser.error("No matching files")
+    gaps = {f"{y}-{m}": days for (y, m), group in found.items() if (days := missing_days(y, m, group))}
+    if gaps and not args.allow_incomplete:
+        parser.error(f"Missing daily files: {gaps}. Limit the range with --until or use --allow-incomplete")
     print(f"Checking {len(everything)} files", flush=True)
     counts = scan(everything, args.cache, args.recover_file)
     overall = totals(counts.values())
     selected = totals(counts[f.name] for group in found.values() for f in group)
+    # Without any value the type is unknown, and a wrong guess would block live writes.
+    for tag in sorted(t for t, (_, numbers, strings) in overall.items() if not numbers and not strings):
+        if tag in selected:
+            print(f"SKIPPED {tag}: none of its {selected.pop(tag)[0]} rows has a value")
 
     connect = dict(host="127.0.0.1", port=args.port, user=args.user, sslmode="disable", autocommit=True)
     if args.create_database and not args.dry_run:
@@ -273,6 +307,8 @@ def main():
     for (year, month), group in found.items():
         data = pa.concat_tables([read(path, args.recover_file) for path in group])
         for tag, part in by_tag(data) if len(data) else ():
+            if tag not in selected:
+                continue
             cutoff = cutoffs.get(tag)
             kept = shape(part, texts[tag], cutoff)
             late = pc.sum(pc.greater_equal(part["time"], pa.scalar(cutoff, pa.timestamp("ns", "UTC")))).as_py() if cutoff else 0
@@ -280,8 +316,7 @@ def main():
             duplicates += len(part) - late - len(kept)
             for piece in chunks(kept):
                 for batch, raw in split_payload(piece, "time", ["Type"]):
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        publish(endpoint(urllib.parse.quote(tag)), inventory.get(tag, []), batch, "time", raw)
+                    upload(endpoint(urllib.parse.quote(tag)), inventory.get(tag, []), batch, raw)
                     stored += len(batch)
         del data
         print(f"{year}-{month}: {stored} rows stored, {duplicates} duplicates removed, "
