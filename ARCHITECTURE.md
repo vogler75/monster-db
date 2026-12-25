@@ -20,10 +20,10 @@ flowchart TB
   A --> B["Versioned rows and catalog"]
   B -->|"Checkpoint"| P["Parquet and manifest"]
   SQL -->|"Read"| Q["DataFusion"]
-  IQ --> V
-  PR["PromQL"] --> V
+  IQ --> Q
+  PR["PromQL"] --> Q
   API["GraphQL and console"] --> TX
-  API -->|"Query jobs"| V
+  API -->|"Query jobs"| Q
   Q --> V["Shared read snapshot"]
   V --> B
   V --> P
@@ -40,7 +40,7 @@ The [server package](Cargo.toml) builds one executable. The [library](src/lib.rs
 | [server](src/server.rs), [config](src/config.rs), [tls](src/tls.rs) | Configuration, startup, separate listeners, role changes and shutdown | Start recovery and Raft first. Enable public writes once ready. |
 | [postgres](src/postgres/), [influx](src/influx/), [prometheus](src/prometheus.rs) | Transport, sessions, permissions, error formats and limits | Produce typed requests. Never write raw network input straight to table files. |
 | [schema](src/schema.rs), [DDL](src/sql/ddl.rs) | Databases, tables, stable column IDs, schemas, tag roles and metric names | Immutable version per read snapshot. DDL goes through Raft. |
-| [query](src/sql/query.rs), [provider](src/sql/provider.rs) | SQL planning with DataFusion. InfluxQL and PromQL use dedicated evaluators on the same scan API. | One immutable catalog and data snapshot per query |
+| [SQL](src/sql/query.rs), [InfluxQL](src/influx/fusion.rs), [PromQL](src/prometheus/fusion.rs) | Translate reads into DataFusion plans over the [same table provider](src/sql/provider.rs). Each protocol handles its own result format. | One immutable catalog and data snapshot per query |
 | [session](src/sql/session.rs), [ingest](src/ingest.rs), [receipts](src/receipts.rs) | Session state, local write set, conflicts and retryable requests | One complete command per transaction or measurement batch |
 | [replication](src/replication/) | OpenRaft, elections, transport, durable log entries and snapshots | Deliver only committed entries in index order |
 | [engine](src/engine.rs) | Deterministic application, versions, conflict checks and publication | Shared state for the catalog, rows, tags and retry records |

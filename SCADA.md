@@ -34,6 +34,19 @@ SELECT tag, count("value"), avg("value") FROM readings_sample GROUP BY tag ORDER
 SELECT mean("value") FROM "readings_sample" WHERE time >= '2026-12-24T00:00:00Z' AND time < '2026-12-24T01:10:00Z' GROUP BY time(5m), "tag" fill(none)
 ```
 
+## Verify PromQL with SCADA data
+
+The [read-only test](scripts/test_promql_datafusion.py) uses the local PostgreSQL, Prometheus and GraphQL endpoints. It expects both tables above and tests historical windows on December 24, 2026. Run from `mdb` with psycopg 3 on the Python path.
+
+```powershell
+$env:PYTHONPATH=".local\clients\python"
+python scripts/limited.py 384 test_promql_datafusion.py
+```
+
+For a migration comparison, add `--capture .local\prom-baseline.json` before changing builds and `--compare .local\prom-baseline.json` after restart. Keep the baseline local because it contains labels and values. The test compares the live API responses and independently calculates rolling statistics from raw SQL readings. It also checks the console's GraphQL query jobs.
+
+Try `avg_over_time(readings_value{tag="Meter_Input.Watt"}[5m])` at `2026-12-24T23:59:59Z`. The instant selector uses the latest eligible point. A range function evaluates samples in the interval open on the left and closed on the right.
+
 ## Previous three-voter test
 
 The previous demo used database `scada`, native measurement `readings`, and three independent data roots under `D:\MonsterDB\node-{1,2,3}\data`. Its launcher was archived during cleanup. The import was interrupted. The following query works with both layouts.

@@ -183,20 +183,13 @@ async fn run(
         .map(value::parse_time)
         .transpose()?
         .unwrap_or_else(value::now);
-    let name = db.name.clone();
-    let sql = sql.to_owned();
-    let prom = lang == "PROMQL";
-    if !prom {
-        return influx::flatten(
-            influx::execute(&state, &id, &name, &sql, &cancel).await?,
-            limit,
-        );
+    if lang == "PROMQL" {
+        return prometheus::editor(db, sql, limit, when, &cancel).await;
     }
-    tokio::task::spawn_blocking(move || {
-        prometheus::editor(state.database(&name)?, &sql, limit, when, &cancel)
-    })
-    .await
-    .map_err(Error::internal)?
+    influx::flatten(
+        influx::execute(&state, &id, &db.name, sql, &cancel).await?,
+        limit,
+    )
 }
 pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
     if !id.can_read() {

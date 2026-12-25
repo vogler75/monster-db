@@ -96,7 +96,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='la
 
 | Component | Role |
 | --- | --- |
-| **Apache Arrow + DataFusion** | Execute SQL and InfluxQL over a consistent view of recent writes and Parquet segments. |
+| **Apache Arrow + DataFusion** | Execute SQL, InfluxQL and PromQL over a consistent view of recent writes and Parquet segments. |
 | **Parquet + Zstandard** | Store compressed columns. Time bounds and tag filters help skip unrelated data. |
 | **OpenRaft** | Order committed changes and recover returning voters through log replay or snapshots. |
 | **GraphQL + embedded console** | Inspect replication, create tables, change settings and page through results. |
