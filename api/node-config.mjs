@@ -21,6 +21,7 @@ export function nodeYaml({
   accounts,
   tls,
   anonymous_read_access,
+  anonymous_write_access,
   test_controls,
   graphql,
   ...storage
@@ -33,11 +34,12 @@ export function nodeYaml({
       network: { http, postgres, raft, admin, bind_address, advertise_address },
       storage,
       security:
-        accounts || tls || anonymous_read_access || test_controls
+        accounts || tls || anonymous_read_access || anonymous_write_access || test_controls
           ? {
               accounts,
               tls: tls && { ...tls, peer_fingerprints: byId(tls.peer_fingerprints) },
               anonymous_read_access,
+              anonymous_write_access,
               test_controls: test_controls || undefined,
             }
           : undefined,

@@ -88,6 +88,7 @@ async fn quorum_snapshot_catchup_and_recovery() {
             database: "lab".into(),
             profile: "local-test".into(),
             anonymous_read_access: None,
+            anonymous_write_access: None,
             bind_address: None,
             advertise_address: None,
             tls: None,

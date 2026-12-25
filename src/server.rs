@@ -72,11 +72,16 @@ async fn ping() -> Response {
 }
 async fn write(
     State(app): State<App>,
+    remote: Option<axum::Extension<auth::Identity>>,
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
     body: Bytes,
 ) -> Result<StatusCode> {
-    let id = auth::authenticate(&app.node.config, &headers)?;
+    // Set by the listener for remote peers, which must never inherit local admin.
+    let id = match remote {
+        Some(axum::Extension(id)) => id,
+        None => auth::authenticate(&app.node.config, &headers)?,
+    };
     let db = params
         .get("db")
         .ok_or_else(|| Error::invalid("database required"))?
@@ -337,11 +342,18 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpL
     }
 }
 
+/// Passwordless grants for peers that are not on loopback.
+#[derive(Clone, Default)]
+pub struct LanAccess {
+    pub read: Option<(crate::config::AnonymousAccess, auth::Identity)>,
+    pub write: Option<(crate::config::AnonymousAccess, auth::Identity)>,
+}
+
 pub async fn http(
     listener: TcpListener,
     tls: Option<RustlsConfig>,
     router: Router,
-    lan: Option<(crate::config::AnonymousReadAccess, auth::Identity)>,
+    lan: LanAccess,
     management: Option<Arc<Config>>,
 ) -> std::io::Result<()> {
     let local = tls.is_none();
@@ -352,7 +364,7 @@ pub async fn http(
             async move {
                 use axum::http::{header, uri::Authority};
                 let mut remote_host = None;
-                if let Some((lan, mut identity)) = lan {
+                if lan.read.is_some() || lan.write.is_some() {
                     let Some(connection) = req
                         .extensions()
                         .get::<axum::extract::ConnectInfo<HttpConnection>>()
@@ -369,13 +381,23 @@ pub async fn http(
                         // reachable on the admin listener from a LAN peer.
                         let console =
                             matches!(path, "/" | "/ui" | "/graphql") || path.starts_with("/ui/");
-                        if !lan.allows_connection(peer.ip(), destination)
-                            || !(console
-                                || matches!(path, "/query" | "/ping")
-                                || path.starts_with("/api/v1/"))
-                        {
+                        let allows = |grant: &(crate::config::AnonymousAccess, auth::Identity)| {
+                            grant.0.allows_connection(peer.ip(), destination)
+                        };
+                        let writer = lan.write.filter(allows);
+                        let reader = lan.read.filter(allows);
+                        let grant = if path == "/write" {
+                            writer
+                        } else if path == "/ping" {
+                            reader.or(writer)
+                        } else if console || path == "/query" || path.starts_with("/api/v1/") {
+                            reader
+                        } else {
+                            None
+                        };
+                        let Some((_, mut identity)) = grant else {
                             return StatusCode::FORBIDDEN.into_response();
-                        }
+                        };
                         if console {
                             // Never share query ownership with the loopback administrator.
                             identity.id = format!("{}:lan:{}", identity.id, peer.ip());
@@ -619,23 +641,27 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
         channels.peer,
         rpc::router(node.clone()).merge(crate::management::peer_routes(app.clone())),
     ));
-    let lan = if let Some(lan) = &c.anonymous_read_access {
-        Some((lan.clone(), auth::Identity::anonymous_read_access(&c)?))
-    } else {
-        None
-    };
+    let mut lan = LanAccess::default();
+    if let Some(grant) = &c.anonymous_read_access {
+        lan.read = Some((grant.clone(), auth::Identity::anonymous_read_access(&c)?));
+    }
+    // The admin listener never accepts anonymous writes.
+    let admin_lan = lan.clone();
+    if let Some(grant) = &c.anonymous_write_access {
+        lan.write = Some((grant.clone(), auth::Identity::anonymous_write_access(&c)?));
+    }
     services.spawn(http(
         api,
         channels.public.clone(),
         data_routes(app.clone()),
-        lan.clone(),
+        lan,
         None,
     ));
     services.spawn(http(
         admin,
         channels.public,
         admin_routes(app.clone())?,
-        lan,
+        admin_lan,
         Some(c.clone()),
     ));
     services.spawn(postgres::listen(

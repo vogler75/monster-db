@@ -107,7 +107,11 @@ pub struct Storage {
 pub struct Security {
     /// Passwordless read access from explicit private IPv4 networks. Test use only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    anonymous_read_access: Option<AnonymousReadAccess>,
+    anonymous_read_access: Option<AnonymousAccess>,
+    /// Passwordless Line Protocol writes to `/write` on the HTTP listener from explicit
+    /// private IPv4 networks. Standalone profile only. Test use only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anonymous_write_access: Option<AnonymousAccess>,
     /// Public and peer TLS files, resolved relative to this YAML file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls: Option<Tls>,
@@ -124,6 +128,7 @@ impl Security {
         self.accounts.is_empty()
             && self.tls.is_none()
             && self.anonymous_read_access.is_none()
+            && self.anonymous_write_access.is_none()
             && !self.test_controls
     }
 }
@@ -252,6 +257,7 @@ impl From<NodeFile> for Config {
         } = storage;
         let Security {
             anonymous_read_access,
+            anonymous_write_access,
             tls,
             accounts,
             test_controls,
@@ -285,6 +291,7 @@ impl From<NodeFile> for Config {
             snapshot_bytes_per_second,
             scrub_seconds,
             anonymous_read_access,
+            anonymous_write_access,
             tls,
             accounts,
             test_controls,

@@ -18,7 +18,7 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters` and optional `peers` keyed by integer IDs. |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
 | `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range) and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
-| `security` | Optional `accounts`, `tls`, `anonymous_read_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
+| `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
 | `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
 
 Use separate data directories for each process. Relative paths, including `export_dir` and TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
@@ -43,6 +43,23 @@ security:
 ```
 
 The list is required and cannot be empty. Clients can connect to any private IPv4 address on which the service listens. HTTP clients must use the destination IP as the host. Each range must lie entirely within private IPv4 space. Specify the network address with host bits cleared, or use /32 for a single client.
+
+## Passwordless LAN writes
+
+`anonymous_write_access` lets listed clients send Line Protocol to `POST /write` on the `network.http` listener without credentials. It requires the `standalone` profile and is off by default. **Anyone in the listed networks can add or overwrite points in that database, and traffic is unencrypted.** List single hosts with /32 where possible.
+
+```yaml
+network:
+  http: 0.0.0.0:8086
+  advertise_address: 127.0.0.1
+security:
+  anonymous_write_access:
+    allowed_cidrs:
+      - 192.168.1.20/32
+    database: scada
+```
+
+The CIDR rules match those for reads, and the two settings are independent. A write grant gives no access to queries, the console, GraphQL or PostgreSQL. Such clients can also call `/ping`. Clients that create the database before writing, such as Telegraf, must skip that step unless they also have read access (`skip_database_creation = true`).
 
 ## Editor validation
 

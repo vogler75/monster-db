@@ -109,8 +109,8 @@
       },
       "additionalProperties": false
     },
-    "AnonymousReadAccess": {
-      "description": "Passwordless reads from explicit private IPv4 ranges in a test lab.",
+    "AnonymousAccess": {
+      "description": "Passwordless access from explicit private IPv4 ranges in a test lab.",
       "type": "object",
       "required": [
         "allowed_cidrs",
@@ -277,7 +277,18 @@
           "description": "Passwordless read access from explicit private IPv4 networks. Test use only.",
           "anyOf": [
             {
-              "$ref": "#/definitions/AnonymousReadAccess"
+              "$ref": "#/definitions/AnonymousAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "anonymous_write_access": {
+          "description": "Passwordless Line Protocol writes to `/write` on the HTTP listener from explicit private IPv4 networks. Standalone profile only. Test use only.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AnonymousAccess"
             },
             {
               "type": "null"

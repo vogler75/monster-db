@@ -34,6 +34,16 @@ test("Anonymous read access requires explicit client networks", () => {
   assert.equal(check(node), false)
 })
 
+test("Anonymous write access requires explicit client networks", () => {
+  const node = example("standalone-lan")
+  node.security.anonymous_write_access = { database: "lab", allowed_cidrs: ["192.168.1.0/24"] }
+  assert(check(node), JSON.stringify(check.errors))
+  node.security.anonymous_write_access.allowed_cidrs = []
+  assert.equal(check(node), false)
+  delete node.security.anonymous_write_access.allowed_cidrs
+  assert.equal(check(node), false)
+})
+
 test("schema rejects unknown, misplaced, missing and out-of-range settings", () => {
   for (const edit of [
     (n) => {

@@ -16,6 +16,10 @@ network:
 storage:
   data_dir: lan-data
 security:
+  # Optional passwordless Line Protocol writes to /write. See docs/configuration.md.
+  # anonymous_write_access:
+  #   allowed_cidrs: [192.168.1.20/32]
+  #   database: lab
   anonymous_read_access:
     allowed_cidrs:
       - 192.168.1.0/24

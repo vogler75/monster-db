@@ -1,5 +1,5 @@
 //! Credentials for the secure profile are high-entropy generated access tokens.
-//! Local test mode is constrained to loopback. Anonymous readers have one database and no writes.
+//! Local test mode is constrained to loopback. Anonymous grants are scoped to one database.
 use crate::{
     config::{Access, Config},
     error::{Error, Result},
@@ -26,6 +26,17 @@ impl Identity {
         Ok(Self {
             id: cfg.database.clone(),
             role: Access::Reader,
+            databases: vec![lan.database.clone()],
+        })
+    }
+    pub fn anonymous_write_access(cfg: &Config) -> Result<Self> {
+        let lan = cfg
+            .anonymous_write_access
+            .as_ref()
+            .ok_or_else(Error::forbidden)?;
+        Ok(Self {
+            id: format!("{}:anonymous-writer", cfg.database),
+            role: Access::Writer,
             databases: vec![lan.database.clone()],
         })
     }
