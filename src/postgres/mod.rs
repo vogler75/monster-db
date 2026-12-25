@@ -45,7 +45,7 @@ struct Prepared {
 }
 #[derive(Clone)]
 struct Pg {
-    lan_reader: bool,
+    anonymous_read_access: bool,
     node: Replica,
     session: Arc<Mutex<Session>>,
     manager: Arc<ConnectionManager>,
@@ -123,8 +123,8 @@ impl StartupHandler for Pg {
             .cloned()
             .unwrap_or_else(|| cfg.database.clone());
         let mut identity = auth::login(cfg, Some(&user), token.as_bytes()).map_err(fatal)?;
-        if self.lan_reader {
-            identity = auth::Identity::lan_reader(cfg).map_err(fatal)?;
+        if self.anonymous_read_access {
+            identity = auth::Identity::anonymous_read_access(cfg).map_err(fatal)?;
         }
         identity.check(&db).map_err(fatal)?;
         let current = self.node.read().await.map_err(fatal)?;
@@ -452,10 +452,13 @@ pub async fn listen(
     let connections = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
         let (socket, peer) = listener.accept().await?;
-        let lan_reader = node.config.lan_reader.is_some() && !peer.ip().is_loopback();
-        if lan_reader
-            && !node.config.lan_reader.as_ref().is_some_and(|r| {
-                r.allows(peer.ip()) && socket.local_addr().is_ok_and(|addr| addr.ip() == r.address)
+        let anonymous_read_access =
+            node.config.anonymous_read_access.is_some() && !peer.ip().is_loopback();
+        if anonymous_read_access
+            && !node.config.anonymous_read_access.as_ref().is_some_and(|r| {
+                socket
+                    .local_addr()
+                    .is_ok_and(|addr| r.allows_connection(peer.ip(), addr.ip()))
             })
         {
             continue;
@@ -465,7 +468,7 @@ pub async fn listen(
             continue;
         };
         let handlers = Handlers(Arc::new(Pg {
-            lan_reader,
+            anonymous_read_access,
             node: node.clone(),
             session: Arc::new(Mutex::new(Session::new(&node.config.database, ""))),
             manager: manager.clone(),

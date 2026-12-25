@@ -53,7 +53,7 @@ Stop the process with Ctrl+C. To keep the data, restart the same directory witho
 
 ## Single-node configuration examples
 
-[Standalone](examples/standalone.yaml) uses the loopback ports above. [Standalone LAN](examples/standalone-lan.yaml) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `security.lan_reader.address` to the server's private IPv4 address. Clients on that /24 subnet can open the dashboard at port 8089 using that address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
+[Standalone](examples/standalone.yaml) uses the loopback ports above. [Standalone LAN](examples/standalone-lan.yaml) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `security.anonymous_read_access.allowed_cidrs` to the trusted client networks. Clients in those networks can open the dashboard at port 8089 using the server’s private IPv4 address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
 
 The localhost example allows a separate GraphQL frontend at `http://localhost:5173`. The LAN example demonstrates `["*"]` for a test database. **Any website reachable from a browser with access to that node can read its data.** Replace the wildcard with your trusted origins or `[]` for same-origin only. See [GraphQL CORS](MANAGEMENT.md#graphql-cors).
 

@@ -24,6 +24,17 @@ pub struct Database {
     pub views: BTreeMap<String, View>,
 }
 impl Database {
+    pub(crate) fn segments<'a>(
+        &'a self,
+        table: &'a Table,
+    ) -> impl Iterator<Item = crate::table::SegmentInfo> {
+        let archive =
+            crate::archive::mounted(self).filter(|a| a.catalog.schema.id == table.schema.id);
+        table
+            .segments()
+            .chain(archive.into_iter().flat_map(|a| a.segments()))
+    }
+
     fn new(name: &str) -> Self {
         Self {
             name: name.into(),

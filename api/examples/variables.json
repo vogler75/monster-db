@@ -9,6 +9,9 @@
   "ExploreDatabase": {
     "db": "db-lab"
   },
+  "TableSegments": {
+    "id": "tbl-log"
+  },
   "InspectTable": {
     "id": "tbl-log"
   },

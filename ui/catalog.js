@@ -307,6 +307,74 @@ function drop(item, reload) {
   )
 }
 
+function parquetFiles(id) {
+  const body = div("", note("Loading files…"))
+  const summary = span("muted")
+  const history = [null]
+  async function load(after) {
+    body.querySelectorAll("button").forEach((control) => (control.disabled = true))
+    try {
+      const { segments } = await api("TableSegments", { id, after })
+      const { items, totalCount, totalBytes, pageInfo } = segments
+      summary.textContent =
+        number(totalCount) + (totalCount === "1" ? " file · " : " files · ") + bytes(totalBytes)
+      if (!items.length) {
+        body.replaceChildren(empty("No Parquet files yet. Pending writes appear after checkpoint."))
+        return
+      }
+      const rows = items.map((file) => [
+        mono(file.fileName),
+        words(file.source),
+        number(file.rowCount),
+        el("span", { title: number(file.sizeBytes) + " bytes" }, bytes(file.sizeBytes)),
+        file.minTime ?? "—",
+        file.maxTime ?? "—",
+      ])
+      const page = history.length
+      body.replaceChildren(
+        table(
+          ["File", "Source", "Stored rows", "Size", "Earliest (UTC)", "Latest (UTC)"],
+          rows,
+          "parquet-files"
+        ),
+        div(
+          "segment-pages",
+          button(
+            "Previous",
+            () => {
+              history.pop()
+              return load(history.at(-1))
+            },
+            null,
+            "small",
+            { disabled: page === 1 }
+          ),
+          note("Page " + page),
+          button(
+            "Next",
+            () => {
+              history.push(pageInfo.endCursor)
+              return load(pageInfo.endCursor)
+            },
+            null,
+            "small",
+            { disabled: !pageInfo.hasNextPage }
+          )
+        )
+      )
+    } catch (error) {
+      summary.textContent = ""
+      body.replaceChildren(empty(error.message, button("Reload files", refresh, null, "small")))
+    }
+  }
+  function refresh() {
+    history.length = 1
+    return load(null)
+  }
+  refresh()
+  return section("Parquet files", body, summary)
+}
+
 async function inspect(target, db, summary, views, reload) {
   const { table: t } = await api("InspectTable", { id: summary.id })
   if (!t) throw Error("This table changed. Refresh the catalog and try again.")
@@ -390,6 +458,7 @@ async function inspect(target, db, summary, views, reload) {
       editable() && button("Add column", () => defineTable(db, t, reload), "add", "small")
     ),
     section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
+    parquetFiles(t.id),
     section(
       "Grafana measurements",
       mapped.length
@@ -468,11 +537,11 @@ export async function catalog(root, reload) {
     tableList.replaceChildren(
       ...visible.map((t) =>
         button(
-          t.name,
+          span("table-label", span("", t.name), el("small", null, bytes(t.parquetBytes))),
           () => pick(t),
           t.kind === "TIME_SERIES" ? "chart" : "table",
           "navrow" + (current === t.id ? " selected" : ""),
-          { title: t.name }
+          { title: t.name + " · " + number(t.parquetBytes) + " Parquet bytes", "aria-label": t.name }
         )
       )
     )

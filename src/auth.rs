@@ -1,5 +1,5 @@
 //! Credentials for the secure profile are high-entropy generated access tokens.
-//! Local test mode is constrained to loopback. LAN readers have one database and no writes.
+//! Local test mode is constrained to loopback. Anonymous readers have one database and no writes.
 use crate::{
     config::{Access, Config},
     error::{Error, Result},
@@ -18,8 +18,11 @@ pub struct Identity {
     pub databases: Vec<String>,
 }
 impl Identity {
-    pub fn lan_reader(cfg: &Config) -> Result<Self> {
-        let lan = cfg.lan_reader.as_ref().ok_or_else(Error::forbidden)?;
+    pub fn anonymous_read_access(cfg: &Config) -> Result<Self> {
+        let lan = cfg
+            .anonymous_read_access
+            .as_ref()
+            .ok_or_else(Error::forbidden)?;
         Ok(Self {
             id: cfg.database.clone(),
             role: Access::Reader,

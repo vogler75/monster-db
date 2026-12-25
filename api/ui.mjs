@@ -100,6 +100,19 @@ try {
       await nav("Databases")
       await click("telemetry")
       await shown("payload")
+      await shown("Parquet files")
+      await at(".parquet-files code").first().waitFor()
+      const header = await at(".parquet-files th").first().boundingBox()
+      const cell = await at(".parquet-files td").first().boundingBox()
+      assert.equal(header.x, cell.x)
+      const files = await pg.query(
+        "SELECT file_name FROM monsterdb.segments WHERE table_name = 'telemetry' ORDER BY file_name"
+      )
+      assert.ok(files.rows.length > 0)
+      assert.deepEqual(
+        (await at(".parquet-files code").allTextContents()).sort(),
+        files.rows.map((row) => row.file_name)
+      )
       await snap("catalog")
       await click("Publish measurement")
       await label("Measurement name").fill("devices")
@@ -237,6 +250,7 @@ try {
         "NodeHistory",
         "ExploreDatabase",
         "InspectTable",
+        "TableSegments",
         "NewTable",
         "NewDatabase",
         "ExtendTable",

@@ -29,12 +29,42 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 |---|---|---|
 | Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase` | Paginated databases and tables, sizes and estimated row counts |
-| Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, roles and index status. Confirm name and revision before dropping a table. |
+| Tables | `InspectTable`, `TableSegments`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, indexes and Parquet usage. Confirm name and revision before dropping a table. |
 | Grafana mapping | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement. Removing the view preserves the data. |
 | Query editor | `Execute`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
 The embedded [console](ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](OPERATIONS.md) for operator tasks.
+
+## Parquet files per table
+
+Open **Databases** and select a table. The table list shows compressed Parquet bytes. The **Parquet files** section shows each referenced file, its source, stored rows, size and available UTC time bounds. Hover over a size for exact bytes.
+
+Run this SQL in the database that owns the table.
+
+```sql
+SELECT database_name, table_name, file_name, source, row_count,
+       size_bytes, min_time, max_time
+FROM monsterdb.segments
+WHERE table_name = 'readings'
+ORDER BY min_time, file_name;
+```
+
+For GraphQL use the table ID from `ExploreDatabase`. The [TableSegments example](api/examples/dashboard.graphql) requests 25 files per page.
+
+```graphql
+query Storage($id: ID!, $after: String) {
+  segments(tableId: $id, first: 25, after: $after) {
+    totalCount totalBytes
+    items { databaseName tableName fileName source rowCount sizeBytes minTime maxTime }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+```
+
+Pass `endCursor` as `after` while `hasNextPage` is true. Restart from the first page on `STALE_CURSOR`. Totals cover all pages.
+
+Each row represents a file reference on the responding node. Sources are `checkpoint`, `bulk` and `archive`. Stored rows can include older versions and deletion markers. Pending writes appear after checkpoint. Time bounds are null for ordinary tables and files without usable timestamp statistics. Sizes count compressed file bytes per table, excluding logs, indexes in memory and obsolete files. Shared files can contribute to multiple tables. Compaction may produce different files on each node.
 
 ## Connect a client
 

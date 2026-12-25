@@ -85,6 +85,39 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
             })).collect::<Vec<_>>();
             pagination::list(id, &format!("databases/{}", list.len()), args, list)
         }
+        "segments" => {
+            use sha2::{Digest, Sha256};
+            let (db, table) = find_table(s, id, str_field(args, "tableId")?)?;
+            let files = db.segments(table).collect::<Vec<_>>();
+            // Compaction can change the inventory without changing the table revision.
+            let mut digest = Sha256::new();
+            for file in &files {
+                digest.update(file.file_name.as_bytes());
+                digest.update([0]);
+            }
+            let scope = format!(
+                "segments/{}/{}",
+                table.schema.id,
+                crate::storage::hex(&digest.finalize())
+            );
+            let (range, info) = pagination::page(id, &scope, files.len(), args, None)?;
+            let rows = files[range]
+                .iter()
+                .map(|file| {
+                    json!({
+                        "databaseName": db.name, "tableName": table.schema.name,
+                        "fileName": file.file_name, "source": file.source,
+                        "rowCount": file.rows.to_string(), "sizeBytes": file.bytes.to_string(),
+                        "minTime": file.bounds.map(|(start, _)| crate::value::timestamp(start)),
+                        "maxTime": file.bounds.map(|(_, end)| crate::value::timestamp(end)),
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(
+                json!({"items": rows, "pageInfo": info, "totalCount": files.len().to_string(),
+                "totalBytes": files.iter().map(|file|file.bytes).sum::<u64>().to_string()}),
+            )
+        }
         "table" => {
             Ok(find_table(s, id, str_field(args, "id")?).map_or(J::Null, |(d, t)| table(d, t)))
         }
@@ -278,6 +311,42 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
 mod tests {
     use super::*;
     use crate::config::Access;
+    #[test]
+    fn segment_pages_follow_table_visibility() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let mut user = Identity {
+            id: "reader".into(),
+            role: Access::Reader,
+            databases: vec!["lab".into()],
+        };
+        let cmd = crate::ingest::prepare(&state, "lab", "sensor v=1 0\nsensor v=2 86400", "s", 0)?;
+        state.apply(&cmd, 1)?;
+        let args = json!({"tableId": state.table("lab", "sensor")?.schema.id, "first": 1});
+        assert_eq!(query(&state, &user, "segments", &args)?["totalCount"], "0");
+        let (snapshot, _) = state.checkpoint(dir.path(), false)?;
+        let page = query(&snapshot, &user, "segments", &args)?;
+        assert_eq!(page["totalCount"], "2");
+        assert_eq!(page["items"][0]["minTime"], crate::value::timestamp(0));
+        assert_eq!(page["pageInfo"]["hasNextPage"], true);
+        let mut next = args.clone();
+        next["after"] = page["pageInfo"]["endCursor"].clone();
+        let last = query(&snapshot, &user, "segments", &next)?;
+        assert_eq!(last["pageInfo"]["hasNextPage"], false);
+        assert_ne!(last["items"][0]["fileName"], page["items"][0]["fileName"]);
+        assert_eq!(
+            page["totalBytes"],
+            snapshot.table("lab", "sensor")?.bytes().to_string()
+        );
+        assert_eq!(
+            query(&state, &user, "segments", &next).unwrap_err().code,
+            "STALE_CURSOR"
+        );
+        user.databases.clear();
+        assert!(query(&snapshot, &user, "segments", &args).is_err());
+        Ok(())
+    }
+
     #[test]
     fn contract_examples() -> Result<()> {
         for spec in [

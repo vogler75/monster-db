@@ -72,16 +72,22 @@ pub struct Account {
     #[serde(default)]
     pub databases: Vec<String>,
 }
-/// Explicit opt-in for passwordless reads from one private IPv4 /24 in a test lab.
+/// Passwordless reads from explicit private IPv4 ranges in a test lab.
 #[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct LanReader {
-    pub address: std::net::Ipv4Addr,
+pub struct AnonymousReadAccess {
+    /// Allowed client networks in private IPv4 CIDR notation. Use /32 for one host.
+    #[schemars(with = "Vec<String>", length(min = 1))]
+    pub allowed_cidrs: Vec<ipnet::Ipv4Net>,
     pub database: String,
 }
-impl LanReader {
+impl AnonymousReadAccess {
+    pub fn allows_connection(&self, peer: IpAddr, local: IpAddr) -> bool {
+        matches!(local, IpAddr::V4(v) if v.is_private()) && self.allows(peer)
+    }
+
     pub fn allows(&self, ip: IpAddr) -> bool {
-        matches!(ip, IpAddr::V4(v) if v.is_private() && v.octets()[..3] == self.address.octets()[..3])
+        matches!(ip, IpAddr::V4(v) if v.is_private() && self.allowed_cidrs.iter().any(|net| net.contains(&v)))
     }
 }
 #[derive(schemars::JsonSchema, Clone, Default, Deserialize, Serialize)]
@@ -126,7 +132,7 @@ impl Graphql {
 #[derive(Clone)]
 pub struct Config {
     pub graphql: Graphql,
-    pub lan_reader: Option<LanReader>,
+    pub anonymous_read_access: Option<AnonymousReadAccess>,
     /// Overrides only the three client listener IPs, never Raft.
     pub bind_address: Option<IpAddr>,
     /// Client IP published in peer records. Ports come from the endpoints.
@@ -252,23 +258,32 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.graphql.validate()?;
         if self.profile != "standalone"
-            && (self.profile == "lan-read-test") != self.lan_reader.is_some()
+            && (self.profile == "lan-read-test") != self.anonymous_read_access.is_some()
         {
             return Err(Error::invalid(
-                "lan-read-test requires an explicit lan_reader",
+                "lan-read-test requires an explicit anonymous_read_access",
             ));
         }
-        if let Some(lan) = &self.lan_reader {
+        if let Some(lan) = &self.anonymous_read_access {
             validate_name(&lan.database)?;
-            if !lan.address.is_private() || self.test_controls || self.bind_address.is_some() {
+            if lan.allowed_cidrs.is_empty()
+                || lan.allowed_cidrs.iter().any(|net| {
+                    net.addr() != net.network()
+                        || !net.network().is_private()
+                        || !net.broadcast().is_private()
+                })
+            {
                 return Err(Error::invalid(
-                    "LAN reads require a private IPv4 address and scoped data listeners",
+                    "anonymous_read_access.allowed_cidrs requires one or more private IPv4 networks with zero host bits",
                 ));
+            }
+            if self.test_controls || self.bind_address.is_some() {
+                return Err(Error::invalid("LAN reads require scoped data listeners"));
             }
         }
         let listeners = self.listeners().addresses();
         for (i, addr) in listeners.iter().enumerate() {
-            let lan_data = self.lan_reader.is_some()
+            let lan_data = self.anonymous_read_access.is_some()
                 && (*addr == self.http
                     || *addr == self.postgres
                     || (self.profile == "standalone" && *addr == self.admin))
@@ -497,21 +512,59 @@ mod tests {
         assert_eq!(copy.admin.to_string(), "127.0.0.1:8089");
     }
     #[test]
-    fn standalone_http_requires_explicit_lan_reader() {
+    fn anonymous_read_access_matches_only_listed_clients() {
+        let reader = AnonymousReadAccess {
+            allowed_cidrs: vec![
+                "192.168.1.128/25".parse().unwrap(),
+                "10.1.2.3/32".parse().unwrap(),
+            ],
+            database: "lab".into(),
+        };
+        let client = "10.1.2.3".parse().unwrap();
+        assert!(reader.allows_connection(client, "192.168.1.7".parse().unwrap()));
+        assert!(!reader.allows_connection(client, "203.0.113.1".parse().unwrap()));
+        for ip in ["192.168.1.128", "192.168.1.254", "10.1.2.3"] {
+            assert!(reader.allows(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["192.168.1.127", "10.1.2.4", "::1"] {
+            assert!(!reader.allows(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn anonymous_read_access_requires_private_network_addresses() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = Config::init_local(&root.path().join("test"), "lab", 8086).unwrap();
+        for cidr in [
+            None,
+            Some("192.168.1.7/24"),
+            Some("10.0.0.0/7"),
+            Some("203.0.113.0/24"),
+        ] {
+            cfg.anonymous_read_access = Some(AnonymousReadAccess {
+                allowed_cidrs: cidr.into_iter().map(|s| s.parse().unwrap()).collect(),
+                database: "lab".into(),
+            });
+            assert!(cfg.validate().is_err(), "{cidr:?}");
+        }
+    }
+
+    #[test]
+    fn standalone_http_requires_explicit_anonymous_read_access() {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = Config::init_local(&root.path().join("test"), "lab", 8086).unwrap();
         cfg.http = "0.0.0.0:8086".parse().unwrap();
         cfg.advertise_address = Some("127.0.0.1".parse().unwrap());
         assert!(cfg.validate().is_err());
-        cfg.lan_reader = Some(LanReader {
-            address: "192.168.1.7".parse().unwrap(),
+        cfg.anonymous_read_access = Some(AnonymousReadAccess {
+            allowed_cidrs: vec!["192.168.1.0/24".parse().unwrap()],
             database: "lab".into(),
         });
         cfg.validate().unwrap();
         cfg.admin = "0.0.0.0:8089".parse().unwrap();
         cfg.validate().unwrap();
         cfg.http = "127.0.0.1:8086".parse().unwrap();
-        cfg.lan_reader = None;
+        cfg.anonymous_read_access = None;
         assert!(cfg.validate().is_err());
     }
     #[test]
@@ -541,12 +594,12 @@ mod tests {
         cfg.advertise_address = Some("127.0.0.1".parse().unwrap());
         cfg.postgres = "0.0.0.0:8081".parse().unwrap();
         assert!(cfg.validate().is_err());
-        cfg.lan_reader = Some(LanReader {
-            address: "192.168.10.1".parse().unwrap(),
+        cfg.anonymous_read_access = Some(AnonymousReadAccess {
+            allowed_cidrs: vec!["192.168.10.0/24".parse().unwrap()],
             database: "lab".into(),
         });
         cfg.validate().unwrap();
-        let reader = cfg.lan_reader.as_ref().unwrap();
+        let reader = cfg.anonymous_read_access.as_ref().unwrap();
         assert!(reader.allows("192.168.10.9".parse().unwrap()));
         assert!(!reader.allows("192.168.11.9".parse().unwrap()));
         assert!(!reader.allows("203.0.113.1".parse().unwrap()));

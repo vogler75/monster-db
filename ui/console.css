@@ -727,6 +727,40 @@ tbody tr:hover {
   font-weight: 500;
   gap: 9px;
 }
+.table-label,
+.segment-pages {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.table-label {
+  flex: 1;
+  min-width: 0;
+  justify-content: space-between;
+}
+.table-label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.table-label small {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.parquet-files td:nth-child(n + 5) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.parquet-files code {
+  display: block;
+  width: 23ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.segment-pages {
+  justify-content: flex-end;
+  padding: 10px 16px;
+}
 .button.navrow.selected {
   background: var(--pale);
   color: var(--hover);

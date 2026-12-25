@@ -19,7 +19,7 @@ pub struct NodeFile {
     /// Data directory and persistence policies.
     pub storage: Storage,
     /// Authentication, TLS and optional private test network access.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Security::is_empty")]
     pub security: Security,
     /// Cross-origin policy for the management API.
     #[serde(default)]
@@ -102,9 +102,9 @@ pub struct Storage {
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Security {
-    /// Passwordless read access from the configured private IPv4 /24. Test use only.
+    /// Passwordless read access from explicit private IPv4 networks. Test use only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    lan_reader: Option<LanReader>,
+    anonymous_read_access: Option<AnonymousReadAccess>,
     /// Public and peer TLS files, resolved relative to this YAML file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls: Option<Tls>,
@@ -112,8 +112,17 @@ pub struct Security {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accounts: Vec<Account>,
     /// Enable fault injection in instrumented test builds only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     test_controls: bool,
+}
+
+impl Security {
+    fn is_empty(&self) -> bool {
+        self.accounts.is_empty()
+            && self.tls.is_none()
+            && self.anonymous_read_access.is_none()
+            && !self.test_controls
+    }
 }
 
 impl NodeFile {
@@ -230,7 +239,7 @@ impl From<NodeFile> for Config {
             scrub_seconds,
         } = storage;
         let Security {
-            lan_reader,
+            anonymous_read_access,
             tls,
             accounts,
             test_controls,
@@ -262,7 +271,7 @@ impl From<NodeFile> for Config {
             checkpoint_seconds,
             snapshot_bytes_per_second,
             scrub_seconds,
-            lan_reader,
+            anonymous_read_access,
             tls,
             accounts,
             test_controls,

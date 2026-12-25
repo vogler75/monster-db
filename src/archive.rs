@@ -71,6 +71,19 @@ pub fn mounted(db: &Database) -> Option<&'static Arc<Archive>> {
         .filter(|a| a.database == db.name && !db.tables.contains_key(&a.catalog.schema.name))
 }
 impl Archive {
+    pub(crate) fn segments(&self) -> impl Iterator<Item = crate::table::SegmentInfo> {
+        self.parts.iter().map(|part| {
+            let info = &part.info;
+            crate::table::SegmentInfo {
+                file_name: info.file.clone(),
+                source: "archive",
+                rows: info.rows,
+                bytes: info.local.0,
+                bounds: info.min_ns.zip(info.max_ns),
+            }
+        })
+    }
+
     fn open(root: &Path) -> anyhow::Result<Self> {
         let mount: Mount = serde_json::from_slice(&fs::read(root.join("mount.json"))?)?;
         validate_name(&mount.database)?;

@@ -65,7 +65,7 @@ for (const path of ["/cluster/status", "/bulk?db=" + encodeURIComponent(db) + "&
   assert.equal((await fetch(lan + path)).status, 403)
 }
 assert.equal((await fetch(lan + "/ui/", { headers: { origin: local } })).status, 403)
-console.info("PASS LAN reader, localhost administrator and restricted management routes")
+console.info("PASS anonymous reader, localhost administrator and restricted management routes")
 
 const executablePath =
   process.env.MDB_CHROME ||

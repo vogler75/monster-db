@@ -313,11 +313,29 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
     let r = r.route("/test/{action}", post(test_control));
     Ok(r.with_state(app))
 }
+
+#[derive(Clone, Copy)]
+struct HttpConnection {
+    peer: std::net::SocketAddr,
+    local: Option<std::net::IpAddr>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>
+    for HttpConnection
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        Self {
+            peer: *stream.remote_addr(),
+            local: stream.io().local_addr().ok().map(|addr| addr.ip()),
+        }
+    }
+}
+
 pub async fn http(
     listener: TcpListener,
     tls: Option<RustlsConfig>,
     router: Router,
-    lan: Option<(crate::config::LanReader, auth::Identity)>,
+    lan: Option<(crate::config::AnonymousReadAccess, auth::Identity)>,
     management: Option<Arc<Config>>,
 ) -> std::io::Result<()> {
     let local = tls.is_none();
@@ -329,19 +347,23 @@ pub async fn http(
                 use axum::http::{header, uri::Authority};
                 let mut remote_host = None;
                 if let Some((lan, mut identity)) = lan {
-                    let Some(peer) = req
+                    let Some(connection) = req
                         .extensions()
-                        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                        .get::<axum::extract::ConnectInfo<HttpConnection>>()
                     else {
                         return StatusCode::FORBIDDEN.into_response();
                     };
+                    let peer = connection.peer;
                     if !peer.ip().is_loopback() {
+                        let Some(destination) = connection.local else {
+                            return StatusCode::FORBIDDEN.into_response();
+                        };
                         let path = req.uri().path();
                         // Only the console and reader-aware GraphQL handlers may be
                         // reachable on the admin listener from a LAN peer.
                         let console =
                             matches!(path, "/" | "/ui" | "/graphql") || path.starts_with("/ui/");
-                        if !lan.allows(peer.ip())
+                        if !lan.allows_connection(peer.ip(), destination)
                             || !(console
                                 || matches!(path, "/query" | "/ping")
                                 || path.starts_with("/api/v1/"))
@@ -352,7 +374,7 @@ pub async fn http(
                             // Never share query ownership with the loopback administrator.
                             identity.id = format!("{}:lan:{}", identity.id, peer.ip());
                         }
-                        remote_host = Some(lan.address);
+                        remote_host = Some(destination);
                         req.extensions_mut().insert(identity);
                     }
                 }
@@ -411,10 +433,12 @@ pub async fn http(
                                     auth::Identity {
                                         id: cfg.database.clone(),
                                         role: crate::config::Access::Reader,
-                                        databases: vec![cfg.lan_reader.as_ref().map_or_else(
-                                            || cfg.database.clone(),
-                                            |lan| lan.database.clone(),
-                                        )],
+                                        databases: vec![
+                                            cfg.anonymous_read_access.as_ref().map_or_else(
+                                                || cfg.database.clone(),
+                                                |lan| lan.database.clone(),
+                                            ),
+                                        ],
                                     }
                                 };
                             reader.id = format!(
@@ -446,7 +470,7 @@ pub async fn http(
     } else {
         axum::serve(
             listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            router.into_make_service_with_connect_info::<HttpConnection>(),
         )
         .await
     }
@@ -589,8 +613,8 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
         channels.peer,
         rpc::router(node.clone()).merge(crate::management::peer_routes(app.clone())),
     ));
-    let lan = if let Some(lan) = &c.lan_reader {
-        Some((lan.clone(), auth::Identity::lan_reader(&c)?))
+    let lan = if let Some(lan) = &c.anonymous_read_access {
+        Some((lan.clone(), auth::Identity::anonymous_read_access(&c)?))
     } else {
         None
     };

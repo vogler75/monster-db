@@ -6,6 +6,26 @@ use crate::{
     storage::{Block, DiskRow, Options, Segment},
     value::{Row, Value},
 };
+pub(crate) struct SegmentInfo {
+    pub file_name: String,
+    pub source: &'static str,
+    pub rows: usize,
+    pub bytes: u64,
+    pub bounds: Option<(i64, i64)>,
+}
+
+impl SegmentInfo {
+    fn native(meta: &Segment, source: &'static str, bounds: Option<(i64, i64)>) -> Self {
+        Self {
+            file_name: format!("{}.parquet", meta.hash),
+            source,
+            rows: meta.rows,
+            bytes: meta.size,
+            bounds,
+        }
+    }
+}
+
 const SEGMENT_ROWS: usize = 32768;
 const MINUTE: i64 = 60_000_000_000;
 type SharedKey = Arc<[u8]>;
@@ -227,6 +247,18 @@ impl Table {
             .values()
             .flat_map(|p| &p.blocks)
             .chain(self.runs.values().map(|r| &r.block))
+    }
+    pub(crate) fn segments(&self) -> impl Iterator<Item = SegmentInfo> {
+        let blocks = self.parts.values().flat_map(|p| &p.blocks).map(|block| {
+            SegmentInfo::native(&block.meta, "checkpoint", block.time_bounds(&self.schema))
+        });
+        blocks.chain(self.runs.values().map(|run| {
+            SegmentInfo::native(
+                &run.meta.segment,
+                "bulk",
+                Some((run.meta.start, run.meta.end)),
+            )
+        }))
     }
     pub fn bytes(&self) -> u64 {
         self.files().map(|b| b.meta.size).sum()

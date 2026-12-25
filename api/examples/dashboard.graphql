@@ -44,6 +44,14 @@ query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
   }
 }
 
+query TableSegments($id: ID!, $after: String) {
+  segments(tableId: $id, first: 25, after: $after) {
+    totalCount totalBytes
+    items { fileName source rowCount sizeBytes minTime maxTime }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+
 query InspectTable($id: ID!) {
   table(id: $id) {
     name revision primaryKey

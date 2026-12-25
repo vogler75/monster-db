@@ -22,6 +22,18 @@ test("YAML examples match the generated node schema", () => {
   }
 })
 
+test("Anonymous read access requires explicit client networks", () => {
+  const node = example("standalone-lan")
+  const reader = node.security.anonymous_read_access
+  reader.address = "192.168.1.7"
+  assert.equal(check(node), false)
+  delete reader.address
+  delete reader.allowed_cidrs
+  assert.equal(check(node), false)
+  reader.allowed_cidrs = []
+  assert.equal(check(node), false)
+})
+
 test("schema rejects unknown, misplaced, missing and out-of-range settings", () => {
   for (const edit of [
     (n) => {
@@ -31,7 +43,7 @@ test("schema rejects unknown, misplaced, missing and out-of-range settings", () 
       n.node_id = 1
     },
     (n) => {
-      n.security.typo = true
+      n.security = { typo: true }
     },
     (n) => {
       delete n.network.admin

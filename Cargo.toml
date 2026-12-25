@@ -29,6 +29,7 @@ futures = "0.3"
 hmac = "0.13"
 imbl = { version = "7", features = ["serde"] }
 influxdb-line-protocol = "2"
+ipnet = { version = "2", features = ["serde"] }
 openraft = { version = "0.10.2", features = ["serde","type-alias"] }
 parking_lot = "0.12"
 parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "snap"] }

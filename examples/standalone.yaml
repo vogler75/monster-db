@@ -19,8 +19,6 @@ storage:
   checkpoint_seconds: 30
   scrub_seconds: 86400
   snapshot_bytes_per_second: 33554432
-security:
-  test_controls: false
 graphql:
   allowed_origins:
     - http://localhost:5173

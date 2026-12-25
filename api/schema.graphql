@@ -24,6 +24,8 @@ type Query {
   databases(first: Int! = 50, after: String): DatabasePage!
   tables(databaseId: ID!, first: Int! = 50, after: String): TablePage!
   table(id: ID!): Table
+  "Parquet files referenced by this table on the responding node."
+  segments(tableId: ID!, first: Int! = 50, after: String): SegmentPage!
   influxViews(databaseId: ID!, first: Int! = 50, after: String): InfluxViewPage!
   settings(target: ConfigTarget!): Configuration!
   validateSettings(input: SettingsDraft!): Validation!
@@ -174,6 +176,24 @@ type Column {
   role: ColumnRole!
   nullable: Boolean!
   generatedJson: JsonProjection
+}
+
+type SegmentPage {
+  items: [Segment!]!
+  pageInfo: PageInfo!
+  totalCount: UInt64!
+  totalBytes: UInt64!
+}
+
+type Segment {
+  databaseName: String!
+  tableName: String!
+  fileName: String!
+  source: String!
+  rowCount: UInt64!
+  sizeBytes: UInt64!
+  minTime: Instant
+  maxTime: Instant
 }
 
 type Table {

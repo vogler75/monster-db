@@ -91,6 +91,11 @@ fn configure(dir: &Path) -> Result<Vec<std::net::SocketAddr>> {
         .iter()
         .map(|l| l.local_addr().unwrap())
         .collect::<Vec<_>>();
+    let controls = if cfg!(feature = "test-controls") {
+        "security:\n  test_controls: true\n"
+    } else {
+        ""
+    };
     let config = format!(
         "profile: standalone
 database: lab
@@ -107,9 +112,7 @@ cluster:
     1: {{raft: {}, http: {}, admin: {}, postgres: {}}}
 storage:
   data_dir: data
-security:
-  test_controls: {}
-",
+{controls}",
         addresses[0],
         addresses[1],
         addresses[2],
@@ -119,7 +122,6 @@ security:
         addresses[1],
         addresses[2],
         addresses[3],
-        cfg!(feature = "test-controls")
     );
     std::fs::write(dir.join("node.yaml"), config)?;
     drop(listeners);

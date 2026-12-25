@@ -48,7 +48,11 @@ try {
   const template = await readFile(configPath, "utf8")
   const config = parseNode(template)
   const defaults = join(nodePath, "defaults.yml")
-  await writeFile(defaults, (await cli("config", "defaults")).stdout)
+  const defaultsYaml = (await cli("config", "defaults")).stdout
+  for (const yaml of [template, defaultsYaml, nodeYaml({ ...config, test_controls: false })]) {
+    assert.doesNotMatch(yaml, /test_controls:/)
+  }
+  await writeFile(defaults, defaultsYaml)
   await cli("validate", "--config", defaults)
   const schema = await readFile(new URL("../schemas/monsterdb-config.schema.json", import.meta.url), "utf8")
   assert.deepEqual(JSON.parse((await cli("config", "schema")).stdout), JSON.parse(schema))
@@ -71,6 +75,16 @@ try {
   await reject({ test_controls: true }, /test controls require a test build/)
   await reject({ http: "0.0.0.0:8086" }, /listener/)
   await reject({ typo: true }, /unknown field/)
+  const reader = { database: "lab", allowed_cidrs: ["192.168.1.0/25", "10.1.2.3/32"] }
+  const lanPath = join(nodePath, "lan.yaml")
+  const lanYaml = nodeYaml({ ...config, anonymous_read_access: reader })
+  await writeFile(lanPath, lanYaml.replace("anonymous_read_access:", "lan_reader:"))
+  await assert.rejects(cli("validate", "--config", lanPath), /unknown field/)
+  await writeFile(lanPath, lanYaml)
+  await cli("validate", "--config", lanPath)
+  await reject({ anonymous_read_access: { ...reader, address: "192.168.1.7" } }, /unknown field/)
+  await reject({ anonymous_read_access: { database: "lab" } }, /allowed_cidrs/)
+  await reject({ anonymous_read_access: { ...reader, allowed_cidrs: ["10.0.0.0/7"] } }, /allowed_cidrs/)
   console.info(
     "PASS CLI creation, safe defaults, access token, validation, rejected overwrites and disabled test controls"
   )

@@ -86,7 +86,7 @@ async fn quorum_snapshot_catchup_and_recovery() {
             data_dir: dir.path().join(id.to_string()),
             database: "lab".into(),
             profile: "local-test".into(),
-            lan_reader: None,
+            anonymous_read_access: None,
             bind_address: None,
             advertise_address: None,
             tls: None,

@@ -16,8 +16,6 @@ network:
   admin: 127.0.0.1:8089
 storage:
   data_dir: data
-security:
-  test_controls: false
 graphql:
   allowed_origins:
     - http://localhost:5173

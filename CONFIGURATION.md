@@ -18,16 +18,31 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters` and optional `peers` keyed by integer IDs. |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
 | `storage` | `data_dir` and optional [checkpoint, retention, snapshot and scrub settings](OPERATIONS.md). |
-| `security` | Optional `accounts`, `tls`, `lan_reader` and `test_controls`. Fault injection requires an instrumented test build. |
+| `security` | Optional `accounts`, `tls`, `anonymous_read_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
 | `graphql` | [Browser origins](MANAGEMENT.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
 
 Use separate data directories for each process. Relative paths, including TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
 
 ## Examples
 
-- [Standalone](examples/standalone.yaml) uses loopback. [LAN test](examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Replace the private address and restrict the wildcard origin.
-- [Local cluster](examples/cluster.yaml) shows node 1. The [launcher](tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured LAN reader to a test cluster.
+- [Standalone](examples/standalone.yaml) uses loopback. [LAN test](examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
+- [Local cluster](examples/cluster.yaml) shows node 1. The [launcher](tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
 - [Secure cluster](examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](OPERATIONS.md) for credential provisioning.
+
+## Passwordless LAN reads
+
+List trusted client networks in `allowed_cidrs`. The client IP must match at least one entry. Use this only on a trusted test network.
+
+```yaml
+security:
+  anonymous_read_access:
+    allowed_cidrs:
+      - 192.168.1.0/25
+      - 10.20.0.5/32
+    database: scada
+```
+
+The list is required and cannot be empty. Clients can connect to any private IPv4 address on which the service listens. HTTP clients must use the destination IP as the host. Each range must lie entirely within private IPv4 space. Specify the network address with host bits cleared, or use /32 for a single client.
 
 ## Editor validation
 

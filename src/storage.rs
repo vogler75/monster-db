@@ -335,6 +335,26 @@ impl Block {
             }
         })
     }
+    // Native blocks populate the footer cache when written or indexed on load.
+    pub(crate) fn time_bounds(&self, schema: &Schema) -> Option<(i64, i64)> {
+        let column = SYSTEM + schema.time()?;
+        let metadata = self.metadata.get()?.metadata();
+        let mut min = i64::MAX;
+        let mut max = i64::MIN;
+        for group in metadata.row_groups() {
+            let stats = group.columns().get(column)?.statistics()?;
+            if stats.null_count_opt() == Some(group.num_rows() as u64) {
+                continue;
+            }
+            let parquet::file::statistics::Statistics::Int64(values) = stats else {
+                return None;
+            };
+            min = min.min(*values.min_opt()?);
+            max = max.max(*values.max_opt()?);
+        }
+        (min <= max).then_some((min, max))
+    }
+
     pub(crate) fn scrub(&self) -> Result<()> {
         self.checked_file(true).map(drop)
     }

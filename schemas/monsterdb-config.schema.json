@@ -54,9 +54,6 @@
     },
     "security": {
       "description": "Authentication, TLS and optional private test network access.",
-      "default": {
-        "test_controls": false
-      },
       "allOf": [
         {
           "$ref": "#/definitions/Security"
@@ -112,6 +109,28 @@
       },
       "additionalProperties": false
     },
+    "AnonymousReadAccess": {
+      "description": "Passwordless reads from explicit private IPv4 ranges in a test lab.",
+      "type": "object",
+      "required": [
+        "allowed_cidrs",
+        "database"
+      ],
+      "properties": {
+        "allowed_cidrs": {
+          "description": "Allowed client networks in private IPv4 CIDR notation. Use /32 for one host.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "database": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "Cluster": {
       "type": "object",
       "required": [
@@ -162,24 +181,6 @@
           "items": {
             "type": "string"
           }
-        }
-      },
-      "additionalProperties": false
-    },
-    "LanReader": {
-      "description": "Explicit opt-in for passwordless reads from one private IPv4 /24 in a test lab.",
-      "type": "object",
-      "required": [
-        "address",
-        "database"
-      ],
-      "properties": {
-        "address": {
-          "type": "string",
-          "format": "ipv4"
-        },
-        "database": {
-          "type": "string"
         }
       },
       "additionalProperties": false
@@ -272,11 +273,11 @@
             "$ref": "#/definitions/Account"
           }
         },
-        "lan_reader": {
-          "description": "Passwordless read access from the configured private IPv4 /24. Test use only.",
+        "anonymous_read_access": {
+          "description": "Passwordless read access from explicit private IPv4 networks. Test use only.",
           "anyOf": [
             {
-              "$ref": "#/definitions/LanReader"
+              "$ref": "#/definitions/AnonymousReadAccess"
             },
             {
               "type": "null"
@@ -285,7 +286,6 @@
         },
         "test_controls": {
           "description": "Enable fault injection in instrumented test builds only.",
-          "default": false,
           "type": "boolean"
         },
         "tls": {

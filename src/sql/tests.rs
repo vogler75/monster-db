@@ -251,6 +251,39 @@ async fn insert_and_join() {
     a.simple(&b, "ROLLBACK").await.unwrap();
 }
 #[tokio::test]
+async fn segment_inventory() {
+    let (b, mut session, _) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::initial("lab");
+    let cmd =
+        ingest::prepare(&state, "lab", "sensor value=2 10\nsensor value=1 5", "s", 0).unwrap();
+    state.apply(&cmd, 1).unwrap();
+    let (persisted, _) = state.checkpoint(dir.path(), false).unwrap();
+    *b.0.lock() = persisted;
+    let query = "SELECT table_name, file_name, row_count, size_bytes, min_time, max_time
+                 FROM monsterdb.segments WHERE database_name = 'lab'";
+    let inventory = session.simple(&b, query).await.unwrap();
+    let state = b.0.lock();
+    let file = state
+        .table("lab", "sensor")
+        .unwrap()
+        .files()
+        .next()
+        .unwrap();
+    assert_eq!(
+        inventory.rows,
+        vec![vec![
+            Value::Text("sensor".into()),
+            Value::Text(format!("{}.parquet", file.meta.hash)),
+            Value::Int(2),
+            Value::Int(file.meta.size as i64),
+            Value::Time(5_000_000_000),
+            Value::Time(10_000_000_000),
+        ]]
+    );
+}
+
+#[tokio::test]
 async fn projection_after_parquet() {
     let (b, mut a, _) = setup();
     let dir = tempfile::tempdir().unwrap();

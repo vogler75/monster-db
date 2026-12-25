@@ -20,7 +20,7 @@ export function nodeYaml({
   advertise_address,
   accounts,
   tls,
-  lan_reader,
+  anonymous_read_access,
   test_controls,
   graphql,
   ...storage
@@ -32,12 +32,15 @@ export function nodeYaml({
       cluster: { cluster_id, node_id, voters, peers: byId(peers) },
       network: { http, postgres, raft, admin, bind_address, advertise_address },
       storage,
-      security: {
-        accounts,
-        tls: tls && { ...tls, peer_fingerprints: byId(tls.peer_fingerprints) },
-        lan_reader,
-        test_controls,
-      },
+      security:
+        accounts || tls || anonymous_read_access || test_controls
+          ? {
+              accounts,
+              tls: tls && { ...tls, peer_fingerprints: byId(tls.peer_fingerprints) },
+              anonymous_read_access,
+              test_controls: test_controls || undefined,
+            }
+          : undefined,
       graphql,
     },
     { lineWidth: 0 }

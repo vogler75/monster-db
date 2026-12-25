@@ -141,6 +141,7 @@ fn mem(columns: &str, rows: Vec<Row>, expand_index: bool) -> Result<Arc<MemTable
             let kind = match t {
                 "i" => Kind::I32,
                 "l" => Kind::I64,
+                "t" => Kind::Time,
                 "b" => Kind::Bool,
                 _ => Kind::Text,
             };
@@ -1077,7 +1078,8 @@ impl VisitorMut for Rewrite<'_> {
         }
         if n.0.len() == 2
             && let Some(s) = n.0[0].as_ident().map(syntax::ident)
-            && matches!(s.as_str(), "pg_catalog" | "information_schema")
+            && (matches!(s.as_str(), "pg_catalog" | "information_schema")
+                || (s == "monsterdb" && name == "segments"))
         {
             self.relations.insert((s, name));
         }
@@ -1143,12 +1145,41 @@ fn projection_names(stmt: &mut Statement) -> BTreeMap<String, String> {
     names
 }
 
+fn segments(db: &Database) -> Result<Arc<MemTable>> {
+    let mut rows = Vec::new();
+    for table in db
+        .tables
+        .values()
+        .chain(crate::archive::mounted(db).map(|a| &a.catalog))
+    {
+        for file in db.segments(table) {
+            rows.push(row![
+                db.name.as_str(),
+                table.schema.name.as_str(),
+                file.file_name,
+                file.source,
+                file.rows as i64,
+                file.bytes as i64,
+                file.bounds
+                    .map_or(Value::Null, |(start, _)| Value::Time(start)),
+                file.bounds.map_or(Value::Null, |(_, end)| Value::Time(end)),
+            ]);
+        }
+    }
+    mem(
+        "database_name table_name file_name source row_count:l size_bytes:l min_time:t max_time:t",
+        rows,
+        false,
+    )
+}
+
 pub fn register(
     ctx: &SessionContext,
     db: &Database,
     user: &str,
     stmt: &mut Statement,
 ) -> Result<BTreeMap<String, String>> {
+    let original = db;
     let mut extended;
     let db = if let Some(a) = crate::archive::mounted(db) {
         extended = db.clone();
@@ -1183,10 +1214,15 @@ pub fn register(
         .ok_or_else(|| Error::internal("missing default catalog"))?;
     let mut schemas = BTreeMap::new();
     for (schema, name) in rewrite.relations {
+        let system = schema == "monsterdb";
         let schema = schemas
             .entry(schema)
             .or_insert_with(|| Arc::new(MemorySchemaProvider::new()));
-        if let Some(table) = catalog.table(&name)? {
+        if system {
+            schema
+                .register_table(name, segments(original)?)
+                .map_err(df_error)?;
+        } else if let Some(table) = catalog.table(&name)? {
             schema.register_table(name, table).map_err(df_error)?;
         }
     }

@@ -173,7 +173,9 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     }
     let s = app.node.read().await?;
     match op {
-        "databases" | "tables" | "table" | "influxViews" => catalog::query(&s, id, op, args),
+        "databases" | "tables" | "table" | "segments" | "influxViews" => {
+            catalog::query(&s, id, op, args)
+        }
         "settings" | "validateSettings" if id.cluster_admin() => {
             settings::query(&app.node, &s, op, args)
         }
