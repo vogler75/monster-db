@@ -92,7 +92,7 @@ Run `npm ci --prefix api` and install the Rust documentation component with `rus
 
 ### Upgrade check
 
-Set `MDB_PREVIOUS_BIN` to an absolute path to the 0.1.0 executable and `MONSTERDB_BIN` to the new release. Run `node api/upgrade.mjs` to create two disposable labs, one with a single member and one with three members. The test stops all old processes, reuses their original configuration and files with the new executable and checks the database after another restart. It also retries an insert with an implicit timestamp to detect lost request history.
+Set `MDB_PREVIOUS_BIN` to an absolute path to an earlier executable and `MONSTERDB_BIN` to the new release. Run `node api/upgrade.mjs` to create two disposable labs, one with a single member and one with three members. The test stops all old processes, reuses their original configuration and files with the new executable and checks the database after another restart. It also retries an insert with an implicit timestamp to detect lost request history.
 
 ## Shared dataset
 

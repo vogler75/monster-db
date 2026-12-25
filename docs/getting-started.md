@@ -2,7 +2,7 @@
 
 The x86-64 bundle contains the database, its built-in browser console, the three-node launcher and the Rust source. Extract the ZIP into a writable folder and open PowerShell there. No separate database, web server, Node.js or Rust installation is needed to run the executables.
 
-If you already created data with version 0.1.0, use [the upgrade instructions](operations.md#upgrading-from-010) instead of initializing another directory. Version 0.1.1 corrects integer subscripts on scalar JSONB values.
+If you already created data with version 0.1, use [the upgrade instructions](operations.md#upgrading-to-02) instead of initializing another directory.
 
 [Node configuration](configuration.md) | [Standalone YAML](../examples/standalone.yaml) | [Generated JSON Schema](../schemas/monsterdb-config.schema.json)
 

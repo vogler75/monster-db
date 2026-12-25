@@ -1,4 +1,4 @@
-# Operating MonsterDB 0.1
+# Operating MonsterDB 0.2
 
 [Quick start](../README.md) · [Compatibility](compatibility.md) · [Cluster lab](../tests/cluster/README.md) · [Storage model](architecture.md#5-parquet-compression-and-recovery)
 
@@ -45,9 +45,17 @@ cargo build --locked --release --manifest-path tests/cluster/Cargo.toml
 
 Create the parent `.local` directory first if needed. The management endpoints in this lab are `http://127.0.0.1:18083`, `http://127.0.0.1:18093` and `http://127.0.0.1:18103`. Append `/ui/` for the console. Use any active voter for reads or writes. A follower confirms a current read position through the leader and forwards write commands. There is no client-side write redirection.
 
-## Upgrading from 0.1.0
+## Upgrading to 0.2
 
-Version 0.1.1 corrects SQL integer indexing of scalar JSONB values. Its storage format is compatible with the 0.1.0 files. The [upgrade test](../api/upgrade.mjs) covers a stopped standalone node and a stopped three-voter cluster. Use a coordinated restart for this update. Mixed-version rolling upgrades have no compatibility guarantee.
+Version 0.2.0 reads existing 0.1 data files without migration. Change these clients and settings before the upgrade.
+
+| Area | Change in 0.2.0 |
+|---|---|
+| Node configuration | JSON files are replaced by [grouped YAML](configuration.md#upgrading-an-existing-node). `security.lan_reader` is now `security.anonymous_read_access` with explicit client networks. |
+| GraphQL | `influxViews`, `createInfluxView` and `dropInfluxView` are now `measurements`, `createMeasurement` and `dropMeasurement`. Their types are renamed to match. |
+| SQL | `CREATE MEASUREMENT` and `DROP MEASUREMENT` are the preferred names. `CREATE INFLUX VIEW` and `DROP INFLUX VIEW` still work. |
+
+The [upgrade test](../api/upgrade.mjs) covers a stopped standalone node and a stopped three-voter cluster. Use a coordinated restart for this update. Mixed-version rolling upgrades have no compatibility guarantee.
 
 1. Stop application writes and scheduled queries. Take a [verified backup](#backup-and-restore) and keep the original configuration files and credentials in a protected location.
 2. Stop all nodes. Extract the new release into a separate directory. Keep the existing data and configuration directories in place. If the original database lives inside the old release folder, keep that folder.

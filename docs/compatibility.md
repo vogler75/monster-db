@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Test plan](testing.md) · [SQL and JSON](json-sql.md) · [Operations](operations.md)
 
-MonsterDB 0.1 implements the profiles below. All examples use the `lab` database. On the [standalone configuration](../README.md#start-a-local-database), PostgreSQL uses port 8087, Influx and Prometheus use port 8086, and management uses port 8089. The [cluster launcher](../tests/cluster/README.md) uses different ports.
+MonsterDB 0.2 implements the profiles below. All examples use the `lab` database. On the [standalone configuration](../README.md#start-a-local-database), PostgreSQL uses port 8087, Influx and Prometheus use port 8086, and management uses port 8089. The [cluster launcher](../tests/cluster/README.md) uses different ports.
 
 ## Client evidence
 
