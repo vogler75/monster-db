@@ -63,6 +63,17 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.3
+
+Version 0.3.0 reads existing 0.2 data files and configurations without changes. Stop all nodes and restart them together with the new executable, following the [steps for 0.2](#upgrading-to-02). Take a [verified backup](#backup-and-restore) first if you may need to go back.
+
+| Area | New in 0.3.0 |
+|---|---|
+| Console | Dark theme. The query editor also runs [single SQL changes](management.md#changes-in-the-query-editor) after a confirmation. |
+| SQL and GraphQL | [`DROP DATABASE`](#dropping-a-database), [measurements joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table) and the `executeStatement` mutation with the `DATA_WRITE` permission. |
+| Line Protocol | Optional passwordless writes from listed LAN clients with `security.anonymous_write_access`. |
+| Startup | The log and the console explain a missing `--bootstrap`. |
+
 ## Upgrading to 0.2
 
 Version 0.2.0 reads existing 0.1 data files without migration. Change these clients and settings before the upgrade.
