@@ -2,14 +2,22 @@
 
 ## Standalone SCADA test on Windows
 
-The active installation lives under `D:\MonsterDB\single`. Its server uses `node.json` and stores its database in `data`. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`. The other directories on D contain inactive test artifacts or older cluster data. Keep those servers stopped while using these ports.
+The deployed server is `D:\MonsterDB\bin\monsterdb.exe`. The instance directory `D:\MonsterDB\single` contains `node.json`, `server.pid` and the live `data` directory. Server logs are under `D:\MonsterDB\logs` and historical import reports are under `D:\MonsterDB\import-reports`. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`.
 
-Standalone defaults to loopback. This lab explicitly binds HTTP to `0.0.0.0:18080` with `advertise_address` set to `127.0.0.1` and a `lan_reader` for `scada` at `192.168.1.7`. This grants passwordless read access from the private /24 network. PostgreSQL, Raft and dashboard management stay on loopback. Keep this profile on a trusted test network. See [SCADA benchmarks](BENCHMARKS.md#standalone-scada-history-december-25-2026).
+Standalone defaults to loopback. This lab binds HTTP to `0.0.0.0:18080` and admin to `0.0.0.0:18083`, with `advertise_address` set to `127.0.0.1` and a `lan_reader` for `scada` at `192.168.1.7`. Clients on `192.168.1.0/24` can use the [LAN dashboard](http://192.168.1.7:18083/ui/) and [GraphQL endpoint](http://192.168.1.7:18083/graphql) for passwordless monitoring and read-only queries. Use the configured IPv4 address as the host. LAN query jobs are scoped by source IP, so clients sharing one address share job visibility. Traffic is unencrypted. Keep this profile on a trusted test network.
+
+Use loopback for administrator permissions, bulk uploads and backups. PostgreSQL and Raft still listen on loopback only. To verify both access levels from this server with Chrome and the API test dependencies installed, run `node api/lan-dashboard.mjs 192.168.1.7 18083 scada`. See [SCADA benchmarks](BENCHMARKS.md#standalone-scada-history-december-25-2026).
+
+### GraphQL clients
+
+Use `POST http://127.0.0.1:18083/graphql` on this computer or `POST http://192.168.1.7:18083/graphql` from the LAN. The test node sets `graphql.allowed_origins` to `["*"]`. All cross-origin requests have read-only access to `scada`, including those sent to localhost. Any website that can reach the node through your browser can read that data. Use the same-origin localhost dashboard for administration. See [GraphQL CORS](MANAGEMENT.md#graphql-cors).
+
+### Restart
 
 To restart existing storage from PowerShell, run the following command once the previous process has stopped.
 
 ```powershell
-& D:\MonsterDB\single\monsterdb.exe serve --config D:\MonsterDB\single\node.json
+& D:\MonsterDB\bin\monsterdb.exe serve --config D:\MonsterDB\single\node.json
 ```
 
 ## Generic native import

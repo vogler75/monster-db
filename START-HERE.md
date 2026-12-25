@@ -49,6 +49,24 @@ Stop the process with Ctrl+C. To keep the data, restart the same directory witho
 .\monsterdb.exe serve --config .\monsterdb-local\node.json
 ```
 
+## Single-node configuration examples
+
+[Standalone](examples/standalone.json) uses the loopback ports above. [Standalone LAN](examples/standalone-lan.json) adds passwordless read access to `lab` over HTTP, GraphQL and the dashboard. Set `lan_reader.address` to the server's private IPv4 address. Clients on that /24 subnet can open the dashboard at port 8089 using that address. Traffic is unencrypted. Use this only on a trusted test network. Administration, PostgreSQL and Raft stay local.
+
+The localhost example allows a separate GraphQL frontend at `http://localhost:5173`. The LAN example demonstrates `["*"]` for a test database. **Any website reachable from a browser with access to that node can read its data.** Replace the wildcard with your trusted origins or `[]` for same-origin only. See [GraphQL CORS](MANAGEMENT.md#graphql-cors).
+
+For a fresh installation, copy one example into a new directory as `node.json`, choose a unique `cluster_id` and validate the file before starting. Relative `data_dir` paths resolve beside the configuration file. Both examples use the same ports, so run only one at a time.
+
+```powershell
+New-Item -ItemType Directory -Path .\my-node -ErrorAction Stop
+Copy-Item .\examples\standalone.json .\my-node\node.json
+# Edit the copy before the first start.
+.\monsterdb.exe validate --config .\my-node\node.json
+if ($LASTEXITCODE -eq 0) { .\monsterdb.exe serve --config .\my-node\node.json --bootstrap }
+```
+
+For an existing installation, keep its original identity and storage settings. Restart without `--bootstrap`.
+
 ## Three nodes
 
 For an interactive cluster, run these two commands. The first creates a new lab. On restart only run the second.

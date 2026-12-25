@@ -248,7 +248,10 @@ export const authenticate = (secret) => {
 export const hasToken = () => token !== ""
 export const state = { status: null, db: null, route: "overview", page: 0 }
 export const can = (permission) => state.status?.viewer?.permissions.includes(permission)
-export const requestId = () => crypto.randomUUID()
+// Plain HTTP on a private LAN can lack randomUUID. Query jobs need a unique request ID.
+export const requestId = () =>
+  crypto.randomUUID?.() ??
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("")
 export async function api(operationName, variables = {}) {
   const query = await operation(operationName)
   const headers = { "Content-Type": "application/json" }

@@ -4,6 +4,28 @@
 
 Every node exposes the same GraphQL API at `/graphql` on its management port and serves the embedded UI at `/ui/`. The UI uses relative URLs. Give a cluster a stable address in front of the reachable nodes. Keep individual node addresses for direct diagnostics. The local [cluster environment](tests/cluster/README.md) uses management ports 18083, 18093 and 18103. The test harness can call `GET /cluster/status` independently of GraphQL.
 
+## GraphQL CORS
+
+Set `graphql.allowed_origins` in each node's JSON configuration. Validate the file with `monsterdb validate --config node.json` and restart the node. Apply the same settings across nodes behind a load balancer.
+
+```json
+{
+  "graphql": {
+    "allowed_origins": ["https://console.example.com", "http://localhost:5173"]
+  }
+}
+```
+
+Omit the section or use `[]` for same-origin only. Entries match the entire origin, including scheme and any non-default port. Omit paths and trailing slashes. Custom desktop schemes are supported. Only use `["*"]` for test data that any reachable website may read. It includes opaque origins such as `null`. Partial wildcards and mixing `*` with specific entries are invalid.
+
+The policy applies only to the management listener's `/graphql` endpoint. It covers POST requests, OPTIONS preflight and the Origin check for WebSocket subscriptions. Browser clients can request custom headers, including Authorization. Credentialed browser requests using cookies are unsupported. Host and subnet checks still apply.
+
+- Passwordless nodes give cross-origin callers a reader identity for the configured LAN database or the node's default database. This includes requests to localhost. Introspection, monitoring and read-only query jobs are available. Changes to tables, databases and settings are denied. Job ownership is separated by origin and, on the LAN, source address.
+- Secure nodes still require authentication and apply the authenticated account's permissions. A preflight does not require credentials.
+- Same-origin requests and native clients sending no Origin retain the normal listener permissions. CORS cannot authenticate native clients. Keep passwordless administration restricted to the local machine.
+
+For browser regression tests, set `MONSTERDB_BIN` to the server executable and run `node api/cors.mjs` with the API test dependencies and Chrome installed. The tests use temporary nodes.
+
 ## Features
 
 | Page | GraphQL operations in the example catalog | Behavior |

@@ -196,10 +196,14 @@ pub fn schema() -> anyhow::Result<Schema> {
 async fn graphql(
     State(app): State<App>,
     Extension(schema): Extension<Schema>,
+    remote: Option<Extension<Identity>>,
     headers: HeaderMap,
     Json(request): Json<async_graphql::Request>,
 ) -> Result<Json<async_graphql::Response>> {
-    let id = auth::authenticate(&app.node.config, &headers)?;
+    let id = match remote {
+        Some(Extension(id)) => id,
+        None => auth::authenticate(&app.node.config, &headers)?,
+    };
     let request = request.data(id).data(app);
     let response = tokio::time::timeout(Duration::from_secs(60), schema.execute(request))
         .await
@@ -209,6 +213,7 @@ async fn graphql(
 async fn socket(
     State(app): State<App>,
     Extension(schema): Extension<Schema>,
+    remote: Option<Extension<Identity>>,
     protocol: GraphQLProtocol,
     mut headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -232,7 +237,10 @@ async fn socket(
                         );
                     }
                     let mut data = Data::default();
-                    data.insert(auth::authenticate(&app.node.config, &headers).map_err(error)?);
+                    data.insert(match remote {
+                        Some(Extension(id)) => id,
+                        None => auth::authenticate(&app.node.config, &headers).map_err(error)?,
+                    });
                     data.insert(app);
                     Ok(data)
                 })
@@ -240,9 +248,31 @@ async fn socket(
                 .await
         })
 }
-pub fn routes() -> anyhow::Result<Router<App>> {
+pub fn routes(config: &crate::config::Graphql) -> anyhow::Result<Router<App>> {
+    use axum::http::{HeaderValue, Method};
+    use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
+    let mut handler = post(graphql).get(socket);
+    if !config.allowed_origins.is_empty() {
+        let origins = if config.allows("*") {
+            AllowOrigin::any()
+        } else {
+            AllowOrigin::list(
+                config
+                    .allowed_origins
+                    .iter()
+                    .map(|s| s.parse::<HeaderValue>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            )
+        };
+        handler = handler.layer::<_, std::convert::Infallible>(
+            CorsLayer::new()
+                .allow_origin(origins)
+                .allow_methods([Method::POST, Method::GET])
+                .allow_headers(AllowHeaders::mirror_request()),
+        );
+    }
     Ok(Router::new()
-        .route("/graphql", post(graphql).get(socket))
+        .route("/graphql", handler)
         .layer(DefaultBodyLimit::max(2 << 20))
         .layer(Extension(schema()?)))
 }

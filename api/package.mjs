@@ -189,6 +189,8 @@ function copyProject(stage) {
     "api/package.json",
     "api/package-lock.json",
     "examples/haproxy.cfg",
+    "examples/standalone.json",
+    "examples/standalone-lan.json",
     "examples/parquet_bench.rs",
     "tests/grafana/machines.json",
   ])

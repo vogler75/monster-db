@@ -74,6 +74,7 @@ async fn quorum_snapshot_catchup_and_recovery() {
         let id = pos as u64 + 1;
         let p = &peers[&id];
         let cfg = Config {
+            graphql: Default::default(),
             cluster_id: "internal-test".into(),
             node_id: id,
             http: p.http,

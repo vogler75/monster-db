@@ -80,9 +80,48 @@ impl LanReader {
         matches!(ip, IpAddr::V4(v) if v.is_private() && v.octets()[..3] == self.address.octets()[..3])
     }
 }
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Graphql {
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+impl Graphql {
+    pub fn allows(&self, origin: &str) -> bool {
+        self.allowed_origins
+            .iter()
+            .any(|entry| entry == "*" || entry == origin)
+    }
+
+    fn validate(&self) -> Result<()> {
+        for origin in &self.allowed_origins {
+            if origin == "*" && self.allowed_origins.len() == 1 || origin == "null" {
+                continue;
+            }
+            let valid = origin.split_once("://").is_some_and(|(scheme, host)| {
+                !host.contains(['*', '@', '/', '?', '#', ','])
+                    && host.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
+                        !a.host().is_empty()
+                            && (!host[a.host().len()..].contains(':') || a.port_u16().is_some())
+                    })
+                    && scheme.parse::<axum::http::uri::Scheme>().is_ok()
+            });
+            if !valid {
+                return Err(Error::invalid(
+                    "graphql.allowed_origins expects exact scheme://host[:port] origins, null as a string, or a single *",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub graphql: Graphql,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_reader: Option<LanReader>,
     /// Overrides only the three client listener IPs, never Raft.
@@ -234,6 +273,7 @@ impl Config {
             .collect()
     }
     pub fn validate(&self) -> Result<()> {
+        self.graphql.validate()?;
         if self.profile != "standalone"
             && (self.profile == "lan-read-test") != self.lan_reader.is_some()
         {
@@ -252,7 +292,9 @@ impl Config {
         let listeners = self.listeners().addresses();
         for (i, addr) in listeners.iter().enumerate() {
             let lan_data = self.lan_reader.is_some()
-                && (*addr == self.http || *addr == self.postgres)
+                && (*addr == self.http
+                    || *addr == self.postgres
+                    || (self.profile == "standalone" && *addr == self.admin))
                 && addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
             if self.local() && !addr.ip().is_loopback() && !lan_data {
                 return Err(Error::invalid("local profiles require loopback listeners"));
@@ -407,6 +449,34 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn graphql_origins_are_explicit_and_exact() {
+        let mut policy = Graphql::default();
+        assert!(!policy.allows("https://client.test"));
+        policy.allowed_origins = vec!["https://client.test".into(), "custom://desktop".into()];
+        policy.validate().unwrap();
+        assert!(policy.allows("custom://desktop"));
+        assert!(!policy.allows("https://client.test:1234"));
+        assert!(!policy.allows("https://client.test.invalid"));
+        policy.allowed_origins.push("*".into());
+        assert!(policy.validate().is_err());
+        policy.allowed_origins = vec!["*".into()];
+        policy.validate().unwrap();
+        assert!(policy.allows("null"));
+        for bad in [
+            "",
+            "example.com",
+            "https://*.test",
+            "https://user@host",
+            "http://host:99999",
+            "https://host/path",
+            "https://host?key",
+        ] {
+            policy.allowed_origins = vec![bad.into()];
+            assert!(policy.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn init_local_is_fresh_and_loopback_only() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("fresh");
@@ -434,6 +504,9 @@ mod tests {
         });
         cfg.validate().unwrap();
         cfg.admin = "0.0.0.0:8089".parse().unwrap();
+        cfg.validate().unwrap();
+        cfg.http = "127.0.0.1:8086".parse().unwrap();
+        cfg.lan_reader = None;
         assert!(cfg.validate().is_err());
     }
     #[test]

@@ -99,6 +99,7 @@ async function pki() {
   for (const n of lab.nodes) peer_fingerprints[n.id] = await leaf("node" + n.id, "cluster", n.id)
   for (const n of lab.nodes) {
     n.config.profile = "secure"
+    n.config.graphql = { allowed_origins: ["https://console.example.org"] }
     n.config.accounts = accounts
     n.config.tls = {
       certificate: file("public.crt"),
@@ -194,6 +195,17 @@ try {
   const leader = await lab.start()
   const [a, b] = lab.live().filter((n) => n !== leader)
   assert.equal((await http(a, "/cluster/status", { user: null })).status, 401)
+  const cors = {
+    method: "POST",
+    headers: { origin: "https://console.example.org", "content-type": "application/json" },
+    body: JSON.stringify({ query: "{viewer{permissions}}" }),
+  }
+  assert.equal((await http(a, "/graphql", { ...cors, user: null })).status, 401)
+  assert.deepEqual((await http(a, "/graphql", { ...cors, user: "observer" })).data.data.viewer.permissions, [
+    "MONITOR",
+  ])
+  assert.equal((await http(a, "/cluster/status", { headers: cors.headers })).status, 403)
+  console.info("PASS secure GraphQL origins still require authentication and preserve account roles")
   assert.equal((await http(a, "/cluster/status", { user: "observer" })).status, 200)
   assert.equal(
     (await http(a, "/cluster/status", { headers: { origin: "https://another.invalid" } })).status,

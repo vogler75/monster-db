@@ -308,7 +308,7 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
             "/cluster/membership",
             post(crate::replication::membership::change),
         )
-        .merge(crate::management::routes()?);
+        .merge(crate::management::routes(&app.node.config.graphql)?);
     #[cfg(feature = "test-controls")]
     let r = r.route("/test/{action}", post(test_control));
     Ok(r.with_state(app))
@@ -318,15 +318,17 @@ pub async fn http(
     tls: Option<RustlsConfig>,
     router: Router,
     lan: Option<(crate::config::LanReader, auth::Identity)>,
+    management: Option<Arc<Config>>,
 ) -> std::io::Result<()> {
     let local = tls.is_none();
     let router = router.layer(axum::middleware::from_fn(
         move |mut req: axum::extract::Request, next: axum::middleware::Next| {
             let lan = lan.clone();
+            let management = management.clone();
             async move {
                 use axum::http::{header, uri::Authority};
                 let mut remote_host = None;
-                if let Some((lan, identity)) = lan {
+                if let Some((lan, mut identity)) = lan {
                     let Some(peer) = req
                         .extensions()
                         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -335,10 +337,20 @@ pub async fn http(
                     };
                     if !peer.ip().is_loopback() {
                         let path = req.uri().path();
+                        // Only the console and reader-aware GraphQL handlers may be
+                        // reachable on the admin listener from a LAN peer.
+                        let console =
+                            matches!(path, "/" | "/ui" | "/graphql") || path.starts_with("/ui/");
                         if !lan.allows(peer.ip())
-                            || !(matches!(path, "/query" | "/ping") || path.starts_with("/api/v1/"))
+                            || !(console
+                                || matches!(path, "/query" | "/ping")
+                                || path.starts_with("/api/v1/"))
                         {
                             return StatusCode::FORBIDDEN.into_response();
+                        }
+                        if console {
+                            // Never share query ownership with the loopback administrator.
+                            identity.id = format!("{}:lan:{}", identity.id, peer.ip());
                         }
                         remote_host = Some(lan.address);
                         req.extensions_mut().insert(identity);
@@ -371,15 +383,47 @@ pub async fn http(
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 if let Some(origin) = req.headers().get(header::ORIGIN) {
-                    let expected = if local { "http" } else { "https" };
-                    let url = origin
-                        .to_str()
-                        .ok()
-                        .and_then(|s| s.parse::<axum::http::Uri>().ok());
-                    if url.is_none_or(|u| {
-                        u.scheme_str() != Some(expected) || u.authority() != authority.as_ref()
-                    }) {
+                    let Ok(origin) = origin.to_str() else {
                         return StatusCode::FORBIDDEN.into_response();
+                    };
+                    if req.headers().get_all(header::ORIGIN).iter().count() != 1
+                        || origin.is_empty()
+                    {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    let scheme = if local { "http://" } else { "https://" };
+                    let same = authority
+                        .as_ref()
+                        .is_some_and(|a| origin.strip_prefix(scheme) == Some(a.as_str()));
+                    if !same {
+                        let Some(cfg) = management.as_ref().filter(|cfg| {
+                            req.uri().path() == "/graphql" && cfg.graphql.allows(origin)
+                        }) else {
+                            return StatusCode::FORBIDDEN.into_response();
+                        };
+                        // CORS headers alone cannot constrain WebSockets or prevent writes.
+                        // Never let an external origin inherit a passwordless local admin.
+                        if local {
+                            let mut reader =
+                                if let Some(id) = req.extensions().get::<auth::Identity>() {
+                                    id.clone()
+                                } else {
+                                    auth::Identity {
+                                        id: cfg.database.clone(),
+                                        role: crate::config::Access::Reader,
+                                        databases: vec![cfg.lan_reader.as_ref().map_or_else(
+                                            || cfg.database.clone(),
+                                            |lan| lan.database.clone(),
+                                        )],
+                                    }
+                                };
+                            reader.id = format!(
+                                "{}:cors:{}",
+                                reader.id,
+                                auth::token_hash(origin.as_bytes())
+                            );
+                            req.extensions_mut().insert(reader);
+                        }
                     }
                 }
                 let mut r = next.run(req).await;
@@ -554,13 +598,15 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
         api,
         channels.public.clone(),
         data_routes(app.clone()),
-        lan,
+        lan.clone(),
+        None,
     ));
     services.spawn(http(
         admin,
         channels.public,
         admin_routes(app.clone())?,
-        None,
+        lan,
+        Some(c.clone()),
     ));
     services.spawn(postgres::listen(
         pg,
