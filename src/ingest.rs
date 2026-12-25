@@ -180,6 +180,14 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
     let scale = precision(unit)?;
     let database = state.database(db)?;
     let mut packets = BTreeMap::new();
+    // The Line Protocol parser splits on LF and treats a preceding CR as data.
+    let normalized;
+    let body = if body.contains('\r') {
+        normalized = body.replace("\r\n", "\n");
+        normalized.as_str()
+    } else {
+        body
+    };
     for (n, result) in parse_lines(body).enumerate() {
         if n >= MAX_MUTATIONS {
             return Err(Error::limit("too many points"));
@@ -305,6 +313,13 @@ mod tests {
         );
         loaded
     }
+    #[test]
+    fn windows_line_endings() {
+        let mut s = State::initial("lab");
+        write(&mut s, "m v=1i 1\r\nm v=2i 2\r\n");
+        assert_eq!(s.table("lab", "m").unwrap().rows, 2);
+    }
+
     #[test]
     fn replay_merge_filter_and_compact() {
         let mut s = State::initial("lab");
