@@ -14,6 +14,8 @@ MonsterDB is a Rust database for applications that need both a history of measur
 
 **Version 0.1.1** · Rust 1.95+ · Native compiler toolchain · CMake
 
+Download a [GitHub release](https://github.com/vogler75/monster-db/releases) for Debian amd64 or Windows x86-64. See [release builds](TESTING.md#github-releases) for tag and verification instructions.
+
 If you have the Windows ZIP, follow the [packaged quick start](START-HERE.md). To build from source, run these commands from the repository root in PowerShell. The console is embedded in the binary.
 
 ```powershell

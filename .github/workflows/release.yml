@@ -1,0 +1,130 @@
+name: Build and release MonsterDB
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+      - '[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monsterdb-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and verify ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: debian-amd64
+            runner: ubuntu-24.04
+            image: rust:1-bookworm
+            archive: tar.gz
+          - platform: windows-x86_64
+            runner: windows-2022
+            archive: zip
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install Debian build tools
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake nasm
+          test "$(dpkg --print-architecture)" = amd64
+
+      - name: Install Windows build tools
+        if: runner.os == 'Windows'
+        run: |
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          }
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install Rust notices and test dependencies
+        run: |
+          rustup component add rust-docs
+          npm ci --prefix api --ignore-scripts
+
+      # The notice generator reads the full locked graph offline, including dev dependencies.
+      - name: Fetch locked dependencies
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          cargo fetch --locked --target "$host"
+          cargo fetch --locked --target "$host" --manifest-path tests/cluster/Cargo.toml
+
+      - name: Validate examples, API and documentation
+        run: npm --prefix api test
+
+      - name: Build locked binaries and test extracted package
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: node api/package.mjs
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: monsterdb-${{ matrix.platform }}
+          path: |
+            target/dist/monsterdb-*-${{ matrix.platform }}.${{ matrix.archive }}
+            target/dist/monsterdb-*-${{ matrix.platform }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish verified archives
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: monsterdb-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify both checksums and create GitHub Release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          assets=()
+          for suffix in debian-amd64.tar.gz windows-x86_64.zip; do
+            file="monsterdb-$version-$suffix"
+            test -s "$file"
+            sha256sum --strict --check "$file.sha256"
+            assets+=("$file" "$file.sha256")
+          done
+          flags=()
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "MonsterDB $version" --generate-notes "${flags[@]}" "${assets[@]}"

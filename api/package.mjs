@@ -1,4 +1,4 @@
-// Local Windows distribution builder. Pack only explicitly selected source
+// Native Windows and Debian distribution builder. Pack only explicitly selected source
 // paths, independently verify every byte and exercise the extracted binaries.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -18,9 +18,13 @@ import { join, dirname, relative, basename, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 const root = fileURLToPath(new URL("../", import.meta.url))
 const dist = join(root, "target", "dist")
-const target = "x86_64-pc-windows-msvc"
+const windows = process.platform === "win32"
+const target = windows ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu"
+const exe = windows ? ".exe" : ""
+const tar = windows ? "tar.exe" : "tar"
+const extension = windows ? ".zip" : ".tar.gz"
 const harness = "tests/cluster/Cargo.toml"
-assert.equal(process.platform, "win32")
+assert(windows || process.platform === "linux")
 assert.equal(process.arch, "x64")
 function run(program, args, env = {}, options = {}) {
   return execFileSync(program, args, {
@@ -97,7 +101,7 @@ function bundledNotices(server, runner, stage) {
     catalog = []
   const notices = [
     "Third-party Rust components for MonsterDB and the local test launcher",
-    "Generated from the locked Windows Cargo graphs. Includes build and test dependencies.",
+    "Generated from the locked " + target + " Cargo graphs. Includes build and test dependencies.",
     "See third-party.json for source links and checksums. Identical texts appear once here.",
   ]
   function include(bytes) {
@@ -158,10 +162,13 @@ function copyProject(stage) {
       copyFileSync(src, dest)
     }
   }
-  copy("target/release/monsterdb.exe", "monsterdb.exe")
-  copy("tests/cluster/target/release/mdb-cluster-test.exe", "mdb-cluster-test.exe")
+  copy("target/release/monsterdb" + exe, "monsterdb" + exe)
+  copy("tests/cluster/target/release/mdb-cluster-test" + exe, "mdb-cluster-test" + exe)
   for (const path of [
     "README.md",
+    "docs/monsterdb.svg",
+    "INGESTION.md",
+    "BULK_IMPORT.md",
     "START-HERE.md",
     "OPERATIONS.md",
     "ARCHITECTURE.md",
@@ -224,22 +231,22 @@ async function fingerprint(dir) {
   return result
 }
 function probe(dir) {
-  const binary = join(dir, "monsterdb.exe")
-  const launcher = join(dir, "mdb-cluster-test.exe")
+  const binary = join(dir, "monsterdb" + exe)
+  const launcher = join(dir, "mdb-cluster-test" + exe)
   run(process.execPath, ["api/release.mjs"], { MONSTERDB_BIN: binary })
   const lab = join(mkdtempSync(join(dist, "smoke-")), "lab with spaces")
   const port = String(randomInt(20000, 45000))
   run(launcher, ["init", lab, port])
   run(launcher, ["check", lab, binary, "--prometheus"])
 }
-async function checkZip(archive, expected) {
+async function checkArchive(archive, expected) {
   const checksum = await sha256(archive)
   assert.equal(checksum, expected)
   // A portable archive must contain only regular paths from this package.
-  const entries = output("tar.exe", "-tf", archive).replaceAll("\\", "/").split(/\r?\n/)
+  const entries = output(tar, "-tf", archive).replaceAll("\\", "/").split(/\r?\n/)
   assert(entries.every((p) => !p.includes(":") && !p.startsWith("/") && !p.split("/").includes("..")))
   const extracted = mkdtempSync(join(dist, "verified-"))
-  run("tar.exe", ["-xf", archive, "-C", extracted])
+  run(tar, ["-xf", archive, "-C", extracted])
   const manifest = JSON.parse(text(join(extracted, "MANIFEST.json")))
   const contents = await fingerprint(extracted)
   assert.deepEqual(contents, manifest.sha256)
@@ -250,7 +257,7 @@ async function checkZip(archive, expected) {
 ensure(dist)
 if (process.argv[2] === "--check") {
   const file = resolve(process.argv[3])
-  await checkZip(
+  await checkArchive(
     file,
     text(file + ".sha256")
       .trim()
@@ -258,24 +265,32 @@ if (process.argv[2] === "--check") {
   )
 } else {
   assert.equal(process.argv.length, 2)
+  const tag = process.env.RELEASE_TAG
+  if (tag) {
+    const { packages } = JSON.parse(
+      output("cargo", "metadata", "--no-deps", "--format-version", "1", "--locked")
+    )
+    const version = packages.find((p) => p.name === "monsterdb").version
+    assert(tag === version || tag === "v" + version, "Release tag must match Cargo.toml version " + version)
+  }
   cargo("build", "--locked", "--release", "--bin", "monsterdb")
   cargo("build", "--locked", "--release", "--manifest-path", harness)
   const main = metadata("Cargo.toml"),
     runner = metadata(harness)
   const version = main.packages.find((p) => p.id === main.resolve.root).version
-  const label = "monsterdb-" + version + "-windows-x86_64"
+  const label = "monsterdb-" + version + (windows ? "-windows-x86_64" : "-debian-amd64")
   const stage = mkdtempSync(join(dist, "stage-"))
   // Use a private path on every run. Do not overwrite an existing verified artifact.
-  const destination = existsSync(join(dist, label + ".zip")) ? mkdtempSync(join(dist, "build-")) : dist
-  const file = join(destination, label + ".zip")
+  const destination = existsSync(join(dist, label + extension)) ? mkdtempSync(join(dist, "build-")) : dist
+  const file = join(destination, label + extension)
   run(process.execPath, ["api/report.mjs", "--check"])
   copyProject(stage)
   bundledNotices(main, runner, stage)
   const manifest = { version, target, rust, sha256: await fingerprint(stage) }
   append(stage, "MANIFEST.json", JSON.stringify(manifest, null, 2) + "\n")
-  run("tar.exe", ["-acf", file, "-C", stage, "."])
+  run(tar, [windows ? "-acf" : "-czf", file, "-C", stage, "."])
   const expected = await sha256(file)
-  await checkZip(file, expected)
+  await checkArchive(file, expected)
   append(destination, basename(file) + ".sha256", expected + "  " + basename(file) + "\n")
   console.info("Ready", file)
 }

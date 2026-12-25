@@ -77,7 +77,18 @@ Run `node api/soak.mjs` to fill an entire five-minute chart interval with real a
 
 For the measurements, build a **separate** release with `--features test-controls` and select that executable. See [measurements and commands](BENCHMARKS.md). Avoid running builds or other benchmarks at the same time.
 
-On Windows x86-64 with the MSVC Rust toolchain, its documentation component and Windows `tar.exe`, run `npm --prefix api run package:windows`. The [package builder](api/package.mjs) builds both executables with default features, gathers the locked crate notices, creates a ZIP under `target/dist`, verifies SHA-256 for each extracted file and runs both standalone and replicated checks. A successful build writes a separate ZIP checksum. To repeat verification, run `node api/package.mjs --check <path-to-zip>` on a trusted local artifact. Use only archives from trusted sources because verification runs the packaged executables.
+### GitHub releases
+
+[Build and release MonsterDB](.github/workflows/release.yml) runs two native builds in parallel. Debian 12 (Bookworm) amd64 produces a gzip-compressed tar archive. Windows x86-64 (MSVC) produces a ZIP. Each includes the server, cluster launcher, example configurations, editor schema, notices and a file manifest. The build extracts its package, verifies every file and runs both standalone and replicated checks before uploading the archive and SHA-256 checksum.
+
+1. Update the server version in `Cargo.toml`, refresh `Cargo.lock` and commit both with the release changes. Leave the launcher's independent version alone.
+2. For a rehearsal, choose **Actions > Build and release MonsterDB > Run workflow** on the desired branch. Download the two artifacts from the run. Manual runs never publish.
+3. Push a version tag on the tested commit, for example `git tag v0.2.0` followed by `git push origin v0.2.0`. The tag must match the server version, optionally prefixed with `v`. A tag such as `v0.2.0-rc.1` creates a prerelease.
+4. After both builds pass, the release job checks both archive digests and creates a GitHub Release with generated notes and four assets. Only this job requests write access to repository contents. It uses the built-in GitHub token. The workflow never replaces an existing release.
+
+### Local package verification
+
+Run `npm ci --prefix api` and install the Rust documentation component with `rustup component add rust-docs`. Use a native x86-64 environment with Windows MSVC and Windows `tar.exe`, or Debian Bookworm, GNU Rust and GNU tar. Run `node api/package.mjs` from the repository root. The [package builder](api/package.mjs) writes verified packages under `target/dist`. Repeat verification with `node api/package.mjs --check <archive>` and its adjacent checksum file. Only verify trusted packages because verification runs the packaged executables.
 
 ### Upgrade check
 
