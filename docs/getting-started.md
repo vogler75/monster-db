@@ -47,6 +47,8 @@ Switch the editor to InfluxQL and run `SELECT mean(temperature) FROM readings GR
 
 Stop the process with Ctrl+C. To keep the data, restart the same directory without `--bootstrap`.
 
+A new directory started without `--bootstrap` never becomes ready. The server log and the console then report that it is not initialized. Stop the server and start it once with the flag.
+
 ```powershell
 .\monsterdb.exe serve --config .\monsterdb-local\node.yaml
 ```

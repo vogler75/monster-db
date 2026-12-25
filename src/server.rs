@@ -635,6 +635,18 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
         bind.raft,
         bind.admin
     );
+    if !node.raft.is_initialized().await? {
+        if c.single() {
+            tracing::warn!(
+                "data directory {} is not initialized. If this is a new database, stop the server and start it once with --bootstrap",
+                c.data_dir.display()
+            );
+        } else {
+            tracing::warn!(
+                "this node has not joined a cluster yet. For a new cluster, start only node 1 once with --bootstrap"
+            );
+        }
+    }
     let mut services = tokio::task::JoinSet::new();
     services.spawn(crate::tls::peers(
         raft,

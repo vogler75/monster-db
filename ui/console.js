@@ -116,6 +116,12 @@ async function connect() {
   )
   await render()
 }
+// No election has ever taken place. Only a standalone node needs a single copy.
+function uninitialized(cluster) {
+  return cluster.requiredDurableCopies === 1
+    ? "This data directory is not initialized. If this is a new database, stop the server and start it once with --bootstrap."
+    : "This node has not joined a cluster yet. For a new cluster, start only node 1 once with --bootstrap."
+}
 function chrome() {
   const { cluster, localNode } = state.status
   const valid = cluster.quorum === "AVAILABLE" && !disconnected
@@ -155,7 +161,9 @@ function chrome() {
             icon("alert"),
             disconnected
               ? "Connection lost. Showing the last known state. Reconnecting…"
-              : "Quorum is " +
+              : cluster.quorum === "UNKNOWN" && cluster.term === "0"
+                ? uninitialized(cluster)
+                : "Quorum is " +
                   words(cluster.quorum).toLowerCase() +
                   ". Only local diagnostics can be treated as current."
           ),
