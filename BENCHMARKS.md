@@ -2,6 +2,32 @@
 
 [Home](README.md) · [Test instructions](TESTING.md) · [Raw reports](tests/evidence/)
 
+## Standalone SCADA history, December 25, 2026
+
+The [read-only benchmark](scripts/bench_scada.py) used 2,616,735,926 readings across 10,472 native Parquet segments on a single Windows host. Both builds used release dependencies and optimization level 1 for the MonsterDB crate. One local PostgreSQL connection fetched all result rows. Each successful query ran once to warm up and seven more times for the median. The server was restarted between builds. Timeouts stop a case on the first attempt, so the exact baseline times for those queries are unknown.
+
+| Query | Before | With time pruning |
+| --- | ---: | ---: |
+| Latest 10, all columns | 5 s timeout | 12.12 ms |
+| Latest 10, Meter_Input.Watt | 5 s timeout | 8.44 ms |
+| Earliest 10, all columns | 5 s timeout | 29.87 ms |
+| Latest 10, last recorded hour | 11.08 ms | 14.58 ms |
+| One meter, hourly count and average | 3.01 ms | 3.73 ms |
+| Daily averages for 155 tags | 35.10 ms | 38.83 ms |
+| Full table count | 3298 ms | 3488 ms |
+
+The time index is an ordered map of disjoint segment intervals. Within an imported segment rows are ordered primarily by tag. For a simple time sort and literal limit, the reader walks from the relevant end and probes timestamps and any equality tag predicate to locate the boundary. It retains all ties for the SQL sort, skips disjoint row groups, and merges regular rows. No files need rewriting. The optimization requires a single native scan with direct columns, supported tag equalities and a combined limit and offset of at most 65,536. Other shapes retain normal planning.
+
+The first request for the newest ten took 17.72 ms. The dashboard API also returned ten rows in 12.14 ms of server job time. These are local results with a warm filesystem cache. For repeatable ordering at equal timestamps add the remaining series keys to the sort. A tag absent from recent history may still require many file probes. A per-tag segment directory and exact snapshot counts for unfiltered COUNT(*) are candidates for further work.
+
+Run from the repository root with the Python client dependencies in [SCADA.md](SCADA.md).
+
+```powershell
+python scripts/limited.py 384 bench_scada.py --runs 7 --timeout 5000
+```
+
+## Three-node synthetic tests
+
 Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.
 
 These synthetic, local results are useful for regression checks. Shared storage, short loopback paths, repeated values and warm operating-system caches affect timing and compression. A real network, separate hosts, persistent disks and production measurements require separate validation.

@@ -2,7 +2,9 @@
 
 ## Standalone SCADA test on Windows
 
-The active installation lives under `D:\MonsterDB\single`. Its server uses `node.json` and stores its database in `data`. The one-voter standalone profile is loopback-only. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`. The other directories on D contain inactive test artifacts or older cluster data. Keep those servers stopped while using these ports.
+The active installation lives under `D:\MonsterDB\single`. Its server uses `node.json` and stores its database in `data`. Use the [dashboard](http://127.0.0.1:18083/ui/#query) or PostgreSQL at 127.0.0.1 port 18081 with database and user `scada`, no password, SSL disabled. The table is `readings`. The other directories on D contain inactive test artifacts or older cluster data. Keep those servers stopped while using these ports.
+
+Standalone defaults to loopback. This lab explicitly binds HTTP to `0.0.0.0:18080` with `advertise_address` set to `127.0.0.1` and a `lan_reader` for `scada` at `192.168.1.7`. This grants passwordless read access from the private /24 network. PostgreSQL, Raft and dashboard management stay on loopback. Keep this profile on a trusted test network. See [SCADA benchmarks](BENCHMARKS.md#standalone-scada-history-december-25-2026).
 
 To restart existing storage from PowerShell, run the following command once the previous process has stopped.
 

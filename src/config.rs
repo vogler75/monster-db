@@ -234,7 +234,9 @@ impl Config {
             .collect()
     }
     pub fn validate(&self) -> Result<()> {
-        if (self.profile == "lan-read-test") != self.lan_reader.is_some() {
+        if self.profile != "standalone"
+            && (self.profile == "lan-read-test") != self.lan_reader.is_some()
+        {
             return Err(Error::invalid(
                 "lan-read-test requires an explicit lan_reader",
             ));
@@ -418,6 +420,21 @@ mod tests {
         assert_eq!(copy.database, "plant");
         assert_eq!(copy.data_dir, dir.join("data"));
         assert_eq!(copy.admin.to_string(), "127.0.0.1:8089");
+    }
+    #[test]
+    fn standalone_http_requires_explicit_lan_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = Config::init_local(&root.path().join("test"), "lab", 8086).unwrap();
+        cfg.http = "0.0.0.0:8086".parse().unwrap();
+        cfg.advertise_address = Some("127.0.0.1".parse().unwrap());
+        assert!(cfg.validate().is_err());
+        cfg.lan_reader = Some(LanReader {
+            address: "192.168.1.7".parse().unwrap(),
+            database: "lab".into(),
+        });
+        cfg.validate().unwrap();
+        cfg.admin = "0.0.0.0:8089".parse().unwrap();
+        assert!(cfg.validate().is_err());
     }
     #[test]
     fn local_only() {

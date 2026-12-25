@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
@@ -285,6 +287,59 @@ impl Table {
         }
         self.visit_regular(f, cols, emit)
     }
+    // Segment intervals are disjoint, but rows inside a segment are tag-major.
+    // Find the boundary using only timestamps and predicate columns. Retain all
+    // ties and any newer/older regular rows for the final DataFusion sort.
+    pub(crate) fn bound_time_scan(
+        &self,
+        f: &mut Filter,
+        mut need: usize,
+        asc: bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut probe = f.clone();
+        let mut runs = self.runs.range(..=f.end);
+        while let Some((_, run)) = if asc { runs.next() } else { runs.next_back() } {
+            if cancel() {
+                return Ok(());
+            }
+            if run.meta.end < f.start {
+                if asc { continue } else { break }
+            }
+            probe.start = f.start.max(run.meta.start);
+            probe.end = f.end.min(run.meta.end);
+            if probe.tags.is_empty()
+                && probe.start == run.meta.start
+                && probe.end == run.meta.end
+                && run.meta.segment.rows < need
+            {
+                need -= run.meta.segment.rows;
+                continue;
+            }
+            let mut times = Vec::new();
+            self.bulk_batches(&probe, &[0], |batch| {
+                let a = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .ok_or_else(|| Error::internal("bad time column"))?;
+                times.extend_from_slice(a.values());
+                Ok(!cancel())
+            })?;
+            if times.len() >= need {
+                let pos = if asc { need - 1 } else { times.len() - need };
+                let cutoff = *times.select_nth_unstable(pos).1;
+                if asc {
+                    f.end = cutoff
+                } else {
+                    f.start = cutoff
+                }
+                break;
+            }
+            need -= times.len();
+        }
+        Ok(())
+    }
     pub(crate) fn bulk_batches(
         &self,
         f: &Filter,
@@ -333,6 +388,14 @@ impl Table {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, g)| {
+                    if time
+                        && let Some(parquet::file::statistics::Statistics::Int64(s)) =
+                            g.column(0).statistics()
+                        && (s.min_opt().is_some_and(|&v| v > f.end)
+                            || s.max_opt().is_some_and(|&v| v < f.start))
+                    {
+                        return None;
+                    }
                     for (&col, v) in &f.tags {
                         if let Some(stat) = g.column(col).statistics()
                             && (stat.min_bytes_opt().is_some_and(|s| s > v.as_bytes())

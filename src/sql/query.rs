@@ -164,6 +164,7 @@ async fn execute_as(
         return Ok(Output::select(fields, vec![]));
     }
     let kinds = fields.iter().map(|f| f.kind).collect::<Vec<_>>();
+    Source::plan_time_limit(&plan);
     let df = ctx.execute_logical_plan(plan).await.map_err(df_error)?;
     let mut stream = df
         .limit(0, Some(limit.saturating_add(1)))

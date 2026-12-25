@@ -7,6 +7,10 @@ use crate::{
     table::{Filter, Table},
     value::{Kind, Value},
 };
+use datafusion::logical_expr::{
+    LogicalPlan,
+    logical_plan::{FetchType, SkipType},
+};
 use datafusion::{
     arrow::{
         array::{RecordBatch, RecordBatchOptions},
@@ -23,6 +27,13 @@ use datafusion::{
     },
 };
 use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+struct TimeLimit {
+    ascending: bool,
+    rows: usize,
+    tags: std::collections::BTreeMap<usize, String>,
+}
 
 fn string_literal(e: &Expr) -> Option<&str> {
     match e {
@@ -70,10 +81,89 @@ fn pattern(e: &Expr) -> Option<(&str, regex::Regex)> {
 pub struct Source {
     table: Table,
     schema: SchemaRef,
+    time_limit: std::sync::OnceLock<TimeLimit>,
 }
 impl Source {
+    // The session context and its providers are private to this statement.
+    // Only prune a single scan whose order and complete predicate are proven.
+    pub(super) fn plan_time_limit(plan: &LogicalPlan) -> Option<()> {
+        use LogicalPlan as L;
+        let L::Limit(limit) = plan else { return None };
+        let FetchType::Literal(Some(fetch)) = limit.get_fetch_type().ok()? else {
+            return None;
+        };
+        let SkipType::Literal(skip) = limit.get_skip_type().ok()? else {
+            return None;
+        };
+        let rows = fetch.checked_add(skip)?;
+        if !(1..=65536).contains(&rows) {
+            return None;
+        }
+        let L::Sort(sort) = limit.input.as_ref() else {
+            return None;
+        };
+        let order = sort.expr.first()?;
+        let Expr::Column(c) = &order.expr else {
+            return None;
+        };
+        if !sort.expr.iter().all(|e| matches!(e.expr, Expr::Column(_))) {
+            return None;
+        }
+        let mut node = sort.input.as_ref();
+        let mut tags = vec![];
+        let scan = loop {
+            match node {
+                L::Projection(p) if p.expr.iter().all(|e| matches!(e, Expr::Column(_))) => {
+                    node = &p.input
+                }
+                L::SubqueryAlias(a) if a.schema.fields() == a.input.schema().fields() => {
+                    node = &a.input
+                }
+                L::Filter(f) => {
+                    let Expr::BinaryExpr(e) = &f.predicate else {
+                        return None;
+                    };
+                    let Expr::Column(k) = e.left.as_ref() else {
+                        return None;
+                    };
+                    if e.op != Operator::Eq {
+                        return None;
+                    }
+                    tags.push((&k.name, string_literal(&e.right)?));
+                    node = &f.input;
+                }
+                L::TableScan(s) if s.filters.is_empty() && s.fetch.is_none() => break s,
+                _ => return None,
+            }
+        };
+        let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+        let source = provider.downcast_ref::<Source>()?;
+        let table = &source.table;
+        if table.runs.is_empty() || table.schema.columns[0].name != c.name {
+            return None;
+        }
+        let mut predicates = std::collections::BTreeMap::new();
+        for (name, value) in tags {
+            let i = table.schema.idx(name).ok()?;
+            if table.schema.columns[i].role != Role::Tag
+                || predicates.insert(i, value.to_owned()).is_some()
+            {
+                return None;
+            }
+        }
+        source
+            .time_limit
+            .set(TimeLimit {
+                ascending: order.asc,
+                rows,
+                tags: predicates,
+            })
+            .ok()
+    }
+
     pub fn new(t: &Table) -> Self {
         Self {
+            time_limit: Default::default(),
             table: t.clone(),
             schema: Arc::new(Schema::new(
                 t.schema
@@ -181,6 +271,7 @@ impl TableProvider for Source {
             cols,
             schema: schema.clone(),
             filter: self.filter(filters),
+            time_limit: self.time_limit.get().cloned(),
         };
         Ok(Arc::new(StreamingTableExec::try_new(
             schema,
@@ -194,6 +285,7 @@ impl TableProvider for Source {
 }
 #[derive(Clone, Debug)]
 struct ReadPartition {
+    time_limit: Option<TimeLimit>,
     table: Table,
     cols: Vec<usize>,
     schema: SchemaRef,
@@ -211,9 +303,16 @@ impl PartitionStream for ReadPartition {
             table,
             cols,
             schema,
-            filter,
+            mut filter,
+            time_limit,
         } = self.clone();
         stream.spawn_blocking(move || {
+            if let Some(hint) = time_limit {
+                filter.tags.extend(hint.tags);
+                table
+                    .bound_time_scan(&mut filter, hint.rows, hint.ascending, || tx.is_closed())
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
             table
                 .bulk_batches(&filter, &cols, |batch| {
                     Ok(tx.blocking_send(Ok(batch)).is_ok())
