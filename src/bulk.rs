@@ -4,7 +4,7 @@ use crate::{
     auth, columnar,
     engine::{Change, Command},
     error::{Error, Result},
-    schema::{Key, Schema, unsigned_time},
+    schema::{DAY, Key, Schema, unsigned_time},
     server::App,
     sql::session::Backend,
     storage::{Block, Segment, hex},
@@ -42,6 +42,8 @@ pub struct Meta {
 pub struct Run {
     pub meta: Meta,
     pub block: Arc<Block>,
+    /// Rows per UTC day, counted on first use. The run itself never changes.
+    pub(crate) days: std::sync::OnceLock<Vec<(i64, u64)>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Import {
@@ -285,8 +287,102 @@ impl Table {
         self.rows += n;
         self.last_write = meta.version;
         self.directory = Default::default();
-        self.runs.insert(meta.start, Arc::new(Run { meta, block }));
+        self.runs.insert(
+            meta.start,
+            Arc::new(Run {
+                meta,
+                block,
+                days: Default::default(),
+            }),
+        );
         Ok(n)
+    }
+    fn run_days<'a>(&self, run: &'a Run) -> Result<&'a [(i64, u64)]> {
+        if let Some(days) = run.days.get() {
+            return Ok(days);
+        }
+        let time = self
+            .schema
+            .time()
+            .ok_or_else(|| Error::internal("missing time"))?;
+        let filter = Filter {
+            start: run.meta.start,
+            end: run.meta.end,
+            ..Default::default()
+        };
+        let mut days = std::collections::BTreeMap::new();
+        self.bulk_batches(&filter, &[time], |batch| {
+            let times = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .ok_or_else(|| Error::internal("bad time column"))?;
+            for ts in times.values() {
+                *days.entry(ts.div_euclid(DAY)).or_insert(0) += 1;
+            }
+            Ok(true)
+        })?;
+        Ok(run.days.get_or_init(|| days.into_iter().collect()))
+    }
+    /// UTC days of the first and last row in each sealed run.
+    pub(crate) fn run_edges(&self) -> impl Iterator<Item = i64> + '_ {
+        self.runs
+            .values()
+            .flat_map(|r| [r.meta.start.div_euclid(DAY), r.meta.end.div_euclid(DAY)])
+    }
+    /// First and last UTC day that can hold rows.
+    pub(crate) fn day_span(&self) -> Option<(i64, i64)> {
+        let parts = self.part_days();
+        let runs = self
+            .runs
+            .values()
+            .map(|r| (r.meta.start.div_euclid(DAY), r.meta.end.div_euclid(DAY)));
+        parts
+            .into_iter()
+            .chain(runs)
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+    /// Count live rows per period of whole UTC days. Regular rows come from the
+    /// key index and sealed runs from their manifest. Only a run crossing a
+    /// boundary needs its time column.
+    pub(crate) fn rows_per<K: Ord>(
+        &self,
+        days: std::ops::RangeInclusive<i64>,
+        period: impl Fn(i64) -> K,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<std::collections::BTreeMap<K, u64>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut add = |day, rows| {
+            if rows > 0 {
+                *out.entry(period(day)).or_insert(0) += rows;
+            }
+        };
+        for (day, rows) in self.part_rows(days.clone()) {
+            if cancelled() {
+                return Err(Error::new("57014", "query cancelled"));
+            }
+            add(day, rows);
+        }
+        for run in self.runs.values() {
+            let first = run.meta.start.div_euclid(DAY);
+            let last = run.meta.end.div_euclid(DAY);
+            if last < *days.start() || first > *days.end() {
+                continue;
+            }
+            if cancelled() {
+                return Err(Error::new("57014", "query cancelled"));
+            }
+            if days.contains(&first) && days.contains(&last) && period(first) == period(last) {
+                add(first, run.meta.segment.rows as u64);
+                continue;
+            }
+            for &(day, rows) in self.run_days(run)? {
+                if days.contains(&day) {
+                    add(day, rows);
+                }
+            }
+        }
+        Ok(out)
     }
     pub fn visit(
         &self,

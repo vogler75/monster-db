@@ -17,11 +17,11 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | Root | `profile` selects the deployment mode. `database` names the initial database. |
 | `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters` and optional `peers` keyed by integer IDs. |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
-| `storage` | `data_dir` and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
+| `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range) and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
 | `security` | Optional `accounts`, `tls`, `anonymous_read_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
 | `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
 
-Use separate data directories for each process. Relative paths, including TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
+Use separate data directories for each process. Relative paths, including `export_dir` and TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
 
 ## Examples
 

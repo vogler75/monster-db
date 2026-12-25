@@ -57,7 +57,12 @@ impl Identity {
             p.extend(["CATALOG_READ", "DATA_READ"])
         }
         if self.admin() {
-            p.extend(["CATALOG_WRITE", "CATALOG_DROP", "QUERY_ADMIN"])
+            p.extend([
+                "CATALOG_WRITE",
+                "CATALOG_DROP",
+                "QUERY_ADMIN",
+                "DATA_EXPORT",
+            ])
         }
         if self.cluster_admin() {
             p.extend(["CONFIG_READ", "CONFIG_WRITE"])

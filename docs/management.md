@@ -29,8 +29,9 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 |---|---|---|
 | Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase` | Paginated databases and tables, sizes and estimated row counts |
-| Tables | `InspectTable`, `TableSegments`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, indexes and Parquet usage. Confirm name and revision before dropping a table. |
-| Grafana mapping | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement. Removing the view preserves the data. |
+| Table storage | `RowsOverTime`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
+| Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
+| Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement. Removing the view preserves the data. |
 | Query editor | `Execute`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
@@ -55,7 +56,7 @@ For GraphQL use the table ID from `ExploreDatabase`. The [TableSegments example]
 ```graphql
 query Storage($id: ID!, $after: String) {
   segments(tableId: $id, first: 25, after: $after) {
-    totalCount totalBytes
+    totalCount totalBytes totalRows minTime maxTime
     items { databaseName tableName fileName source rowCount sizeBytes minTime maxTime }
     pageInfo { hasNextPage endCursor }
   }
@@ -65,6 +66,30 @@ query Storage($id: ID!, $after: String) {
 Pass `endCursor` as `after` while `hasNextPage` is true. Restart from the first page on `STALE_CURSOR`. Totals cover all pages.
 
 Each row represents a file reference on the responding node. Sources are `checkpoint`, `bulk` and `archive`. Stored rows can include older versions and deletion markers. Pending writes appear after checkpoint. Time bounds are null for ordinary tables and files without usable timestamp statistics. Sizes count compressed file bytes per table, excluding logs, indexes in memory and obsolete files. Shared files can contribute to multiple tables. Compaction may produce different files on each node.
+
+### File details and download
+
+**File details** reads the file footer and lists row groups, compression and the size of each column. GraphQL offers the same through `segment`. Administrators can download a listed file with the button beside it or over HTTP on the management port.
+
+```sh
+curl -OJ http://127.0.0.1:8089/tables/TABLE_ID/files/FILE_NAME.parquet
+```
+
+Secure nodes need the `Authorization` header. A download requires `DATA_EXPORT`, which only administrators have. Raw files can contain replaced and deleted values that queries no longer return, plus internal `__mdb_` columns. Passwordless LAN readers cannot download files. Request the file from the node that listed it. Compaction can retire a file at any time, so reload the list when a file is no longer found.
+
+## Rows over time
+
+A time series shows its live rows per UTC year, month or day, including writes that are still pending. Select a year or month to open it. **Automatic** picks the interval from the covered time. `rowHistogram` returns the same counts and omits empty periods. A result has at most 1,000 periods.
+
+Counts come from the key index and the bulk manifest. The time column is read only for bulk files that cross a period boundary, and those counts are kept in memory. The first daily view of a large bulk history can therefore take longer.
+
+## Export a time range
+
+**Export** writes one Parquet file with the rows from an inclusive start to an exclusive end. Times are UTC. The file contains the current table columns without internal ones, sorted by time and then by tags or primary key. For a relational table choose a timestamp column. Tables without one have no export.
+
+The file goes to `storage.export_dir` on the responding node, by default `exports` inside the data directory. The server derives the name from the database, table and range, and adds a number instead of replacing an existing file. It never accepts a path from a client. MonsterDB does not delete exports.
+
+Exports run in the background from one consistent snapshot. Each node runs one at a time and only administrators can start them. Large ranges sort on disk in the export directory, so keep free space of at least the uncompressed size of the range. A failed or cancelled export leaves no file. A restart ends a running export and can leave a `.mdb-export-` folder that is safe to delete. Poll `exportJob` with the ID from `startExport`. Any node can answer while the exporting node is reachable. A range without rows fails with `NO_DATA`.
 
 ## Connect a client
 
@@ -97,7 +122,7 @@ For live updates, connect to `/graphql` over WebSocket with `graphql-transport-w
 ## From schema to chart
 
 1. Select the database and read its revision. `NewTable` with [series.json](../api/examples/series.json) creates a native time series. It requires one timestamp column, optional text tags and at least one field. Tags and time determine the key.
-2. Alternatively create the relational table from [variables.json](../api/examples/variables.json). `InspectTable` returns stable column IDs. `PublishMeasurement` maps them according to the [Influx contract](architecture.md#existing-sql-tables-as-influx-views). Both examples use the same measurement name, so run them in separate test databases.
+2. Alternatively create the relational table from [variables.json](../api/examples/variables.json). `InspectTable` returns stable column IDs. `PublishMeasurement` maps them according to the [Influx contract](architecture.md#existing-sql-tables-as-measurements). Both examples use the same measurement name, so run them in separate test databases.
 3. Write measurements using Line Protocol for the native series or PostgreSQL for the relational source. The GraphQL editor runs read-only queries. Typed mutations handle DDL. Bulk data uses the direct data interfaces.
 4. `startQuery` validates exactly one read-only statement at the plan level, binds typed parameters and pins a snapshot. Prevent file, network and write operations through SQL functions. The executing node owns the job. Route pages, status and cancellation there by job ID and check authorization on every call.
 5. On success `queryPage` returns columns and rows in matching order. Provide one cell per column and use null for missing values. Use strings for large integers and decimals and UTC nanosecond text for timestamps. Expose Influx tags as named columns for time charts. Bind cursors to user, job and snapshot. Indicate the result limit with `truncated`. For expired results or owner failure, explicitly ask the user to rerun the query.

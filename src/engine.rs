@@ -470,7 +470,10 @@ impl State {
                         return Err(Error::conflict());
                     }
                     if db.views.values().any(|v| v.table == *name && v.read_only) {
-                        return Err(Error::new("2BP01", "drop dependent Influx views first"));
+                        return Err(Error::new(
+                            "2BP01",
+                            "remove the measurements of this table first",
+                        ));
                     }
                     if t.schema.series {
                         db.views.remove(name);

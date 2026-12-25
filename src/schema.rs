@@ -386,7 +386,7 @@ impl View {
         for m in self.tags.iter().chain(&self.fields) {
             validate_name(&m.alias)?;
             if !names.insert(&m.alias) {
-                return Err(Error::invalid("duplicate or reserved Influx name"));
+                return Err(Error::invalid("duplicate or reserved measurement name"));
             }
             if s.columns
                 .get(m.idx)

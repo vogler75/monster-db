@@ -64,7 +64,7 @@ ORDER BY 1, 2;
 
 The query plan only needs `recorded_at`, `machine` and `temp_c`. The Parquet reader skips the document column. [The benchmark](benchmarks.md) records the projection, bytes requested and execution time. The SQL result includes populated windows only. An InfluxQL query with `fill(null)` fills missing windows.
 
-In the [Influx view](architecture.md#existing-sql-tables-as-influx-views), `recorded_at` supplies time, `machine` becomes a tag and `temp_c` becomes the `temperature` field. The primary key guarantees a unique mapping. Grafana can use its existing InfluxDB data source. Prometheus can use the same numeric projection. Whole documents are excluded from tags and Prometheus labels.
+In the [measurement](architecture.md#existing-sql-tables-as-measurements), `recorded_at` supplies time, `machine` becomes a tag and `temp_c` becomes the `temperature` field. The primary key guarantees a unique mapping. Grafana can use its existing InfluxDB data source. Prometheus can use the same numeric projection. Whole documents are excluded from tags and Prometheus labels.
 
 ## SQL contract
 

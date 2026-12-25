@@ -16,6 +16,8 @@ network:
   admin: 192.0.2.11:8089
 storage:
   data_dir: data
+  # Parquet exports go to data/exports unless set.
+  # export_dir: exports
 security:
   accounts:
     - id: operator

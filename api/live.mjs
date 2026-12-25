@@ -142,6 +142,8 @@ await testLab(async (lab, leader) => {
   assert.equal(inventory.totalCount, "0")
   assert.equal(inventory.totalBytes, "0")
   assert.deepEqual(inventory.items, [])
+  assert.equal(inventory.totalRows, "0")
+  assert.equal(inventory.minTime, null)
   const ids = Object.fromEntries(table.columns.map((c) => [c.name, c.id]))
   assert.deepEqual(table.primaryKey, [ids.device_id, ids.recorded_at])
   assert.equal(table.indexes[0].state, "READY")
@@ -163,7 +165,7 @@ await testLab(async (lab, leader) => {
   const published = applied(await call(a, "PublishMeasurement", { input: view }))
   const catalog = await call(leader, "ExploreDatabase")
   assert.equal(catalog.tables.items.length, 1)
-  assert.equal(catalog.influxViews.items[0].readOnly, true)
+  assert.equal(catalog.measurements.items[0].readOnly, true)
   const pg = await b.pg()
   await pg.query(
     "INSERT INTO sensor_log(device_id, recorded_at, temp_c, bar) VALUES ('M7','2025-01-01T00:00:00Z',20,4.0), ('M7','2025-01-01T00:00:30Z',22,4.1), ('M7','2025-01-01T00:01:00Z',24,4.2), ('M8','2025-01-01T00:00:00Z',30,5.0)"
@@ -208,9 +210,47 @@ await testLab(async (lab, leader) => {
   assert.equal(prom.rows[0][1], 24)
   const mapped = JSON.parse(await load("examples/series.json"))
   mapped.input.databaseId = otherDb.resourceId
-  applied(await call(a, "NewTable", mapped))
+  const native = applied(await call(a, "NewTable", mapped)).resourceId
   await leader.lp(await fixture("readings.lp"), "s", "native")
   assert.deepEqual((await b.influx(rollup, "ms", "native")).results[0].series[0].values, expected)
+  const counted = [{ period: "2025-01", rowCount: "4" }]
+  const months = async () => (await call(a, "RowsOverTime", { id: native, interval: "MONTH" })).buckets
+  assert.deepEqual(await months(), counted, "pending writes must be counted")
+  await a.persist()
+  assert.deepEqual(await months(), counted)
+  const day = await call(a, "RowsOverTime", { id: native, interval: null, within: "2025-01" })
+  assert.deepEqual([day.interval, day.buckets], ["DAY", [{ period: "2025-01-01", rowCount: "4" }]])
+  const relational = await a.graphql(operation("RowsOverTime"), { id: created.resourceId })
+  assert.equal(relational.errors[0].extensions.code, "22023")
+  const stored = (await call(a, "TableSegments", { id: native })).items[0]
+  const layout = await call(a, "SegmentLayout", { id: native, file: stored.fileName })
+  assert.equal(layout.rowCount, "4")
+  assert(layout.columns.some((c) => c.name === "__mdb_key"))
+  const raw = await fetch(a.admin + "/tables/" + native + "/files/" + stored.fileName)
+  assert.equal(raw.status, 200)
+  assert.equal(String((await raw.arrayBuffer()).byteLength), stored.sizeBytes)
+  const range = {
+    requestId: "export",
+    tableId: native,
+    from: "2025-01-01T00:00:00Z",
+    to: "2025-01-01T00:01:00Z",
+  }
+  const started = await call(a, "ExportRange", { input: range })
+  assert.equal((await call(a, "ExportRange", { input: range })).id, started.id)
+  const exported = await until(
+    async () => {
+      const job = await call(a, "ExportStatus", { id: started.id })
+      return job.state !== "RUNNING" && job
+    },
+    10000,
+    "export completion"
+  )
+  assert.equal(exported.state, "SUCCEEDED", JSON.stringify(exported))
+  assert.equal(exported.rowsWritten, "3", "the end of the range must be excluded")
+  assert.equal(String((await readFile(exported.path)).length), exported.sizeBytes)
+  assert.equal((await call(a, "CancelExport", { id: started.id })).state, "SUCCEEDED")
+  assert.deepEqual(await call(b, "ExportStatus", { id: started.id }), exported, "any node finds the export")
+  console.info("Row counts, Parquet file details, download and time-range export passed")
   console.info("Mapped and native series agree across SQL, Grafana queries, PromQL and GraphQL")
   const telemetry = JSON.parse(await load("examples/telemetry.json"))
   telemetry.input.expectedCatalogRevision = (await call(a, "DatabaseList")).items.find(

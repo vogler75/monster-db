@@ -35,6 +35,46 @@ pub fn df_error(e: DataFusionError) -> Error {
     };
     Error::new(code, msg)
 }
+/// Plan a complete, time-ordered copy of a range for a file. The sort spills to
+/// `scratch`, so the size of the range does not bound its memory use.
+pub(crate) async fn time_range(
+    source: Arc<dyn datafusion::catalog::TableProvider>,
+    time: &str,
+    then: &[&str],
+    (from, to): (i64, i64),
+    scratch: &std::path::Path,
+) -> Result<datafusion::execution::SendableRecordBatchStream> {
+    use datafusion::{
+        common::{Column, ScalarValue},
+        logical_expr::{Expr, lit},
+    };
+    let rt = RuntimeEnvBuilder::new()
+        .with_memory_limit(256 << 20, 0.9)
+        .with_temp_file_path(scratch)
+        .build_arc()
+        .map_err(df_error)?;
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(1), rt);
+    // Names are exact catalog identifiers, so never parse or fold them.
+    let col = |name: &str| Expr::Column(Column::from_name(name));
+    let at = |t| {
+        lit(ScalarValue::TimestampNanosecond(
+            Some(t),
+            Some("UTC".into()),
+        ))
+    };
+    let order = std::iter::once(time)
+        .chain(then.iter().copied().filter(|&c| c != time))
+        .map(|c| col(c).sort(true, false))
+        .collect::<Vec<_>>();
+    ctx.read_table(source)
+        .and_then(|d| d.filter(col(time).gt_eq(at(from)).and(col(time).lt(at(to)))))
+        .and_then(|d| d.sort(order))
+        .map_err(df_error)?
+        .execute_stream()
+        .await
+        .map_err(df_error)
+}
 pub(crate) fn empty_context() -> Result<SessionContext> {
     let conf = SessionConfig::new()
         .with_information_schema(false)

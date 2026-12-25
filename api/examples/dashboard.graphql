@@ -34,7 +34,7 @@ query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
     items { id name kind revision estimatedRows parquetBytes }
     pageInfo { endCursor hasNextPage }
   }
-  influxViews(databaseId: $db, after: $viewsAfter) {
+  measurements(databaseId: $db, after: $viewsAfter) {
     items {
       id revision measurement retentionPolicy tableId readOnly timeColumnId
       tags { alias columnId }
@@ -46,10 +46,41 @@ query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
 
 query TableSegments($id: ID!, $after: String) {
   segments(tableId: $id, first: 25, after: $after) {
-    totalCount totalBytes
+    totalCount totalBytes totalRows minTime maxTime
     items { fileName source rowCount sizeBytes minTime maxTime }
     pageInfo { hasNextPage endCursor }
   }
+}
+
+query SegmentLayout($id: ID!, $file: String!) {
+  segment(tableId: $id, fileName: $file) {
+    fileName sizeBytes rowCount rowGroupCount createdBy
+    columns { name compression compressedBytes uncompressedBytes nullCount }
+  }
+}
+
+query RowsOverTime($id: ID!, $interval: HistogramInterval, $within: String) {
+  rowHistogram(tableId: $id, interval: $interval, within: $within) {
+    interval totalRows
+    buckets { period rowCount }
+  }
+}
+
+fragment ExportState on ExportJob {
+  id state startedAt finishedAt rowsWritten fileName path sizeBytes
+  issue { code path message }
+}
+
+mutation ExportRange($input: StartExport!) {
+  startExport(input: $input) { ...ExportState }
+}
+
+query ExportStatus($id: ID!) {
+  exportJob(id: $id) { ...ExportState }
+}
+
+mutation CancelExport($id: ID!) {
+  cancelExport(id: $id) { ...ExportState }
 }
 
 query InspectTable($id: ID!) {
@@ -75,12 +106,12 @@ mutation ExtendTable($input: AddColumn!) {
   addColumn(input: $input) { ...WriteOutcome }
 }
 
-mutation PublishMeasurement($input: CreateInfluxView!) {
-  createInfluxView(input: $input) { ...WriteOutcome }
+mutation PublishMeasurement($input: CreateMeasurement!) {
+  createMeasurement(input: $input) { ...WriteOutcome }
 }
 
 mutation RemoveMeasurement($input: DropObject!) {
-  dropInfluxView(input: $input) { ...WriteOutcome }
+  dropMeasurement(input: $input) { ...WriteOutcome }
 }
 
 mutation RemoveTable($input: DropObject!) {

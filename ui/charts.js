@@ -203,3 +203,125 @@ export function lineChart(
   observer.observe(plot)
   return chart
 }
+
+// One series of counts per named period. Selecting a bar calls `open` with its index.
+export function barChart(bars, { label = "Rows", unit = "rows", open } = {}) {
+  const readout = div("chart-readout")
+  const plot = div("plot bars")
+  const chart = div("chart", plot, readout)
+  const max = Math.max(...bars.map((b) => b.value), 1)
+  // Round gridlines to 1, 2 or 5 times a power of ten. Counts have no fractions.
+  const raw = max / 4,
+    power = 10 ** Math.floor(Math.log10(raw))
+  const step = Math.max(1, [1, 2, 5, 10].find((n) => n * power >= raw) * power)
+  const top = Math.ceil(max / step) * step
+  const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 })
+  let current = bars.length - 1
+  function draw() {
+    const w = plot.clientWidth,
+      h = plot.clientHeight
+    if (!w) return
+    const left = 52,
+      right = 12,
+      head = 12,
+      base = h - 26
+    const slot = (w - left - right) / bars.length
+    const width = Math.max(1, Math.min(42, slot - Math.min(2, slot * 0.25)))
+    const X = (i) => left + slot * i + (slot - width) / 2
+    const Y = (v) => base - (v / top) * (base - head)
+    const grid = []
+    for (let v = 0; v <= top; v += step)
+      grid.push(
+        svg("path", { d: "M" + left + " " + Y(v) + " H" + (w - right), class: "gridline" }),
+        svg("text", { x: left - 8, y: Y(v) + 4, "text-anchor": "end" }, compact.format(v))
+      )
+    const every = Math.ceil((Math.max(...bars.map((b) => b.name.length)) * 7 + 14) / slot)
+    const shapes = bars.map((b, i) => {
+      if (!b.value) return svg("path", { d: "" })
+      const height = Math.max(2, base - Y(b.value)),
+        r = Math.min(4, width / 2, height)
+      return svg("path", {
+        class: "bar",
+        d:
+          "M" +
+          X(i) +
+          " " +
+          base +
+          " v" +
+          (r - height) +
+          " q0 " +
+          -r +
+          " " +
+          r +
+          " " +
+          -r +
+          " h" +
+          (width - 2 * r) +
+          " q" +
+          r +
+          " 0 " +
+          r +
+          " " +
+          r +
+          " V" +
+          base +
+          " Z",
+      })
+    })
+    const names = bars.flatMap((b, i) =>
+      i % every
+        ? []
+        : svg("text", { x: Math.max(left + 14, X(i) + width / 2), y: h - 6, "text-anchor": "middle" }, b.name)
+    )
+    const graph = svg(
+      "svg",
+      {
+        width: w,
+        height: h,
+        tabindex: 0,
+        role: "img",
+        class: open ? "selectable" : "",
+        "aria-label":
+          label + ". Use arrow keys to inspect values." + (open ? " Press Enter to open a period." : ""),
+      },
+      grid,
+      shapes,
+      names
+    )
+    function place(i) {
+      shapes[current].classList.remove("current")
+      current = i
+      shapes[i].classList.add("current")
+      readout.replaceChildren(
+        span("muted", bars[i].name + " UTC"),
+        el("strong", null, number(bars[i].value)),
+        " " + unit
+      )
+    }
+    const at = (e) => {
+      const x = e.clientX - graph.getBoundingClientRect().left - left
+      return Math.min(bars.length - 1, Math.max(0, Math.floor(x / slot)))
+    }
+    const choose = () => open && bars[current].value && open(current)
+    graph.addEventListener("pointermove", (e) => place(at(e)))
+    graph.addEventListener("click", (e) => {
+      place(at(e))
+      choose()
+    })
+    graph.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") choose()
+      const next = current + ({ ArrowLeft: -1, ArrowRight: 1 }[e.key] || 0)
+      if (next === current || !bars[next]) return
+      e.preventDefault()
+      place(next)
+    })
+    plot.replaceChildren(graph)
+    place(current)
+  }
+  const observer = new ResizeObserver(() => {
+    if (!plot.isConnected) observer.disconnect()
+    else draw()
+  })
+  observer.observe(plot)
+  return chart
+}

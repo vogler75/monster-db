@@ -70,7 +70,7 @@ async function mapped() {
     await writer.query(`ALTER TABLE sensor_log ADD COLUMN temp_c DOUBLE PRECISION GENERATED ALWAYS AS
       (JSON_VALUE(doc,'$.data.temperature' RETURNING DOUBLE PRECISION NULL ON EMPTY ERROR ON ERROR)) STORED`)
     const mapping =
-      "CREATE INFLUX VIEW readings ON sensor_log TIME recorded_at TAGS(device_id AS machine) FIELDS(temp_c AS temperature,bar AS pressure)"
+      "CREATE MEASUREMENT readings ON sensor_log TIME recorded_at TAGS(device_id AS machine) FIELDS(temp_c AS temperature,bar AS pressure)"
     await error(writer, mapping.replace("TAGS(device_id AS machine)", ""), ["22023"])
     await error(writer, mapping.replace("bar AS pressure", "bar AS temperature"), ["22023", "42701"])
     await writer.query(mapping)

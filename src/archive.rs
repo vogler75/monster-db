@@ -84,6 +84,20 @@ impl Archive {
         })
     }
 
+    /// Open a listed part. Names are matched against the manifest, never joined to a path.
+    pub(crate) fn part(&self, name: &str) -> crate::error::Result<Option<File>> {
+        use crate::error::Error;
+        let Some(part) = self.parts.iter().find(|p| p.info.file == name) else {
+            return Ok(None);
+        };
+        let file = File::open(&part.path).map_err(Error::internal)?;
+        let meta = file.metadata().map_err(Error::internal)?;
+        if meta.len() != part.info.local.0 || meta.modified().ok() != Some(part.modified) {
+            return Err(Error::internal("archive file changed"));
+        }
+        Ok(Some(file))
+    }
+
     fn open(root: &Path) -> anyhow::Result<Self> {
         let mount: Mount = serde_json::from_slice(&fs::read(root.join("mount.json"))?)?;
         validate_name(&mount.database)?;

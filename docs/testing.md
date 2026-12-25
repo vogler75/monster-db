@@ -131,7 +131,7 @@ The [SQL examples](json-sql.md) define the reference behavior. Check the followi
 | Duplicate key, whitespace and number `9007199254740993` | `JSON` preserves exact input. In `JSONB` the last key wins. PGWire and GraphQL retain integer precision. |
 | Optional measurement absent, `"n/a"` or `"22.3"` | The example policies return SQL NULL, SQL NULL and 22.3. Malformed JSON rejects the whole batch. |
 | Two changes in concurrent sessions and rollback | `jsonb_set` on M7 yields 26 degrees. A second reader sees 24 until commit. Rollback retains the original document and projection together. |
-| Projection declared later, Influx view and late independent field | Direct extraction and stored projection agree for old and new rows. Adding a field preserves both document and temperature. |
+| Projection declared later, measurement and late independent field | Direct extraction and stored projection agree for old and new rows. Adding a field preserves both document and temperature. |
 | Restart, Parquet compaction and node join | Preserve types, values, schema ID, path and error policies. Repeat the verification query on every replica at the same index. |
 
 For a performance comparison load the same readings with additional objects of different sizes. Compare direct path evaluation to the stored projection at the same snapshot. Record write cost, p95, storage and Parquet columns actually read. Once fully materialized, `temp_c` must be queryable without reading `payload`.
@@ -186,7 +186,7 @@ The reference behaviors are [duplicate points](https://docs.influxdata.com/influ
 
 ### The same measurement from a SQL table
 
-This acceptance test complements the native write path. Use two separate labs to allow the same measurement name. Load the five Line Protocol lines in one. In the other, insert the four resulting points through SQL into `sensor_log` with primary key `(device_id, recorded_at)` and register the [Influx view](architecture.md#existing-sql-tables-as-influx-views).
+This acceptance test complements the native write path. Use two separate labs to allow the same measurement name. Load the five Line Protocol lines in one. In the other, insert the four resulting points through SQL into `sensor_log` with primary key `(device_id, recorded_at)` and register the [Influx view](architecture.md#existing-sql-tables-as-measurements).
 
 1. Compare measurement, tag and field lists as well as individual and grouped queries across the two labs. Normalize the order of different series. Check timestamps, tags, values and gaps exactly.
 2. Update a temperature in a second SQL session. Grafana should see the old value before commit and the new one afterwards. Rollback must leave the series unchanged.

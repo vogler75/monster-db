@@ -524,7 +524,7 @@ impl Catalog<'_> {
                     (
                         "U",
                         "unreserved",
-                        "alter begin bigint boolean by commit database delete double drop explain fields generated influx insert interval json jsonb json_exists json_query json_value key precision rollback stored tags text time timeseries timestamptz transaction update values view",
+                        "alter begin bigint boolean by commit database delete double drop explain fields generated influx insert interval json jsonb json_exists json_query json_value key measurement precision rollback stored tags text time timeseries timestamptz transaction update values view",
                     ),
                 ] {
                     for word in words.split_whitespace() {

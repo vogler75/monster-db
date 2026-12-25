@@ -78,6 +78,9 @@ pub struct Storage {
     /// Dedicated node directory, absolute or relative to this YAML file.
     #[schemars(length(min = 1))]
     data_dir: PathBuf,
+    /// Directory for Parquet exports, absolute or relative to this YAML file. Defaults to exports inside data_dir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export_dir: Option<PathBuf>,
     /// Applied entries between automatic checkpoints.
     #[serde(default = "checkpoint_interval")]
     #[schemars(range(min = 1))]
@@ -151,6 +154,7 @@ impl NodeFile {
             },
             storage: Storage {
                 data_dir: "data".into(),
+                export_dir: None,
                 checkpoint_interval: checkpoint_interval(),
                 retained_logs: retention(),
                 checkpoint_seconds: checkpoint_seconds(),
@@ -201,6 +205,13 @@ impl NodeFile {
             !file.storage.data_dir.as_os_str().is_empty(),
             "storage.data_dir cannot be empty"
         );
+        anyhow::ensure!(
+            file.storage
+                .export_dir
+                .as_ref()
+                .is_none_or(|dir| !dir.as_os_str().is_empty()),
+            "storage.export_dir cannot be empty"
+        );
         Ok(file)
     }
 }
@@ -232,6 +243,7 @@ impl From<NodeFile> for Config {
         } = network;
         let Storage {
             data_dir,
+            export_dir,
             checkpoint_interval,
             retained_logs,
             checkpoint_seconds,
@@ -266,6 +278,7 @@ impl From<NodeFile> for Config {
             bind_address,
             advertise_address,
             data_dir,
+            export_dir,
             checkpoint_interval,
             retained_logs,
             checkpoint_seconds,

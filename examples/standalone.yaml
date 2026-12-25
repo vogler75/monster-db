@@ -14,6 +14,8 @@ network:
   admin: 127.0.0.1:8089
 storage:
   data_dir: data
+  # Parquet exports go to data/exports unless set.
+  # export_dir: exports
   checkpoint_interval: 2048
   retained_logs: 512
   checkpoint_seconds: 30

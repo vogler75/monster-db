@@ -28,6 +28,7 @@ import {
   state,
   can,
 } from "./core.js"
+import { exportRange, parquetFiles, rowsOverTime } from "./storage.js"
 
 let current,
   search = ""
@@ -243,16 +244,16 @@ function publish(t, reload) {
       .filter((m) => m.role.value === role)
       .map((m) => ({ columnId: m.c.id, alias: m.alias.value.trim() }))
   dialog(
-    "Publish Influx measurement",
+    "Publish measurement",
     [
       note(
         "Expose " +
           t.name +
-          " to Grafana through a read-only view. Include each primary key column in the timestamp or tags."
+          " as a measurement through a read-only view. Include each primary key column in the timestamp or tags."
       ),
       div("pair", field("Measurement name", name), field("Timestamp", times)),
       table(
-        ["Source column", "Role", "Influx name"],
+        ["Source column", "Role", "Measurement name"],
         mapping.map(({ c, role, alias }) => [mono(c.name), role, alias])
       ),
       note("Tags require non-null text. For document fields, add typed projections first."),
@@ -305,74 +306,6 @@ function drop(item, reload) {
       },
     }
   )
-}
-
-function parquetFiles(id) {
-  const body = div("", note("Loading files…"))
-  const summary = span("muted")
-  const history = [null]
-  async function load(after) {
-    body.querySelectorAll("button").forEach((control) => (control.disabled = true))
-    try {
-      const { segments } = await api("TableSegments", { id, after })
-      const { items, totalCount, totalBytes, pageInfo } = segments
-      summary.textContent =
-        number(totalCount) + (totalCount === "1" ? " file · " : " files · ") + bytes(totalBytes)
-      if (!items.length) {
-        body.replaceChildren(empty("No Parquet files yet. Pending writes appear after checkpoint."))
-        return
-      }
-      const rows = items.map((file) => [
-        mono(file.fileName),
-        words(file.source),
-        number(file.rowCount),
-        el("span", { title: number(file.sizeBytes) + " bytes" }, bytes(file.sizeBytes)),
-        file.minTime ?? "—",
-        file.maxTime ?? "—",
-      ])
-      const page = history.length
-      body.replaceChildren(
-        table(
-          ["File", "Source", "Stored rows", "Size", "Earliest (UTC)", "Latest (UTC)"],
-          rows,
-          "parquet-files"
-        ),
-        div(
-          "segment-pages",
-          button(
-            "Previous",
-            () => {
-              history.pop()
-              return load(history.at(-1))
-            },
-            null,
-            "small",
-            { disabled: page === 1 }
-          ),
-          note("Page " + page),
-          button(
-            "Next",
-            () => {
-              history.push(pageInfo.endCursor)
-              return load(pageInfo.endCursor)
-            },
-            null,
-            "small",
-            { disabled: !pageInfo.hasNextPage }
-          )
-        )
-      )
-    } catch (error) {
-      summary.textContent = ""
-      body.replaceChildren(empty(error.message, button("Reload files", refresh, null, "small")))
-    }
-  }
-  function refresh() {
-    history.length = 1
-    return load(null)
-  }
-  refresh()
-  return section("Parquet files", body, summary)
 }
 
 async function inspect(target, db, summary, views, reload) {
@@ -429,9 +362,12 @@ async function inspect(target, db, summary, views, reload) {
       },
       "console"
     ),
+    can("DATA_EXPORT") &&
+      t.columns.some((c) => c.dataType === "TIMESTAMP_NS") &&
+      button("Export", () => exportRange(t), "download"),
     droppable() && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
-  target.replaceChildren(
+  const sections = [
     div(
       "detail-head",
       div(
@@ -452,6 +388,7 @@ async function inspect(target, db, summary, views, reload) {
       ),
       actions
     ),
+    t.kind === "TIME_SERIES" && rowsOverTime(t),
     section(
       "Columns",
       table(["Name", "Type", "Role", "Nullable", "Generated from"], rows),
@@ -460,15 +397,16 @@ async function inspect(target, db, summary, views, reload) {
     section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
     parquetFiles(t.id),
     section(
-      "Grafana measurements",
+      "Measurements",
       mapped.length
         ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows)
-        : empty("No Influx views published."),
+        : empty("No measurements published."),
       editable() &&
         t.kind === "RELATIONAL" &&
         button("Publish measurement", () => publish(t, reload), "link", "small")
-    )
-  )
+    ),
+  ]
+  target.replaceChildren(...sections.filter(Boolean))
 }
 export async function catalog(root, reload) {
   const list = await databases()
@@ -513,7 +451,7 @@ export async function catalog(root, reload) {
   const newTable = () => editable() && button("Create table", create, "add", "primary")
   const header = title(
     "Databases",
-    "Browse schemas, indexes and Grafana mappings.",
+    "Browse schemas, storage and measurements.",
     editable() && button("Create database", () => createDb(reload), "add"),
     newTable()
   )

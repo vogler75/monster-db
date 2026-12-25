@@ -26,7 +26,17 @@ type Query {
   table(id: ID!): Table
   "Parquet files referenced by this table on the responding node."
   segments(tableId: ID!, first: Int! = 50, after: String): SegmentPage!
-  influxViews(databaseId: ID!, first: Int! = 50, after: String): InfluxViewPage!
+  "Row groups and column sizes of one file listed by segments."
+  segment(tableId: ID!, fileName: String!): SegmentDetail!
+  """
+  Live rows of a time series per UTC period, including pending writes. Empty periods are omitted.
+  Without an interval the server picks one that suits the covered time.
+  within limits the count to one year (YYYY) or month (YYYY-MM).
+  """
+  rowHistogram(tableId: ID!, interval: HistogramInterval, within: String): RowHistogram!
+  "Export status from the node that owns the job. Null when it is no longer known."
+  exportJob(id: ID!): ExportJob
+  measurements(databaseId: ID!, first: Int! = 50, after: String): MeasurementPage!
   settings(target: ConfigTarget!): Configuration!
   validateSettings(input: SettingsDraft!): Validation!
   queryJob(id: ID!): QueryJob
@@ -39,13 +49,16 @@ type Mutation {
   createDatabase(input: CreateDatabase!): Receipt!
   createTable(input: CreateTable!): Receipt!
   addColumn(input: AddColumn!): Receipt!
-  createInfluxView(input: CreateInfluxView!): Receipt!
-  dropInfluxView(input: DropObject!): Receipt!
+  createMeasurement(input: CreateMeasurement!): Receipt!
+  dropMeasurement(input: DropObject!): Receipt!
   dropTable(input: DropObject!): Receipt!
   applySettings(input: ApplySettings!): Receipt!
   "Creates a bounded, read-only job. No DDL or data changes through this field."
   startQuery(input: StartQuery!): QueryJob!
   cancelQuery(id: ID!): QueryJob!
+  "Writes one Parquet file to the export directory of the responding node. One export runs at a time."
+  startExport(input: StartExport!): ExportJob!
+  cancelExport(id: ID!): ExportJob!
 }
 
 type Subscription {
@@ -62,6 +75,8 @@ enum Permission {
   CONFIG_READ
   CONFIG_WRITE
   QUERY_ADMIN
+  "Download table files and write exports on the server."
+  DATA_EXPORT
 }
 
 type Viewer {
@@ -134,7 +149,7 @@ type MetricSample {
 type PageInfo { hasNextPage: Boolean!, endCursor: String }
 type DatabasePage { items: [Database!]!, pageInfo: PageInfo! }
 type TablePage { items: [Table!]!, pageInfo: PageInfo! }
-type InfluxViewPage { items: [InfluxView!]!, pageInfo: PageInfo! }
+type MeasurementPage { items: [Measurement!]!, pageInfo: PageInfo! }
 type QueryJobPage { items: [QueryJob!]!, pageInfo: PageInfo! }
 
 type Database {
@@ -183,6 +198,70 @@ type SegmentPage {
   pageInfo: PageInfo!
   totalCount: UInt64!
   totalBytes: UInt64!
+  totalRows: UInt64!
+  minTime: Instant
+  maxTime: Instant
+}
+
+type SegmentDetail {
+  fileName: String!
+  sizeBytes: UInt64!
+  rowCount: UInt64!
+  rowGroupCount: Int!
+  createdBy: String
+  "Physical columns in file order. Names starting with __mdb_ are internal."
+  columns: [SegmentColumn!]!
+}
+
+type SegmentColumn {
+  name: String!
+  compression: String!
+  compressedBytes: UInt64!
+  uncompressedBytes: UInt64!
+  "Null when the file has no such statistics."
+  nullCount: UInt64
+}
+
+enum HistogramInterval { YEAR MONTH DAY }
+type RowHistogram {
+  interval: HistogramInterval!
+  totalRows: UInt64!
+  buckets: [RowBucket!]!
+}
+type RowBucket {
+  "UTC period as YYYY, YYYY-MM or YYYY-MM-DD, according to the interval."
+  period: String!
+  rowCount: UInt64!
+}
+
+input StartExport {
+  requestId: ID!
+  tableId: ID!
+  "Inclusive start."
+  from: Instant!
+  "Exclusive end."
+  to: Instant!
+  "Required for relational tables. A time series uses its own time column."
+  timeColumnId: ID
+}
+
+type ExportJob {
+  id: ID!
+  requestId: ID!
+  state: JobState!
+  databaseId: ID!
+  tableId: ID!
+  ownerNodeId: ID!
+  from: Instant!
+  to: Instant!
+  startedAt: Instant!
+  finishedAt: Instant
+  rowsWritten: UInt64!
+  "Set after success. The path is on the owner node."
+  fileName: String
+  path: String
+  sizeBytes: UInt64
+  issue: Issue
 }
 
 type Segment {
@@ -217,7 +296,7 @@ type TableIndex {
   state: IndexState!
 }
 
-type InfluxView {
+type Measurement {
   id: ID!
   revision: UInt64!
   databaseId: ID!
@@ -265,7 +344,7 @@ input AddColumn {
 
 input MappingSpec { columnId: ID!, alias: String! }
 
-input CreateInfluxView {
+input CreateMeasurement {
   requestId: ID!
   tableId: ID!
   expectedTableRevision: UInt64!

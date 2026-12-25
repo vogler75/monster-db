@@ -246,6 +246,28 @@ export const authenticate = (secret) => {
   token = secret
 }
 export const hasToken = () => token !== ""
+export function save(url, filename) {
+  const link = el("a", { href: url, download: filename })
+  document.body.append(link)
+  link.click()
+  link.remove()
+}
+// A browser download cannot carry the token, so signed-in sessions fetch the file first.
+export async function download(path, filename) {
+  if (!token) return save(path, filename)
+  const response = await fetch(path, {
+    headers: { Authorization: "Bearer " + token },
+    redirect: "error",
+    cache: "no-store",
+  })
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({}))
+    throw Error(error || "Download failed with HTTP " + response.status)
+  }
+  const url = URL.createObjectURL(await response.blob())
+  save(url, filename)
+  setTimeout(() => URL.revokeObjectURL(url), 60000)
+}
 export const state = { status: null, db: null, route: "overview", page: 0 }
 export const can = (permission) => state.status?.viewer?.permissions.includes(permission)
 // Plain HTTP on a private LAN can lack randomUUID. Query jobs need a unique request ID.
@@ -304,7 +326,7 @@ export async function explore(db) {
     }
     return result
   }
-  const [tables, views] = await Promise.all([all("tables", "tablesAfter"), all("influxViews", "viewsAfter")])
+  const [tables, views] = await Promise.all([all("tables", "tablesAfter"), all("measurements", "viewsAfter")])
   return { tables, views }
 }
 export const issues = (errors) => errors.map((e) => e.code + " · " + e.message).join("\n")

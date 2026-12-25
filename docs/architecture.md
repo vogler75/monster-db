@@ -122,22 +122,24 @@ The adapter resolves the view, plans the time filter, groups by minute and machi
 
 Verify the adapter's supported InfluxQL expressions and response format with a real [Grafana test](testing.md).
 
-#### Existing SQL tables as Influx views
+#### Existing SQL tables as measurements
 
 Both paths use the same external contract. A measurement has exactly one non-null timestamp, zero or more text tags and at least one typed field. MonsterDB registers a view automatically for native time series. An existing SQL table can participate through an explicitly registered read-only view. This requires no renaming or copying of stored data.
 
 MonsterDB syntax for mapping a table with different column names
 
 ```sql
-CREATE INFLUX VIEW readings ON sensor_log
+CREATE MEASUREMENT readings ON sensor_log
   TIME recorded_at
   TAGS (device_id AS machine)
   FIELDS (temp_c AS temperature, bar AS pressure);
 ```
 
-This view is an alternative to the native measurement `readings`. The two cannot share a name within a database and retention policy. Initially require time and tags together to include the full primary key of the source table. A one-time duplicate check cannot guarantee uniqueness on future inserts. A conversion that loses information required for uniqueness is invalid. With no tags, time alone must be unique.
+`DROP MEASUREMENT readings` removes the mapping. `CREATE INFLUX VIEW` and `DROP INFLUX VIEW` from earlier versions still work.
 
-Registration validates data types, unique external names, stable column IDs and nonempty tag values. The source must retain those properties after later changes. Initially support direct column mappings, including stored scalar projections from JSON. Keep whole JSON documents outside the Influx view. Project time, text tags and fields without lossy conversions. Omit NULL fields and skip rows with no measured values. Source changes become visible from the SQL commit in the shared read snapshot. Prevent removal or incompatible changes to referenced columns while a view depends on them. Dropping the view leaves the SQL data intact.
+This measurement is an alternative to the native measurement `readings`. The two cannot share a name within a database and retention policy. Initially require time and tags together to include the full primary key of the source table. A one-time duplicate check cannot guarantee uniqueness on future inserts. A conversion that loses information required for uniqueness is invalid. With no tags, time alone must be unique.
+
+Registration validates data types, unique external names, stable column IDs and nonempty tag values. The source must retain those properties after later changes. Initially support direct column mappings, including stored scalar projections from JSON. Keep whole JSON documents outside the measurement. Project time, text tags and fields without lossy conversions. Omit NULL fields and skip rows with no measured values. Source changes become visible from the SQL commit in the shared read snapshot. Prevent removal or incompatible changes to referenced columns while a view depends on them. Dropping the view leaves the SQL data intact.
 
 ### Index strategy
 

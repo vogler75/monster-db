@@ -1,7 +1,8 @@
 // Real browser, embedded resources and GraphQL on a follower. No mock API.
 import assert from "node:assert/strict"
-import { readFile, mkdir } from "node:fs/promises"
-import { join } from "node:path"
+import { readFile, readdir, mkdir } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { dirname, join } from "node:path"
 import { chromium } from "playwright-core"
 import { root, testLab, fixture } from "./lab.mjs"
 
@@ -114,6 +115,50 @@ try {
         files.rows.map((row) => row.file_name)
       )
       await snap("catalog")
+      await button("File details").first().click()
+      await shown("__mdb_version", dialog)
+      await snap("file-details")
+      await click("Close", dialog)
+      const parquet = page.waitForEvent("download")
+      await button("Download file").first().click()
+      const received = await parquet
+      const stored = await readFile(await received.path())
+      assert.equal(
+        createHash("sha256").update(stored).digest("hex") + ".parquet",
+        received.suggestedFilename()
+      )
+      const unknown = follower.admin + "/tables/unknown/files/" + received.suggestedFilename()
+      assert.equal((await fetch(unknown)).status, 400)
+      const exported = async (from, to) => {
+        await click("Export", at(".detail-head"))
+        await label("From (UTC)Included").fill(from)
+        await label("To (UTC)Not included").fill(to)
+        await click("Export", dialog)
+      }
+      await exported("2025-01-01T00:00", "2025-01-01T00:01")
+      await dialog.getByText("Exported 3 rows", { exact: false }).waitFor()
+      await snap("export")
+      const target = await dialog.locator(".export-state code").textContent()
+      assert.equal((await readFile(target)).subarray(0, 4).toString(), "PAR1")
+      await click("Close", dialog)
+      await exported("2024-01-01T00:00", "2024-02-01T00:00")
+      await dialog.getByRole("alert").getByText("no rows in this time range").waitFor()
+      await click("Close", dialog)
+      assert.equal((await readdir(dirname(target))).length, 1)
+      await click("readings")
+      await at(".plot .bar").first().waitFor()
+      assert.equal(await at(".plot .bar").count(), 1)
+      await label("Count rows").selectOption("MONTH")
+      await shown("2025-01 UTC")
+      await at(".bars svg").press("Enter")
+      await shown("2025-01-01 UTC")
+      await shown("2025-01 · 4 rows")
+      await snap("rows-over-time")
+      await click("Back")
+      await shown("2025-01 UTC")
+      await click("telemetry")
+      await shown("payload")
+      assert.equal(await page.getByText("Grafana").count(), 0)
       await click("Publish measurement")
       await label("Measurement name").fill("devices")
       await label("Alias for temp_c").fill("temperature")
@@ -251,6 +296,10 @@ try {
         "ExploreDatabase",
         "InspectTable",
         "TableSegments",
+        "SegmentLayout",
+        "RowsOverTime",
+        "ExportRange",
+        "ExportStatus",
         "NewTable",
         "NewDatabase",
         "ExtendTable",

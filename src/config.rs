@@ -145,6 +145,8 @@ pub struct Config {
     pub admin: SocketAddr,
     pub voters: Vec<SocketAddr>,
     pub data_dir: PathBuf,
+    /// Destination of time-range exports. See [`Config::exports`] for the default.
+    pub export_dir: Option<PathBuf>,
     pub database: String,
     pub profile: String,
     pub peers: BTreeMap<u64, Peer>,
@@ -194,6 +196,9 @@ impl Config {
         if cfg.data_dir.is_relative() {
             cfg.data_dir = path.parent().unwrap_or(Path::new(".")).join(&cfg.data_dir)
         }
+        if let Some(dir) = cfg.export_dir.as_mut().filter(|p| p.is_relative()) {
+            *dir = path.parent().unwrap_or(Path::new(".")).join(&*dir)
+        }
         if let Some(t) = &mut cfg.tls {
             for p in [
                 &mut t.certificate,
@@ -210,6 +215,11 @@ impl Config {
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+    pub fn exports(&self) -> PathBuf {
+        self.export_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("exports"))
     }
     pub fn local(&self) -> bool {
         matches!(
@@ -448,8 +458,15 @@ mod tests {
         std::fs::write(&path, valid).unwrap();
         let config = Config::load(&path).unwrap();
         assert_eq!(config.data_dir, dir.path().join("data"));
+        assert_eq!(config.exports(), dir.path().join("data").join("exports"));
         assert_eq!(config.checkpoint_interval, checkpoint_interval());
         assert!(config.graphql.allowed_origins.is_empty());
+        std::fs::write(&path, format!("{valid}  export_dir: out\n")).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().exports(),
+            dir.path().join("out")
+        );
+        std::fs::write(&path, valid).unwrap();
         let json_path = path.with_extension("json");
         std::fs::write(&json_path, valid).unwrap();
         assert!(Config::load(&json_path).is_err());
@@ -458,6 +475,7 @@ mod tests {
             json,
             format!("{valid}  typo: true\n"),
             format!("{valid}  data_dir: duplicate\n"),
+            format!("{valid}  export_dir: ''\n"),
             format!("{valid}  checkpoint_seconds: 0\n"),
             format!("{valid}---\n{valid}"),
             format!("{valid}data_dir: flat\n"),

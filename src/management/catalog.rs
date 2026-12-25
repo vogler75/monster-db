@@ -61,7 +61,11 @@ fn view(db: &Database, v: &View) -> Result<J> {
         "tags":v.tags.iter().map(map).collect::<Vec<_>>(),"fields":v.fields.iter().map(map).collect::<Vec<_>>()
     }))
 }
-fn find_table<'a>(s: &'a State, id: &Identity, raw: &str) -> Result<(&'a Database, &'a Table)> {
+pub(super) fn find_table<'a>(
+    s: &'a State,
+    id: &Identity,
+    raw: &str,
+) -> Result<(&'a Database, &'a Table)> {
     s.databases
         .values()
         .filter(|d| id.visible(&d.name))
@@ -113,15 +117,22 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                     })
                 })
                 .collect::<Vec<_>>();
+            let bounds = files
+                .iter()
+                .filter_map(|f| f.bounds)
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
             Ok(
                 json!({"items": rows, "pageInfo": info, "totalCount": files.len().to_string(),
-                "totalBytes": files.iter().map(|file|file.bytes).sum::<u64>().to_string()}),
+                "totalBytes": files.iter().map(|file|file.bytes).sum::<u64>().to_string(),
+                "totalRows": files.iter().map(|file|file.rows as u64).sum::<u64>().to_string(),
+                "minTime": bounds.map(|b| crate::value::timestamp(b.0)),
+                "maxTime": bounds.map(|b| crate::value::timestamp(b.1))}),
             )
         }
         "table" => {
             Ok(find_table(s, id, str_field(args, "id")?).map_or(J::Null, |(d, t)| table(d, t)))
         }
-        "tables" | "influxViews" => {
+        "tables" | "measurements" => {
             let d = database(s, id, str_field(args, "databaseId")?)?;
             let scope = format!("{op}/{}/{}", d.id(), d.revision);
             let len = if op == "tables" {
@@ -242,7 +253,7 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
             }
             ddl::create(s, &db.name, make_schema(input)?)
         }
-        "addColumn" | "createInfluxView" => {
+        "addColumn" | "createMeasurement" => {
             let (db, t) = find_table(s, id, str_field(input, "tableId")?)?;
             let sc = &t.schema;
             if sc.revision != uint(input, "expectedTableRevision")? {
@@ -293,7 +304,7 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
             confirm(input, &t.schema.name, t.schema.revision)?;
             ddl::drop_table(s, &db.name, &t.schema.name)
         }
-        "dropInfluxView" => {
+        "dropMeasurement" => {
             let raw = str_field(input, "id")?;
             let (d, v) = s
                 .databases

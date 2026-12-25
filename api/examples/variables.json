@@ -12,6 +12,29 @@
   "TableSegments": {
     "id": "tbl-log"
   },
+  "SegmentLayout": {
+    "id": "tbl-log",
+    "file": "example.parquet"
+  },
+  "RowsOverTime": {
+    "id": "tbl-series",
+    "interval": "MONTH",
+    "within": "2025"
+  },
+  "ExportRange": {
+    "input": {
+      "requestId": "req-export",
+      "tableId": "tbl-series",
+      "from": "2025-01-01T00:00:00Z",
+      "to": "2025-02-01T00:00:00Z"
+    }
+  },
+  "ExportStatus": {
+    "id": "export-1-example"
+  },
+  "CancelExport": {
+    "id": "export-1-example"
+  },
   "InspectTable": {
     "id": "tbl-log"
   },

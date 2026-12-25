@@ -84,6 +84,7 @@ async fn quorum_snapshot_catchup_and_recovery() {
             voters: peers.values().map(|p| p.raft).collect(),
             peers: peers.clone(),
             data_dir: dir.path().join(id.to_string()),
+            export_dir: None,
             database: "lab".into(),
             profile: "local-test".into(),
             anonymous_read_access: None,

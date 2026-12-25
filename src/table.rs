@@ -260,6 +260,22 @@ impl Table {
             )
         }))
     }
+    pub(crate) fn part_days(&self) -> Option<(i64, i64)> {
+        Some((self.parts.get_min()?.0, self.parts.get_max()?.0))
+    }
+    /// Live rows in each daily partition of a time series.
+    pub(crate) fn part_rows(
+        &self,
+        days: std::ops::RangeInclusive<i64>,
+    ) -> impl Iterator<Item = (i64, u64)> {
+        self.parts.range(days).map(|(&day, part)| {
+            let live = part
+                .index
+                .values()
+                .filter(|e| !matches!(e.location, Location::Deleted));
+            (day, live.count() as u64)
+        })
+    }
     pub fn bytes(&self) -> u64 {
         self.files().map(|b| b.meta.size).sum()
     }

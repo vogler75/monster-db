@@ -328,6 +328,13 @@
           "type": "string",
           "minLength": 1
         },
+        "export_dir": {
+          "description": "Directory for Parquet exports, absolute or relative to this YAML file. Defaults to exports inside data_dir.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "retained_logs": {
           "description": "Log entries retained after a checkpoint.",
           "default": 512,

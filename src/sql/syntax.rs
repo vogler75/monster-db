@@ -164,8 +164,7 @@ fn close(t: &[Token], i: usize) -> Result<usize> {
 fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
     let mut t = Cursor(tokens);
     if t.accept("CREATE") {
-        if t.accept("INFLUX") {
-            t.require("VIEW")?;
+        if t.measurement()? {
             let name = t.id()?;
             t.require("ON")?;
             let table = t.id()?;
@@ -213,8 +212,7 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             };
             return Ok(Sql::Series(Box::new(create), Series { time, tags }));
         }
-    } else if t.accept("DROP") && t.accept("INFLUX") {
-        t.require("VIEW")?;
+    } else if t.accept("DROP") && t.measurement()? {
         let name = t.id()?;
         t.end()?;
         return Ok(Sql::DropView(name));
@@ -321,6 +319,14 @@ pub fn value_kind(f: &str) -> Result<Kind> {
 }
 struct Cursor<'a>(&'a [Token]);
 impl Cursor<'_> {
+    /// MEASUREMENT, or INFLUX VIEW from earlier versions.
+    fn measurement(&mut self) -> Result<bool> {
+        if self.accept("INFLUX") {
+            self.require("VIEW")?;
+            return Ok(true);
+        }
+        Ok(self.accept("MEASUREMENT"))
+    }
     fn accept(&mut self, s: &str) -> bool {
         if eq(self.0.first(), s) {
             self.0 = &self.0[1..];

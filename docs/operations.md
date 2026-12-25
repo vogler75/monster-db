@@ -101,6 +101,8 @@ Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including cata
 
 The following settings in `node.yaml` require a restart. Place them under `storage` as unquoted integers.
 
+Set the optional path `export_dir` in the same section to choose where [time-range exports](management.md#export-a-time-range) go. It defaults to `exports` inside `data_dir`.
+
 | Field | Default | Effect |
 |---|---:|---|
 | `checkpoint_interval` | 2,048 | Log entries per automatic Raft snapshot trigger |

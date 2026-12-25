@@ -388,7 +388,17 @@ mod tests {
         let s = &state.table("lab", "telemetry").unwrap().schema;
         assert_eq!(s.primary, [0, 1]);
         assert_eq!(s.columns[3].generated.as_ref().unwrap().source, 2);
-        let sql=syntax::one("CREATE INFLUX VIEW readings ON telemetry TIME recorded_at TAGS (machine) FIELDS (temp_c AS temperature)").unwrap();
+        let definition =
+            "readings ON telemetry TIME recorded_at TAGS (machine) FIELDS (temp_c AS temperature)";
+        let sql = syntax::one(&format!("CREATE MEASUREMENT {definition}")).unwrap();
+        // Scripts written for earlier versions keep working.
+        let earlier = syntax::one(&format!("CREATE INFLUX VIEW {definition}")).unwrap();
+        assert_eq!(format!("{sql:?}"), format!("{earlier:?}"));
+        for drop in ["DROP MEASUREMENT readings", "DROP INFLUX VIEW readings"] {
+            assert!(
+                matches!(syntax::one(drop), Ok(syntax::Sql::DropView(name)) if name == "readings")
+            );
+        }
         let (_, cmd) = prepare(&state, "lab", &sql).unwrap();
         state.apply(&cmd.unwrap(), 2).unwrap();
         assert_eq!(

@@ -653,6 +653,15 @@ tbody tr:hover {
 .plot svg {
   display: block;
 }
+.plot .bar {
+  fill: #078872;
+}
+.plot .bar.current {
+  fill: var(--hover);
+}
+.plot .selectable {
+  cursor: pointer;
+}
 .legend,
 .chart-readout {
   padding-top: 10px;
@@ -755,6 +764,19 @@ tbody tr:hover {
   display: block;
   width: 23ch;
   white-space: normal;
+  overflow-wrap: anywhere;
+}
+.parquet-files td:last-child {
+  white-space: nowrap;
+}
+.file-facts {
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.export-state:empty {
+  display: none;
+}
+.export-state code {
   overflow-wrap: anywhere;
 }
 .segment-pages {

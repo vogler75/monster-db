@@ -1,6 +1,8 @@
 //! Management API. The checked-in SDL builds the HTTP and WebSocket schema.
 //! Typed catalog commands and read-only job plans share the data path.
 mod catalog;
+mod exports;
+mod files;
 mod gql;
 mod jobs;
 mod metrics;
@@ -31,6 +33,8 @@ use axum::{
 use serde_json::{Value as J, json};
 use std::time::Duration;
 
+pub use exports::Exports;
+pub use files::download;
 pub use gql::{routes, schema};
 pub use jobs::Jobs;
 pub use metrics::{Monitor, monitor};
@@ -155,9 +159,13 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
             return jobs::route(app, id, op, args).await;
         }
+        "exportJob" | "cancelExport" => return exports::route(app, id, op, args).await,
+        "startExport" => return exports::start(app, id, &args["input"]).await,
+        "rowHistogram" => return files::histogram(app, id, args).await,
+        "segment" => return files::describe(app, id, args).await,
         "startQuery" => return jobs::start(app, id, &args["input"]).await,
-        "createDatabase" | "createTable" | "addColumn" | "createInfluxView" | "dropInfluxView"
-        | "dropTable" | "applySettings" => {
+        "createDatabase" | "createTable" | "addColumn" | "createMeasurement"
+        | "dropMeasurement" | "dropTable" | "applySettings" => {
             let result = change(app, id, op, &args["input"]).await;
             // Use only server-generated resource IDs. Raw inputs, request IDs,
             // error messages, settings and query parameters can be sensitive.
@@ -173,7 +181,7 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     }
     let s = app.node.read().await?;
     match op {
-        "databases" | "tables" | "table" | "segments" | "influxViews" => {
+        "databases" | "tables" | "table" | "segments" | "measurements" => {
             catalog::query(&s, id, op, args)
         }
         "settings" | "validateSettings" if id.cluster_admin() => {
@@ -219,6 +227,7 @@ async fn internal(AxumState(app): AxumState<App>, body: Bytes) -> Response {
         "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
             jobs::local(&app, &id, &op, &args)
         }
+        "exportJob" | "cancelExport" => exports::local(&app, &id, &op, &args),
         _ => Err(Error::forbidden()),
     };
     match encode(&r) {

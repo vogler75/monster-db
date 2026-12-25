@@ -43,6 +43,7 @@ impl IntoResponse for Error {
 pub struct App {
     pub backups: Arc<Semaphore>,
     pub jobs: Arc<crate::management::Jobs>,
+    pub exports: Arc<crate::management::Exports>,
     pub node: Replica,
     pub slots: Arc<Semaphore>,
     pub ingest_lock: Arc<tokio::sync::Mutex<()>>,
@@ -52,6 +53,7 @@ impl App {
         Self {
             backups: Arc::new(Semaphore::new(1)),
             jobs: Default::default(),
+            exports: Default::default(),
             node,
             slots: Arc::new(Semaphore::new(16)),
             ingest_lock: Default::default(),
@@ -303,6 +305,10 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
                 .layer(DefaultBodyLimit::max(8 << 20)),
         )
         .merge(crate::ui::routes())
+        .route(
+            "/tables/{table}/files/{file}",
+            get(crate::management::download),
+        )
         .route("/cluster/backup", post(crate::backup::export))
         .route(
             "/cluster/membership",
