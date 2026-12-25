@@ -57,6 +57,11 @@ type Mutation {
   createMeasurement(input: CreateMeasurement!): Receipt!
   dropMeasurement(input: DropObject!): Receipt!
   dropTable(input: DropObject!): Receipt!
+  """
+  Removes a database with all its tables and measurements. Expects its catalogRevision.
+  The default database of the node configuration cannot be dropped.
+  """
+  dropDatabase(input: DropObject!): Receipt!
   applySettings(input: ApplySettings!): Receipt!
   "Creates a bounded, read-only job. No DDL or data changes through this field."
   startQuery(input: StartQuery!): QueryJob!

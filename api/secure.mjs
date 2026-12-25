@@ -268,6 +268,7 @@ try {
   await scoped.query("CREATE TABLE tenant_table (id INT PRIMARY KEY)")
   await assert.rejects(scoped.query("CREATE DATABASE outside"), { code: "42501" })
   await assert.rejects(scoped.query("CREATE DATABASE IF NOT EXISTS outside"), { code: "42501" })
+  await assert.rejects(scoped.query("DROP DATABASE IF EXISTS outside"), { code: "42501" })
   assert.equal((await http(b, "/cluster/backup", { method: "POST", user: "tenant" })).status, 403)
   const controls = await gql(a, "tenant", "query{viewer{permissions}}")
   assert(controls.data.viewer.permissions.includes("CATALOG_WRITE"))

@@ -126,6 +126,10 @@ mutation RemoveTable($input: DropObject!) {
   dropTable(input: $input) { ...WriteOutcome }
 }
 
+mutation RemoveDatabase($input: DropObject!) {
+  dropDatabase(input: $input) { ...WriteOutcome }
+}
+
 query Configuration($target: ConfigTarget!) {
   settings(target: $target) {
     scope nodeId revision

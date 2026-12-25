@@ -261,6 +261,15 @@ pub fn drop_table(state: &State, db: &str, name: &str) -> Result<Command> {
         },
     ))
 }
+/// Take every table and measurement along. The catalog revision guards against
+/// objects created since the snapshot was read.
+pub fn drop_database(state: &State, name: &str) -> Result<Command> {
+    let d = state.database(name)?;
+    if crate::archive::mounted(d).is_some() {
+        return Err(Error::new("55006", "database has a mounted archive"));
+    }
+    Ok(Command::ddl(d, state.index, Change::DropDatabase))
+}
 pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Command>)> {
     let (tag, cmd) = match sql {
         Sql::CreateView(input) => {
@@ -424,6 +433,26 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
                     return Ok((Output::command("DROP TABLE"), None));
                 }
                 ("DROP TABLE", drop_table(state, db, &name)?)
+            }
+            Statement::Drop {
+                object_type: ObjectType::Database,
+                names,
+                if_exists,
+                cascade: false,
+                restrict: false,
+                ..
+            } if names.len() == 1 => {
+                let name = syntax::name(&names[0])?;
+                if *if_exists && !state.databases.contains_key(&name) {
+                    return Ok((Output::command("DROP DATABASE"), None));
+                }
+                if name == db {
+                    return Err(Error::new(
+                        "55006",
+                        "cannot drop the currently open database",
+                    ));
+                }
+                ("DROP DATABASE", drop_database(state, &name)?)
             }
             _ => return Err(Error::unsupported("unsupported SQL statement")),
         },

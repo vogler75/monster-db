@@ -173,6 +173,8 @@ pub enum Change {
     /// Remember a rejected management operation for idempotent retries.
     Reject(Error),
     Bulk(crate::bulk::Import),
+    /// Remove the database of the command with all tables and measurements.
+    DropDatabase,
 }
 impl Change {
     pub fn write(schema: &Schema, rows: Vec<Mutation>) -> Self {
@@ -400,6 +402,14 @@ impl State {
                 self.databases.insert(cmd.db.clone(), db);
                 continue;
             }
+            if matches!(c, Change::DropDatabase) {
+                let db = self
+                    .databases
+                    .remove(&cmd.db)
+                    .ok_or_else(|| Error::new("3D000", "unknown database"))?;
+                applied.resource = Some(db.id());
+                continue;
+            }
             if let Change::Configure {
                 node,
                 expected,
@@ -422,7 +432,10 @@ impl State {
                 .get_mut(&cmd.db)
                 .ok_or_else(|| Error::new("3D000", "unknown database"))?;
             match c {
-                Change::CreateDatabase | Change::Configure { .. } | Change::Reject(_) => {
+                Change::CreateDatabase
+                | Change::DropDatabase
+                | Change::Configure { .. }
+                | Change::Reject(_) => {
                     unreachable!()
                 }
                 Change::Bulk(b) => {

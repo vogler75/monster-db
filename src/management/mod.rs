@@ -165,7 +165,7 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "segment" => return files::describe(app, id, args).await,
         "startQuery" => return jobs::start(app, id, &args["input"]).await,
         "createDatabase" | "createTable" | "addColumn" | "createMeasurement"
-        | "dropMeasurement" | "dropTable" | "applySettings" => {
+        | "dropMeasurement" | "dropTable" | "dropDatabase" | "applySettings" => {
             let result = change(app, id, op, &args["input"]).await;
             // Use only server-generated resource IDs. Raw inputs, request IDs,
             // error messages, settings and query parameters can be sensitive.

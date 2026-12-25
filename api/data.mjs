@@ -687,5 +687,51 @@ async function joined() {
   })
 }
 
-const cases = { mapped, joined, transactions, documents, groupFilters, sessions, sparse, jsonTypes }
+async function dropped() {
+  await testLab(async (lab, node) => {
+    const admin = await node.pg()
+    const other = lab.nodes.find((n) => n !== node)
+    await admin.query("CREATE DATABASE plant")
+    const plant = await other.pg("plant")
+    await plant.query("CREATE TABLE items (id INT PRIMARY KEY)")
+    await plant.query("INSERT INTO items VALUES (1)")
+    await persist(lab, node)
+    await error(admin, "DROP DATABASE lab", ["55006"])
+    // The default database is protected on every path, also through a follower.
+    await error(plant, "DROP DATABASE lab", ["55006"])
+    const drop = async (input) => {
+      const document =
+        "mutation($input:DropObject!){dropDatabase(input:$input){state resourceId issues{code}}}"
+      return (await other.data(document, { input })).dropDatabase
+    }
+    const { databases } = await other.data("{databases{items{id name catalogRevision}}}")
+    const { id, catalogRevision: expectedRevision } = databases.items.find((d) => d.name === "plant")
+    const input = { requestId: "drop-1", id, expectedRevision, confirmName: "wrong" }
+    assert.equal((await drop(input)).state, "REJECTED")
+    const main = databases.items.find((d) => d.name === "lab")
+    const refused = await drop({
+      requestId: "drop-2",
+      id: main.id,
+      expectedRevision: main.catalogRevision,
+      confirmName: "lab",
+    })
+    assert.equal(refused.issues[0].code, "55006")
+    const applied = { state: "APPLIED", resourceId: id, issues: [] }
+    const valid = { ...input, requestId: "drop-3", confirmName: "plant" }
+    assert.deepEqual(await drop(valid), applied)
+    assert.deepEqual(await drop(valid), applied)
+    await error(plant, "SELECT * FROM items", ["3D000"])
+    await assert.rejects(node.pg("plant"), { code: "3D000" })
+    await admin.query("CREATE DATABASE plant")
+    await admin.query("DROP DATABASE plant")
+    await admin.query("DROP DATABASE IF EXISTS plant")
+    await persist(lab, node, "compact")
+    const reboot = await restart(lab)
+    await equalState(lab, reboot.node)
+    await assert.rejects(reboot.node.pg("plant"), { code: "3D000" })
+    console.info("Passed dropping databases through SQL and GraphQL with a checkpoint and restart")
+  })
+}
+
+const cases = { mapped, joined, dropped, transactions, documents, groupFilters, sessions, sparse, jsonTypes }
 for (const name of process.argv.length > 2 ? process.argv.slice(2) : Object.keys(cases)) await cases[name]()

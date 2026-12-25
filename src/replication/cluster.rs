@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     config::{Config, Peer},
-    engine::{Applied, Command, State},
+    engine::{Applied, Change, Command, State},
     error::{Error, Result},
     sql::session::Backend,
 };
@@ -196,6 +196,18 @@ impl Replica {
         let _proposal = self.proposals.read().await;
         if self.leader()? != self.config.node_id {
             return Err(Error::unavailable("leadership changed"));
+        }
+        // Startup, backups and connections without a database name rely on it.
+        if command.db == self.config.database
+            && command
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::DropDatabase))
+        {
+            return Err(Error::new(
+                "55006",
+                "the default database of the node configuration cannot be dropped",
+            ));
         }
         let _permit = self
             .writes

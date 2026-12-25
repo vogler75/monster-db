@@ -351,6 +351,11 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
                 },
             )
         }
+        "dropDatabase" => {
+            let db = database(s, id, str_field(input, "id")?)?;
+            confirm(input, &db.name, db.revision)?;
+            ddl::drop_database(s, &db.name)
+        }
         "dropTable" => {
             let (db, t) = find_table(s, id, str_field(input, "id")?)?;
             confirm(input, &t.schema.name, t.schema.revision)?;

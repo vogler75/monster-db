@@ -1,4 +1,5 @@
 use super::{
+    ddl,
     session::{Backend, Session},
     syntax,
 };
@@ -191,6 +192,52 @@ async fn conflicting_delete_and_pinned_snapshot() {
         0
     );
 }
+#[tokio::test]
+async fn drop_database() {
+    let (b, mut a, _) = setup();
+    a.simple(&b, "CREATE DATABASE plant").await.unwrap();
+    let mut p = Session::new("plant", "test");
+    p.simple(&b, "CREATE TABLE items (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let stale = b.read().await.unwrap();
+    p.simple(&b, "CREATE TABLE more (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    // A table created since the snapshot must not disappear unnoticed.
+    let cmd = ddl::drop_database(&stale, "plant").unwrap();
+    assert_eq!(b.commit(cmd).await.unwrap_err().code, "40001");
+    p.simple(&b, "BEGIN").await.unwrap();
+    p.simple(&b, "INSERT INTO items VALUES (1)").await.unwrap();
+    for (sql, code) in [
+        ("DROP DATABASE lab", "55006"),
+        ("DROP DATABASE missing", "3D000"),
+        ("DROP DATABASE plant CASCADE", "0A000"),
+    ] {
+        assert_eq!(a.simple(&b, sql).await.unwrap_err().code, code, "{sql}");
+    }
+    a.simple(&b, "BEGIN").await.unwrap();
+    let err = a.simple(&b, "DROP DATABASE plant").await.unwrap_err();
+    assert_eq!(err.code, "25001");
+    a.simple(&b, "ROLLBACK").await.unwrap();
+    a.grants = vec!["lab".into()];
+    for sql in ["DROP DATABASE plant", "DROP DATABASE IF EXISTS plant"] {
+        assert_eq!(a.simple(&b, sql).await.unwrap_err().code, "42501");
+    }
+    a.grants.push("plant".into());
+    a.drop_objects = false;
+    let err = a.simple(&b, "DROP DATABASE plant").await.unwrap_err();
+    assert_eq!(err.code, "42501");
+    a.drop_objects = true;
+    a.simple(&b, "DROP DATABASE plant").await.unwrap();
+    a.simple(&b, "DROP DATABASE IF EXISTS plant").await.unwrap();
+    assert_eq!(p.simple(&b, "COMMIT").await.unwrap_err().code, "3D000");
+    // A new database with the same name starts empty.
+    a.simple(&b, "CREATE DATABASE plant").await.unwrap();
+    let err = p.simple(&b, "SELECT * FROM items").await.unwrap_err();
+    assert_eq!(err.code, "42P01");
+}
+
 #[tokio::test]
 async fn insert_and_join() {
     let (b, mut a, mut c) = setup();

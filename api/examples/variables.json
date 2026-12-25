@@ -133,6 +133,14 @@
       "confirmName": "sensor_log"
     }
   },
+  "RemoveDatabase": {
+    "input": {
+      "requestId": "req-drop-database",
+      "id": "db-staging",
+      "expectedRevision": "3",
+      "confirmName": "staging"
+    }
+  },
   "Configuration": {
     "target": {
       "scope": "CLUSTER"

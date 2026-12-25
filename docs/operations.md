@@ -49,6 +49,20 @@ Create the parent `.local` directory first if needed. The management endpoints i
 
 Version 0.2.0 and earlier cannot open a database in which a [joined measurement](architecture.md#measurements-joined-with-a-lookup-table) was created. Take a [verified backup](#backup-and-restore) before the first one if you may need to go back. Update all nodes of a cluster first.
 
+## Dropping a database
+
+`DROP DATABASE` removes a database with all its tables, measurements and rows. It cannot be undone. Take a [verified backup](#backup-and-restore) first if you may need the data again. Connect to another database as an administrator and use autocommit.
+
+```sql
+DROP DATABASE IF EXISTS staging;
+```
+
+- The database you are connected to, the default database from the node configuration and a database with a mounted archive are refused with `55006`.
+- Other open connections do not block the drop. Their next statement fails with `3D000`. Line Protocol does not recreate the database.
+- In GraphQL use `dropDatabase` with the `catalogRevision` of the database as `expectedRevision` and its name as `confirmName`.
+
+Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
+
 ## Upgrading to 0.2
 
 Version 0.2.0 reads existing 0.1 data files without migration. Change these clients and settings before the upgrade.

@@ -10,7 +10,7 @@ use crate::{
     schema::Key,
     value::{Field, Kind, Output, Value},
 };
-use sqlparser::ast::Statement;
+use sqlparser::ast::{ObjectType, Statement};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -311,9 +311,18 @@ impl Session {
         } else if !self.catalog {
             return Err(Error::forbidden());
         }
-        if let Some(Statement::CreateDatabase { db_name, .. }) = sql.statement()
+        let target = match sql.statement() {
+            Some(Statement::CreateDatabase { db_name, .. }) => Some(db_name),
+            Some(Statement::Drop {
+                object_type: ObjectType::Database,
+                names,
+                ..
+            }) => names.first(),
+            _ => None,
+        };
+        if let Some(name) = target
             && !self.grants.is_empty()
-            && !self.grants.contains(&syntax::name(db_name)?)
+            && !self.grants.contains(&syntax::name(name)?)
         {
             return Err(Error::forbidden());
         }
