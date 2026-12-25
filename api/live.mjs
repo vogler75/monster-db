@@ -223,6 +223,14 @@ await testLab(async (lab, leader) => {
   const relational = await a.graphql(operation("RowsOverTime"), { id: created.resourceId })
   assert.equal(relational.errors[0].extensions.code, "22023")
   const stored = (await call(a, "TableSegments", { id: native })).items[0]
+  const found = await call(a, "TableSegments", { id: native, within: "2025-01-01" })
+  assert.equal(found.items[0].fileName, stored.fileName)
+  assert.equal((await call(a, "TableSegments", { id: native, within: "2024" })).totalCount, "0")
+  const periods = await call(a, "SegmentPeriods", { id: native, within: "2025" })
+  assert.deepEqual(periods, {
+    undatedCount: "0",
+    periods: [{ period: "2025-01", fileCount: "1", sizeBytes: stored.sizeBytes, rowCount: "4" }],
+  })
   const layout = await call(a, "SegmentLayout", { id: native, file: stored.fileName })
   assert.equal(layout.rowCount, "4")
   assert(layout.columns.some((c) => c.name === "__mdb_key"))

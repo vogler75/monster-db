@@ -56,7 +56,7 @@ function timeline(buckets) {
   return bars
 }
 
-export function rowsOverTime(t) {
+export function rowsOverTime(t, onPeriod) {
   const body = div("", note("Counting rows…"))
   const summary = span("muted")
   const back = button("Back", () => load(...history.pop()), "back", "small")
@@ -88,6 +88,7 @@ export function rowsOverTime(t) {
       if (revision !== run) return
       const { buckets, totalRows } = result
       shown = within
+      onPeriod(within)
       summary.textContent = (within ? within + " · " : "") + number(totalRows) + " rows"
       if (!buckets.length) {
         body.replaceChildren(empty("No rows yet."))
@@ -133,6 +134,7 @@ async function fileDetails(id, file) {
     "Parquet file",
     [
       mono(segment.fileName),
+      file.minTime && note(clock(file.minTime) + " to " + clock(file.maxTime) + " UTC"),
       note(
         [
           number(segment.rowCount) + " stored rows",
@@ -158,28 +160,83 @@ async function fileDetails(id, file) {
   )
 }
 
+// Up to this many files are listed at once. Larger sets open as periods first.
+const LISTED = 100
+// The table whose files are open, kept when the page reloads after a change.
+let opened = null
+const clock = (time) => (time ? time.slice(0, 19).replace("T", " ").replace("Z", "") : "—")
+// Repeat the date only when a file ends on another day.
+const until = ({ minTime, maxTime }) =>
+  clock(maxTime).slice(minTime && minTime.slice(0, 10) === maxTime.slice(0, 10) ? 11 : 0)
+const files = (count) => number(count) + (Number(count) === 1 ? " file" : " files")
+
 export function parquetFiles(id) {
   const body = div("", note("Loading files…"))
   const summary = span("muted")
-  const history = [null]
-  async function load(after) {
-    body.querySelectorAll("button").forEach((control) => (control.disabled = true))
-    try {
-      const { segments } = await api("TableSegments", { id, after })
-      const { items, totalCount, totalBytes, totalRows, minTime, maxTime, pageInfo } = segments
-      summary.textContent =
-        number(totalCount) + (totalCount === "1" ? " file · " : " files · ") + bytes(totalBytes)
-      if (!items.length) {
-        body.replaceChildren(empty("No Parquet files yet. Pending writes appear after checkpoint."))
-        return
-      }
-      const rows = items.map((file) => [
-        mono(file.fileName),
-        words(file.source),
+  const panel = el(
+    "details",
+    { class: "card files", open: opened === id },
+    el("summary", { class: "section-head" }, el("h2", null, "Parquet files"), summary),
+    body
+  )
+  let period = null,
+    listed = false,
+    pages = [null],
+    run = 0,
+    ready = false
+  const segments = async (within, after) => (await api("TableSegments", { id, within, after })).segments
+  // Years contain months, and months contain days.
+  const go = (within, all = false) => {
+    period = within
+    listed = all
+    pages = [null]
+    return load()
+  }
+  function path() {
+    const steps = [["All files", null]]
+    if (period)
+      for (const end of [4, 7, 10])
+        if (period.length >= end) steps.push([period.slice(0, end), period.slice(0, end)])
+    return el(
+      "nav",
+      { class: "file-path", "aria-label": "File period" },
+      steps.flatMap(([name, within], i) => [
+        i > 0 && span("muted", "/"),
+        i === steps.length - 1
+          ? el("strong", { "aria-current": "true" }, name)
+          : button(name, () => go(within), null, "small period"),
+      ])
+    )
+  }
+  function periodTable(periods) {
+    return table(
+      ["Period (UTC)", "Files", "Stored rows", "Size", "Bytes per row"],
+      periods
+        .toReversed()
+        .map((p) => [
+          button(p.period, () => go(p.period), null, "small period"),
+          number(p.fileCount),
+          number(p.rowCount),
+          bytes(p.sizeBytes),
+          number(Number(p.sizeBytes) / Math.max(Number(p.rowCount), 1)),
+        ]),
+      "file-periods"
+    )
+  }
+  function fileTable(items) {
+    return table(
+      ["From (UTC)", "To (UTC)", "Stored rows", "Size", "Source", ""],
+      items.map((file) => [
+        // Undated files have no better label than their name.
+        el(
+          "span",
+          { class: "file", title: file.fileName },
+          file.minTime ? clock(file.minTime) : mono(file.fileName.slice(0, 12) + "…")
+        ),
+        until(file),
         number(file.rowCount),
         el("span", { title: number(file.sizeBytes) + " bytes" }, bytes(file.sizeBytes)),
-        file.minTime ?? "—",
-        file.maxTime ?? "—",
+        words(file.source),
         span(
           "",
           tool("File details", () => fileDetails(id, file), "search", "bare"),
@@ -195,58 +252,104 @@ export function parquetFiles(id) {
               "bare"
             )
         ),
-      ])
+      ]),
+      "parquet-files"
+    )
+  }
+  function pager(pageInfo) {
+    if (pages.length === 1 && !pageInfo.hasNextPage) return null
+    const move = (name, change, disabled) =>
+      button(
+        name,
+        () => {
+          change()
+          return load()
+        },
+        null,
+        "small",
+        { disabled }
+      )
+    return div(
+      "segment-pages",
+      move("Previous", () => pages.pop(), pages.length === 1),
+      note("Page " + pages.length),
+      move("Next", () => pages.push(pageInfo.endCursor), !pageInfo.hasNextPage)
+    )
+  }
+  async function load() {
+    const revision = ++run
+    body.querySelectorAll("button").forEach((control) => (control.disabled = true))
+    try {
+      const page = await segments(period, pages.at(-1))
+      const { items, totalCount, totalBytes, totalRows, minTime, maxTime } = page
+      // Ordinary tables have no time bounds and stay a plain list.
+      const grouped = !listed && Number(totalCount) > LISTED && minTime && (period || "").length < 10
+      const groups = grouped && (await api("SegmentPeriods", { id, within: period })).segmentPeriods
+      if (revision !== run) return
+      if (!period) summary.textContent = files(totalCount) + " · " + bytes(totalBytes)
+      const undated = groups && !period && Number(groups.undatedCount)
       const facts = [
+        files(totalCount),
         number(totalRows) + " stored rows",
-        bytes(Number(totalBytes) / Number(totalCount)) + " per file",
-        number(Number(totalBytes) / Math.max(Number(totalRows), 1)) + " bytes per row",
-        minTime && minTime + " to " + maxTime,
+        bytes(totalBytes),
+        minTime && clock(minTime) + " to " + clock(maxTime),
+        undated && files(undated) + " without time bounds",
       ]
-      const page = history.length
-      body.replaceChildren(
-        note(facts.filter(Boolean).join(" · ")),
-        table(
-          ["File", "Source", "Stored rows", "Size", "Earliest (UTC)", "Latest (UTC)", ""],
-          rows,
-          "parquet-files"
-        ),
+      const parts = [
         div(
-          "segment-pages",
-          button(
-            "Previous",
-            () => {
-              history.pop()
-              return load(history.at(-1))
-            },
-            null,
-            "small",
-            { disabled: page === 1 }
-          ),
-          note("Page " + page),
-          button(
-            "Next",
-            () => {
-              history.push(pageInfo.endCursor)
-              return load(pageInfo.endCursor)
-            },
-            null,
-            "small",
-            { disabled: !pageInfo.hasNextPage }
-          )
+          "file-facts",
+          minTime || period ? path() : null,
+          note(facts.filter(Boolean).join(" · ")),
+          groups && button("List files", () => go(period, true), null, "small")
+        ),
+        !items.length
+          ? empty(
+              period
+                ? "No Parquet files in this period."
+                : "No Parquet files yet. Pending writes appear after checkpoint."
+            )
+          : groups
+            ? periodTable(groups.periods)
+            : fileTable(items),
+        !groups && pager(page.pageInfo),
+      ]
+      body.replaceChildren(...parts.filter(Boolean))
+    } catch (error) {
+      if (revision !== run) return
+      body.replaceChildren(
+        empty(
+          error.message,
+          button("Reload files", () => go(period), null, "small")
         )
       )
-      body.firstChild.classList.add("file-facts")
-    } catch (error) {
-      summary.textContent = ""
-      body.replaceChildren(empty(error.message, button("Reload files", refresh, null, "small")))
     }
   }
-  function refresh() {
-    history.length = 1
-    return load(null)
+  // Closed, only the totals are needed.
+  async function total() {
+    const page = await segments(null, null).catch(() => null)
+    if (page && !ready) summary.textContent = files(page.totalCount) + " · " + bytes(page.totalBytes)
   }
-  refresh()
-  return section("Parquet files", body, summary)
+  function open() {
+    if (ready) return
+    ready = true
+    load()
+  }
+  panel.addEventListener("toggle", () => {
+    if (panel.open) {
+      opened = id
+      open()
+    } else if (opened === id) opened = null
+  })
+  if (!panel.open) total()
+  return {
+    panel,
+    // Follow the period selected in the chart.
+    show(within) {
+      if (within === period) return
+      if (ready) go(within)
+      else period = within
+    },
+  }
 }
 
 export function exportRange(t) {

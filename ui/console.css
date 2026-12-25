@@ -756,18 +756,69 @@ tbody tr:hover {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.parquet-files td:nth-child(n + 5) {
-  white-space: normal;
-  overflow-wrap: anywhere;
+.parquet-files td,
+.file-periods td {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-.parquet-files code {
-  display: block;
-  width: 23ch;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.parquet-files td:last-child,
+.parquet-files th:last-child {
+  position: sticky;
+  right: 0;
+  padding-inline: 8px;
 }
 .parquet-files td:last-child {
-  white-space: nowrap;
+  background: var(--paper);
+}
+.parquet-files td {
+  padding-block: 4px;
+}
+.files > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.files > summary::-webkit-details-marker {
+  display: none;
+}
+.files > summary::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid var(--muted);
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+.files[open] > summary::before {
+  transform: rotate(45deg);
+}
+.files > summary > h2 {
+  flex: 1;
+}
+.files:not([open]) > summary {
+  border-bottom: 0;
+}
+.button.period {
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.file-path,
+.file-facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.file-path {
+  gap: 8px;
+}
+.file-facts > .note {
+  flex: 1 1 260px;
 }
 .file-facts {
   padding: 12px 20px;

@@ -367,6 +367,7 @@ async function inspect(target, db, summary, views, reload) {
       button("Export", () => exportRange(t), "download"),
     droppable() && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
+  const files = parquetFiles(t.id)
   const sections = [
     div(
       "detail-head",
@@ -388,14 +389,14 @@ async function inspect(target, db, summary, views, reload) {
       ),
       actions
     ),
-    t.kind === "TIME_SERIES" && rowsOverTime(t),
+    t.kind === "TIME_SERIES" && rowsOverTime(t, files.show),
     section(
       "Columns",
       table(["Name", "Type", "Role", "Nullable", "Generated from"], rows),
       editable() && button("Add column", () => defineTable(db, t, reload), "add", "small")
     ),
     section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
-    parquetFiles(t.id),
+    files.panel,
     section(
       "Measurements",
       mapped.length

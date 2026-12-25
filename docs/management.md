@@ -29,7 +29,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 |---|---|---|
 | Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase` | Paginated databases and tables, sizes and estimated row counts |
-| Table storage | `RowsOverTime`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
+| Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement. Removing the view preserves the data. |
 | Query editor | `Execute`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. |
@@ -39,7 +39,9 @@ The embedded [console](../ui/index.html) loads the same operation catalog as ext
 
 ## Parquet files per table
 
-Open **Databases** and select a table. The table list shows compressed Parquet bytes. The **Parquet files** section shows each referenced file, its source, stored rows, size and available UTC time bounds. Hover over a size for exact bytes.
+Open **Databases** and select a table. The table list shows compressed Parquet bytes. The **Parquet files** section is collapsed and shows the number of files and their size. Open it to browse them.
+
+With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
 
 Run this SQL in the database that owns the table.
 
@@ -64,6 +66,8 @@ query Storage($id: ID!, $after: String) {
 ```
 
 Pass `endCursor` as `after` while `hasNextPage` is true. Restart from the first page on `STALE_CURSOR`. Totals cover all pages.
+
+Pass `within` as `YYYY`, `YYYY-MM` or `YYYY-MM-DD` to select files whose time bounds touch that UTC period. `segmentPeriods` returns the totals per year, or per month or day inside `within`. A file that crosses a boundary counts in each period it touches. `undatedCount` counts files without time bounds.
 
 Each row represents a file reference on the responding node. Sources are `checkpoint`, `bulk` and `archive`. Stored rows can include older versions and deletion markers. Pending writes appear after checkpoint. Time bounds are null for ordinary tables and files without usable timestamp statistics. Sizes count compressed file bytes per table, excluding logs, indexes in memory and obsolete files. Shared files can contribute to multiple tables. Compaction may produce different files on each node.
 

@@ -46,22 +46,71 @@ impl Interval {
         date.format(format).to_string()
     }
 }
-/// Whole UTC days of a year (YYYY) or month (YYYY-MM).
-fn days(within: &str) -> Result<RangeInclusive<i64>> {
+/// Whole UTC days of a year (YYYY), month (YYYY-MM) or day (YYYY-MM-DD).
+pub(super) fn days(within: &str) -> Result<RangeInclusive<i64>> {
     let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
     let first = match (within.len(), within.split_once('-')) {
         (4, None) if digits(within) => format!("{within}-01-01"),
         (7, Some((y, m))) if y.len() == 4 && digits(y) && digits(m) => format!("{within}-01"),
-        _ => return Err(Error::invalid("expected a year YYYY or month YYYY-MM")),
+        (10, _) if within.split('-').map(str::len).eq([4, 2, 2]) => within.into(),
+        _ => {
+            return Err(Error::invalid(
+                "expected a year YYYY, month YYYY-MM or day YYYY-MM-DD",
+            ));
+        }
     };
     let start = NaiveDate::parse_from_str(&first, "%Y-%m-%d")
-        .map_err(|_| Error::invalid("invalid year or month"))?;
-    let months = if within.len() == 4 { 12 } else { 1 };
-    let end = start + chrono::Months::new(months);
+        .map_err(|_| Error::invalid("invalid year, month or day"))?;
+    let end = match within.len() {
+        4 => start + chrono::Months::new(12),
+        7 => start + chrono::Months::new(1),
+        _ => start + chrono::Days::new(1),
+    };
     let day = |d: NaiveDate| i64::from(d.num_days_from_ce()) - 719_163;
     Ok(day(start)..=day(end) - 1)
 }
 
+/// Files per year, or per month or day inside `within`. A file crossing a
+/// boundary counts in each period, as it does in the filtered file list.
+pub(super) fn periods(s: &State, id: &Identity, args: &J) -> Result<J> {
+    let (db, table) = catalog::find_table(s, id, str_field(args, "tableId")?)?;
+    let within = args["within"].as_str();
+    let interval = match within.map(str::len) {
+        None => Interval::Year,
+        Some(4) => Interval::Month,
+        _ => Interval::Day,
+    };
+    let range = within.map(days).transpose()?;
+    let mut undated = 0_u64;
+    let mut out = std::collections::BTreeMap::<String, (u64, u64, u64)>::new();
+    for file in db.segments(table) {
+        let Some((start, end)) = file.bounds else {
+            undated += 1;
+            continue;
+        };
+        let (mut day, mut last) = (start.div_euclid(DAY), end.div_euclid(DAY));
+        if let Some(range) = &range {
+            day = day.max(*range.start());
+            last = last.min(*range.end());
+        }
+        while day <= last {
+            let period = interval.period(day);
+            day = *days(&period)?.end() + 1;
+            let sum = out.entry(period).or_default();
+            sum.0 += 1;
+            sum.1 += file.bytes;
+            sum.2 += file.rows as u64;
+        }
+    }
+    Ok(json!({
+        "interval": interval.name(),
+        "undatedCount": undated.to_string(),
+        "periods": out.into_iter().map(|(period, (files, bytes, rows))| json!({
+            "period": period, "fileCount": files.to_string(),
+            "sizeBytes": bytes.to_string(), "rowCount": rows.to_string(),
+        })).collect::<Vec<_>>(),
+    }))
+}
 fn count(s: &State, id: &Identity, args: &J, cancel: &CancellationToken) -> Result<J> {
     let (_, table) = catalog::find_table(s, id, str_field(args, "tableId")?)?;
     if !table.schema.series {
@@ -255,7 +304,16 @@ mod tests {
         assert_eq!(days("1970").unwrap(), 0..=364);
         assert_eq!(days("1970-02").unwrap(), 31..=58);
         assert_eq!(days("1969-12").unwrap(), -31..=-1);
-        for bad in ["", "70", "1970-13", "1970-1", "+197", "1970-01-01"] {
+        assert_eq!(days("1970-01-02").unwrap(), 1..=1);
+        for bad in [
+            "",
+            "70",
+            "1970-13",
+            "1970-1",
+            "+197",
+            "1970-01-32",
+            "1970-001-1",
+        ] {
             assert!(days(bad).is_err(), "{bad}");
         }
         assert_eq!(Interval::Day.period(-1), "1969-12-31");

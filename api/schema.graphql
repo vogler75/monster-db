@@ -1,4 +1,4 @@
-# MonsterDB management contract v0.1. See docs/management.md.
+# MonsterDB management contract v0.2. See docs/management.md.
 schema {
   query: Query
   mutation: Mutation
@@ -24,14 +24,19 @@ type Query {
   databases(first: Int! = 50, after: String): DatabasePage!
   tables(databaseId: ID!, first: Int! = 50, after: String): TablePage!
   table(id: ID!): Table
-  "Parquet files referenced by this table on the responding node."
-  segments(tableId: ID!, first: Int! = 50, after: String): SegmentPage!
+  """
+  Parquet files referenced by this table on the responding node.
+  A year YYYY, month YYYY-MM or day YYYY-MM-DD selects files whose time bounds touch it.
+  """
+  segments(tableId: ID!, first: Int! = 50, after: String, within: String): SegmentPage!
+  "File totals per year, or per month or day inside a year or month. A file crossing a boundary counts in each period."
+  segmentPeriods(tableId: ID!, within: String): SegmentPeriods!
   "Row groups and column sizes of one file listed by segments."
   segment(tableId: ID!, fileName: String!): SegmentDetail!
   """
   Live rows of a time series per UTC period, including pending writes. Empty periods are omitted.
   Without an interval the server picks one that suits the covered time.
-  within limits the count to one year (YYYY) or month (YYYY-MM).
+  within limits the count to one year (YYYY), month (YYYY-MM) or day (YYYY-MM-DD).
   """
   rowHistogram(tableId: ID!, interval: HistogramInterval, within: String): RowHistogram!
   "Export status from the node that owns the job. Null when it is no longer known."
@@ -202,6 +207,15 @@ type SegmentPage {
   minTime: Instant
   maxTime: Instant
 }
+
+type SegmentPeriods {
+  interval: HistogramInterval!
+  "Files without time bounds, which no period includes."
+  undatedCount: UInt64!
+  periods: [SegmentPeriod!]!
+}
+
+type SegmentPeriod { period: String!, fileCount: UInt64!, sizeBytes: UInt64!, rowCount: UInt64! }
 
 type SegmentDetail {
   fileName: String!

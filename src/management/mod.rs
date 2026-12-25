@@ -148,7 +148,7 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "capabilities" => {
             let s = app.node.store.state.load();
             return Ok(json!({
-                "apiVersion":"0.1","serverVersion":env!("CARGO_PKG_VERSION"),"languages":["SQL","INFLUXQL","PROMQL"],
+                "apiVersion":"0.2","serverVersion":env!("CARGO_PKG_VERSION"),"languages":["SQL","INFLUXQL","PROMQL"],
                 "subscriptions":true,"maxPageSize":pagination::PAGE_LIMIT,"maxRows":s.setting(0,"MAX_QUERY_ROWS",100_000),
                 "maxTimeoutMs":s.setting(0,"QUERY_TIMEOUT_MS",30_000),"maxMetricSamples":metrics::MAX_SAMPLES,"requestRetentionSeconds":engine::REQUEST_RETENTION
             }));
@@ -181,7 +181,7 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     }
     let s = app.node.read().await?;
     match op {
-        "databases" | "tables" | "table" | "segments" | "measurements" => {
+        "databases" | "tables" | "table" | "segments" | "segmentPeriods" | "measurements" => {
             catalog::query(&s, id, op, args)
         }
         "settings" | "validateSettings" if id.cluster_admin() => {

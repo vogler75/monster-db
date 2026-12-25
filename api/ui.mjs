@@ -102,7 +102,11 @@ try {
       await click("telemetry")
       await shown("payload")
       await shown("Parquet files")
-      await at(".parquet-files code").first().waitFor()
+      const panel = at("details.files")
+      await panel.getByText("1 file ·").waitFor()
+      assert.equal(await panel.getAttribute("open"), null, "files are collapsed by default")
+      await panel.locator("summary").click()
+      await at(".parquet-files .file").first().waitFor()
       const header = await at(".parquet-files th").first().boundingBox()
       const cell = await at(".parquet-files td").first().boundingBox()
       assert.equal(header.x, cell.x)
@@ -111,7 +115,7 @@ try {
       )
       assert.ok(files.rows.length > 0)
       assert.deepEqual(
-        (await at(".parquet-files code").allTextContents()).sort(),
+        (await at(".parquet-files .file").evaluateAll((all) => all.map((item) => item.title))).sort(),
         files.rows.map((row) => row.file_name)
       )
       await snap("catalog")
@@ -267,6 +271,37 @@ try {
       await click("Query")
       await run("SELECT * FROM observations")
       await shown("42.5", at(".data"))
+      // One file per day. More than 100 files open as periods.
+      const points = Array.from(
+        { length: 120 },
+        (_, i) => "daily,machine=M7 value=1 " + (1735689600 + i * 86400)
+      )
+      await follower.lp(points.join("\n"), "s", "console_lab")
+      await follower.persist()
+      await nav("Databases")
+      await label("Database").selectOption({ label: "console_lab" })
+      await click("daily")
+      const folder = at("details.files")
+      await folder.getByText("120 files ·").first().waitFor()
+      await folder.locator("summary").click()
+      await click("2025", folder)
+      await click("2025-02", folder)
+      await folder.getByText("28 files · 28 stored rows").waitFor()
+      assert.equal(await at(".parquet-files tbody tr").count(), 25)
+      const card = await folder.boundingBox()
+      const save = await button("Download file", folder).first().boundingBox()
+      assert(save.x + save.width <= card.x + card.width, "file actions stay visible")
+      await click("Next", folder)
+      await folder.getByText("Page 2").waitFor()
+      assert.equal(await at(".parquet-files tbody tr").count(), 3)
+      await click("All files", folder)
+      await click("List files", folder)
+      await folder.getByText("Page 1").waitFor()
+      await label("Count rows").selectOption("MONTH")
+      await shown("2025-04 UTC")
+      await at(".bars svg").press("Enter")
+      await folder.getByText("30 files · 30 stored rows").waitFor()
+      await snap("files")
       await nav("Settings")
       await label("Configuration scope").selectOption(String(follower.id))
       await label("Compaction workers").fill("0")
@@ -296,6 +331,7 @@ try {
         "ExploreDatabase",
         "InspectTable",
         "TableSegments",
+        "SegmentPeriods",
         "SegmentLayout",
         "RowsOverTime",
         "ExportRange",

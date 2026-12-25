@@ -89,10 +89,23 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
             })).collect::<Vec<_>>();
             pagination::list(id, &format!("databases/{}", list.len()), args, list)
         }
+        "segmentPeriods" => super::files::periods(s, id, args),
         "segments" => {
             use sha2::{Digest, Sha256};
             let (db, table) = find_table(s, id, str_field(args, "tableId")?)?;
-            let files = db.segments(table).collect::<Vec<_>>();
+            let within = args["within"].as_str();
+            let range = within.map(super::files::days).transpose()?;
+            let day = |time: i64| time.div_euclid(86_400_000_000_000);
+            let files = db
+                .segments(table)
+                .filter(|file| {
+                    range.as_ref().is_none_or(|days| {
+                        file.bounds.is_some_and(|(start, end)| {
+                            day(start) <= *days.end() && day(end) >= *days.start()
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
             // Compaction can change the inventory without changing the table revision.
             let mut digest = Sha256::new();
             for file in &files {
@@ -100,8 +113,9 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                 digest.update([0]);
             }
             let scope = format!(
-                "segments/{}/{}",
+                "segments/{}/{}/{}",
                 table.schema.id,
+                within.unwrap_or_default(),
                 crate::storage::hex(&digest.finalize())
             );
             let (range, info) = pagination::page(id, &scope, files.len(), args, None)?;
@@ -353,8 +367,29 @@ mod tests {
             query(&state, &user, "segments", &next).unwrap_err().code,
             "STALE_CURSOR"
         );
+        // Both files are from January 1970, on different days.
+        let mut within = args.clone();
+        for (period, files) in [("1970", "2"), ("1970-01-02", "1"), ("1970-02", "0")] {
+            within["within"] = json!(period);
+            let page = query(&snapshot, &user, "segments", &within)?;
+            assert_eq!(page["totalCount"], files, "{period}");
+        }
+        within["within"] = J::Null;
+        for (period, name, files) in [
+            (json!(null), "1970", "2"),
+            (json!("1970"), "1970-01", "2"),
+            (json!("1970-01"), "1970-01-01", "1"),
+        ] {
+            within["within"] = period;
+            let found = query(&snapshot, &user, "segmentPeriods", &within)?;
+            assert_eq!(found["periods"][0]["period"], name);
+            assert_eq!(found["periods"][0]["fileCount"], files);
+        }
+        within["within"] = json!("1970-1");
+        assert!(query(&snapshot, &user, "segments", &within).is_err());
         user.databases.clear();
         assert!(query(&snapshot, &user, "segments", &args).is_err());
+        assert!(query(&snapshot, &user, "segmentPeriods", &args).is_err());
         Ok(())
     }
 

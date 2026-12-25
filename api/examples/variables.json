@@ -9,6 +9,10 @@
   "ExploreDatabase": {
     "db": "db-lab"
   },
+  "SegmentPeriods": {
+    "id": "tbl-log",
+    "within": "2025"
+  },
   "TableSegments": {
     "id": "tbl-log"
   },

@@ -44,8 +44,15 @@ query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
   }
 }
 
-query TableSegments($id: ID!, $after: String) {
-  segments(tableId: $id, first: 25, after: $after) {
+query SegmentPeriods($id: ID!, $within: String) {
+  segmentPeriods(tableId: $id, within: $within) {
+    undatedCount
+    periods { period fileCount sizeBytes rowCount }
+  }
+}
+
+query TableSegments($id: ID!, $after: String, $within: String) {
+  segments(tableId: $id, first: 25, after: $after, within: $within) {
     totalCount totalBytes totalRows minTime maxTime
     items { fileName source rowCount sizeBytes minTime maxTime }
     pageInfo { hasNextPage endCursor }
