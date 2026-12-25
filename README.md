@@ -6,7 +6,7 @@
 
 MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
 
-[Quick start](#start-a-local-database) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
+[Quick start](#start-a-local-database) · [Ingestion](INGESTION.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
 
 ## Start a local database
 
@@ -120,6 +120,7 @@ Three processes on one computer exercise elections and recovery. They share the 
 
 | I want to… | Read |
 | --- | --- |
+| Write points, batch SQL inserts and retry safely | [Ingestion guide](INGESTION.md) |
 | Check SQL, driver, InfluxQL and PromQL support | [Compatibility](COMPATIBILITY.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](JSON_SQL.md) |
 | Import historical measurements | [Native Parquet import](BULK_IMPORT.md) · [SCADA examples](SCADA.md) |
