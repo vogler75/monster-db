@@ -1,6 +1,77 @@
 use super::*;
 use crate::{engine::State, schema::Column, sql::query::select, value::Value as V};
+use crate::{schema::Role, value::Kind};
+use datafusion::arrow::array::Float64Array;
 use parquet::arrow::ArrowWriter;
+
+#[tokio::test]
+async fn arbitrary_column_order_and_nullable_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(
+        "other",
+        true,
+        vec![
+            Column::new("volts", Kind::I64, Role::Field),
+            Column::new("stamp", Kind::Time, Role::Time),
+            Column::new("device", Kind::Text, Role::Tag),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let encode = |labels: Vec<Option<&str>>| {
+        let fields = Arc::new(arrow_schema::Schema::new(
+            schema
+                .columns
+                .iter()
+                .map(|c| columnar::arrow_field(c, false))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![12, 13, 14])),
+                Arc::new(TimestampNanosecondArray::from(vec![9, 1, 1]).with_timezone("UTC")),
+                Arc::new(StringArray::from(labels)),
+            ],
+        )
+        .unwrap();
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes, fields, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        validate(&schema, bytes.into())
+    };
+    assert!(encode(vec![None, Some("a"), Some("a")]).is_err());
+    let mut m = encode(vec![Some("a"), Some("b"), None]).unwrap();
+    m.meta.version = 1;
+    let mut t = Table::new(schema);
+    std::fs::write(m.meta.segment.path(dir.path()).unwrap(), m.data).unwrap();
+    let block = Block::open(dir.path(), m.meta.segment.clone()).unwrap();
+    t.attach(m.meta, block).unwrap();
+    t.build_tags().unwrap();
+    let mut tags = vec![];
+    t.visit_tags(&Filter::default(), &[2], |rows| {
+        tags.extend(rows);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(tags.len(), 3);
+    assert!(tags.contains(&vec![V::Null]));
+    let mut found = vec![];
+    t.visit(
+        &Filter {
+            start: 2,
+            ..Default::default()
+        },
+        &[0],
+        |rows| {
+            found.extend(rows);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(found, vec![vec![V::Int(12)]]);
+}
 
 fn fixture() -> (tempfile::TempDir, State) {
     let dir = tempfile::tempdir().unwrap();
@@ -64,6 +135,47 @@ fn fixture() -> (tempfile::TempDir, State) {
 }
 
 #[tokio::test]
+async fn count_includes_bulk_and_live_points_after_restore() {
+    let (dir, mut state) = fixture();
+    state.index = 201;
+    let db = state.databases.get_mut("lab").unwrap();
+    let table = db.tables.get_mut("readings").unwrap();
+    let row = vec![
+        V::Time(400),
+        V::Text("A".into()),
+        V::Text("x".into()),
+        V::Text("1".into()),
+        V::Float(5.),
+    ];
+    let key = table.schema.key(&row).unwrap();
+    table.put(&key, Some(Arc::new(row.clone())), 202);
+    table.put(&key, Some(Arc::new(row)), 203);
+    state.index = 203;
+    let restored = state
+        .checkpoint(dir.path(), true)
+        .unwrap()
+        .1
+        .load(dir.path())
+        .unwrap();
+    for s in [&state, &restored] {
+        let db = s.database("lab").unwrap();
+        assert_eq!(
+            select(db, "select count(*) from readings", 1)
+                .await
+                .unwrap()
+                .rows[0],
+            [V::Int(13)]
+        );
+        assert_eq!(
+            select(db, "select count(*) from readings where tag='B'", 1)
+                .await
+                .unwrap()
+                .rows[0],
+            [V::Int(6)]
+        );
+    }
+}
+#[tokio::test]
 async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
     let (_dir, mut state) = fixture();
     let table = state
@@ -97,7 +209,7 @@ async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
         role: crate::config::Access::Reader,
         databases: vec!["lab".into()],
     };
-    let query = |q| {
+    let query = async |q: &str| {
         crate::influx::execute(
             &state,
             &id,
@@ -105,13 +217,16 @@ async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
             q,
             &tokio_util::sync::CancellationToken::new(),
         )
+        .await
         .unwrap()
     };
-    let values = query(r#"SHOW TAG VALUES FROM "readings" WITH KEY = "tag" WHERE "type" = 'x'"#);
+    let values =
+        query(r#"SHOW TAG VALUES FROM "readings" WITH KEY = "tag" WHERE "type" = 'x'"#).await;
     assert_eq!(values[0][0].data.rows.len(), 2);
     let values = query(
         r#"SHOW TAG VALUES FROM "readings" WITH KEY = "tag" WHERE time >= 200 AND time < 203"#,
-    );
+    )
+    .await;
     assert_eq!(values[0][0].data.rows.len(), 1);
     assert_eq!(values[0][0].data.rows[0][1].text(), Some("A"));
     assert!(

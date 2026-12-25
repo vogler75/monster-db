@@ -17,14 +17,18 @@ use datafusion::{
         datatypes::{Schema, SchemaRef},
     },
     catalog::{Session, TableProvider},
-    common::{DataFusionError, Result, ScalarValue},
+    common::{DataFusionError, Result, ScalarValue, Statistics, stats::Precision},
     execution::TaskContext,
     logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType},
     physical_plan::{
-        ExecutionPlan, SendableRecordBatchStream,
+        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
         stream::RecordBatchReceiverStream,
         streaming::{PartitionStream, StreamingTableExec},
     },
+};
+use datafusion::{
+    common::tree_node::TreeNodeRecursion,
+    physical_plan::{PhysicalExpr, StatisticsArgs},
 };
 use std::sync::Arc;
 
@@ -79,6 +83,7 @@ fn pattern(e: &Expr) -> Option<(&str, regex::Regex)> {
 
 #[derive(Debug)]
 pub struct Source {
+    discovery: Option<(i64, i64)>,
     table: Table,
     schema: SchemaRef,
     time_limit: std::sync::OnceLock<TimeLimit>,
@@ -136,7 +141,7 @@ impl Source {
     }
     // The session context and its providers are private to this statement.
     // Only prune a single scan whose order and complete predicate are proven.
-    pub(super) fn plan_time_limit(plan: &LogicalPlan) -> Option<()> {
+    pub(crate) fn plan_time_limit(plan: &LogicalPlan) -> Option<()> {
         use LogicalPlan as L;
         let L::Limit(limit) = plan else { return None };
         let FetchType::Literal(Some(fetch)) = limit.get_fetch_type().ok()? else {
@@ -189,7 +194,7 @@ impl Source {
         let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
         let source = provider.downcast_ref::<Source>()?;
         let table = &source.table;
-        if table.runs.is_empty() || table.schema.columns[0].name != c.name {
+        if table.runs.is_empty() || table.schema.columns[table.schema.time()?].name != c.name {
             return None;
         }
         let mut predicates = std::collections::BTreeMap::new();
@@ -213,6 +218,7 @@ impl Source {
 
     pub fn new(t: &Table) -> Self {
         Self {
+            discovery: None,
             time_limit: Default::default(),
             distinct_tags: Default::default(),
             table: t.clone(),
@@ -223,6 +229,13 @@ impl Source {
                     .map(|c| arrow_field(c, false))
                     .collect::<Vec<_>>(),
             )),
+        }
+    }
+    // Only for duplicate-insensitive tag discovery with simple conjunctive time bounds.
+    pub(crate) fn discovery(t: &Table, bounds: (i64, i64)) -> Self {
+        Self {
+            discovery: Some(bounds),
+            ..Self::new(t)
         }
     }
     fn filter(&self, filters: &[Expr]) -> Filter {
@@ -317,22 +330,102 @@ impl TableProvider for Source {
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| self.table.columns());
         let schema = Arc::new(self.schema.project(&cols)?);
+        // The pinned table counts live keys, including pending versions and
+        // sealed history. A filtered or limited scan can have fewer rows.
+        let cardinality_only = cols.is_empty()
+            && filters.is_empty()
+            && limit.is_none()
+            && self.time_limit.get().is_none()
+            && self.distinct_tags.get().is_none();
+        let mut filter = self.filter(filters);
+        if let Some((start, end)) = self.discovery {
+            filter.start = start;
+            filter.end = end;
+        }
         let part = ReadPartition {
             table: self.table.clone(),
             cols,
             schema: schema.clone(),
-            filter: self.filter(filters),
+            filter,
             time_limit: self.time_limit.get().cloned(),
-            distinct_tags: self.distinct_tags.get().is_some() && filters.is_empty(),
+            distinct_tags: self.discovery.is_some()
+                || (self.distinct_tags.get().is_some() && filters.is_empty()),
         };
-        Ok(Arc::new(StreamingTableExec::try_new(
+        let scan = StreamingTableExec::try_new(
             schema,
             vec![Arc::new(part)],
             None,
             [],
             false,
             if filters.is_empty() { limit } else { None },
-        )?))
+        )?;
+        if cardinality_only && let Ok(rows) = usize::try_from(self.table.rows) {
+            return Ok(Arc::new(SnapshotRows { scan, rows }));
+        }
+        Ok(Arc::new(scan))
+    }
+}
+
+/// Allow DataFusion's aggregate-statistics rule to fold COUNT(*) without
+/// interpreting SQL ourselves. Other zero-column plans can still stream.
+#[derive(Debug)]
+struct SnapshotRows {
+    scan: StreamingTableExec,
+    rows: usize,
+}
+
+impl DisplayAs for SnapshotRows {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SnapshotRows: rows={}", self.rows)
+    }
+}
+
+impl ExecutionPlan for SnapshotRows {
+    fn name(&self) -> &'static str {
+        "SnapshotRows"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.scan.properties()
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal("SnapshotRows is a leaf".into()));
+        }
+        Ok(self)
+    }
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.scan.apply_expressions(f)
+    }
+    fn statistics_from_inputs(
+        &self,
+        _: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        // Each read view has a single streaming partition.
+        if args.partition().is_some_and(|p| p != 0) {
+            return Err(DataFusionError::Internal(
+                "invalid snapshot partition".into(),
+            ));
+        }
+        Ok(Arc::new(
+            Statistics::new_unknown(&self.schema()).with_num_rows(Precision::Exact(self.rows)),
+        ))
+    }
+    fn execute(
+        &self,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.scan.execute(partition, ctx)
     }
 }
 #[derive(Clone, Debug)]

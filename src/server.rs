@@ -204,7 +204,8 @@ async fn query(
         return Err(Error::unsupported("chunked results are not supported"));
     }
     series_query(&app, &headers, remote, move |s, id, cancel| {
-        let data = influx::execute(&s, &id, &db, &sql, &cancel)?;
+        let data = tokio::runtime::Handle::current()
+            .block_on(influx::execute(&s, &id, &db, &sql, &cancel))?;
         Ok(Json(influx::response(data, epoch)))
     })
     .await

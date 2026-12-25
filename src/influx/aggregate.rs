@@ -1,7 +1,4 @@
-use super::{
-    parser::{Fill, Function as F, Item, Name},
-    scan::{Scan, compare},
-};
+use super::parser::{Fill, Function as F, Item, Name};
 use crate::{
     error::{Error, Result},
     table::Table,
@@ -14,15 +11,14 @@ pub struct Select {
     pub func: F,
     pub field: Field,
 }
-pub fn columns(s: &mut Scan<'_>, t: &Table, items: &[Item]) -> Result<Vec<Select>> {
+pub fn columns(view: &crate::schema::View, t: &Table, items: &[Item]) -> Result<Vec<Select>> {
     let mut list = vec![];
     let mut names = BTreeSet::new();
     for item in items {
         let func = item.func;
         let explicit = matches!(item.column, Name::Literal(_));
-        let iter = s.view.fields.iter().chain(
-            s.view
-                .tags
+        let iter = view.fields.iter().chain(
+            view.tags
                 .iter()
                 .filter(|_| func == F::Raw && (explicit || matches!(item.column, Name::All))),
         );
@@ -65,7 +61,7 @@ pub fn columns(s: &mut Scan<'_>, t: &Table, items: &[Item]) -> Result<Vec<Select
                 }
             }
             list.push(Select {
-                col: s.add(m.idx),
+                col: m.idx,
                 field: Field::new(name, kind),
                 func,
             });
@@ -91,92 +87,6 @@ pub fn columns(s: &mut Scan<'_>, t: &Table, items: &[Item]) -> Result<Vec<Select
     Ok(list)
 }
 
-#[derive(Default, Clone)]
-pub struct Accumulator {
-    n: i64,
-    sum: f64,
-    m2: f64,
-    integer: i128,
-    min: f64,
-    max: f64,
-    pub time: i64,
-    picked: Value,
-}
-impl Accumulator {
-    pub fn push(&mut self, func: F, v: &Value, t: i64) {
-        if v == &Value::Null {
-            return;
-        }
-        self.n += 1;
-        let replace = match func {
-            F::First => t < self.time,
-            F::Last => t > self.time,
-            F::Min | F::Max => compare(v, &self.picked).is_some_and(|o| {
-                if o.is_eq() {
-                    t < self.time
-                } else if func == F::Min {
-                    o.is_lt()
-                } else {
-                    o.is_gt()
-                }
-            }),
-            F::Count => return,
-            _ => {
-                let x = v.number().unwrap_or_default();
-                if func == F::Stddev {
-                    let delta = x - self.sum;
-                    self.sum += delta / self.n as f64;
-                    self.m2 += delta * (x - self.sum);
-                } else if func == F::Spread {
-                    if self.n == 1 {
-                        self.min = x;
-                        self.max = x
-                    }
-                    self.min = self.min.min(x);
-                    self.max = self.max.max(x);
-                } else {
-                    self.sum += x;
-                    if let Value::Int(i) = v {
-                        self.integer += i128::from(*i)
-                    }
-                    if let Value::Uint(i) = v {
-                        self.integer += i128::from(*i)
-                    }
-                }
-                return;
-            }
-        };
-        if self.n == 1 || replace {
-            self.picked = v.clone();
-            self.time = t
-        }
-    }
-    pub fn finish(self, c: &Select) -> Result<Value> {
-        if self.n == 0 && c.func != F::Count {
-            return Ok(Value::Null);
-        }
-        let overflow = || Error::new("22003", "aggregate result outside supported range");
-        let v = match c.func {
-            F::Count => Value::Int(self.n),
-            F::Mean => Value::Float(self.sum / self.n as f64),
-            F::Sum if c.field.kind == Kind::I64 => {
-                Value::Int(self.integer.try_into().map_err(|_| overflow())?)
-            }
-            F::Sum if c.field.kind == Kind::U64 => {
-                Value::Uint(self.integer.try_into().map_err(|_| overflow())?)
-            }
-            F::Sum => Value::Float(self.sum),
-            F::Stddev if self.n < 2 => Value::Null,
-            F::Stddev => Value::Float((self.m2 / (self.n - 1) as f64).sqrt()),
-            F::Spread => Value::Float(self.max - self.min),
-            _ => self.picked,
-        };
-        if matches!(v,Value::Float(x) if !x.is_finite()) {
-            return Err(overflow());
-        }
-        Ok(v)
-    }
-}
 pub fn bucket(time: i64, (width, offset): (i64, i64)) -> Result<i64> {
     let t = i128::from(time);
     let w = i128::from(width);

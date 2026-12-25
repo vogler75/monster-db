@@ -2,6 +2,25 @@
 
 [Home](README.md) · [Test instructions](TESTING.md) · [Raw reports](tests/evidence/)
 
+## InfluxQL on DataFusion, December 25, 2026
+
+Before migration, a test-only prototype translated parsed InfluxQL into DataFusion expressions. The comparison used the SCADA inventory at index 10,479 with 2,616,735,926 readings in 10,472 immutable Parquet segments. Each query read a time range ending at 2026-12-25 00:00 UTC, exclusive. The meter was `Meter_Input.Watt`. All-tag cases grouped by `tag` and time. All cases used `fill(null)`.
+
+| Range and grouping | Aggregates | Output rows | Former engine | DataFusion median | Speedup |
+|---|---|---:|---:|---:|---:|
+| 1 hour, one meter, 5 min | Mean | 12 | 1.83 ms | 3.62 ms | 0.51× |
+| 1 day, one meter, 5 min | Mean | 288 | 23.37 ms | 19.98 ms | 1.17× |
+| 7 days, one meter, hourly | Mean, min, max, count | 168 | 133.02 ms | 73.14 ms | 1.82× |
+| 1 day, all tags, hourly | Mean | 3,528 | 1,434.60 ms | 57.91 ms | 24.77× |
+| 7 days, all tags, hourly | Mean | 25,536 | 10,095.58 ms | 314.19 ms | 32.13× |
+| 30 days, all tags, daily | Mean | 4,830 | 42,166.20 ms | 1,383.73 ms | 30.47× |
+
+All six comparisons passed. Grouping by tag showed the largest gain. For the one-hour meter query the prototype added 1.79 ms. The one-day meter measurements overlapped across runs. These are warm, single-query measurements on bounded windows. Concurrent dashboards, cold starts and full-history scans remain unmeasured.
+
+Both paths run in one release test process against the same table. Timings cover InfluxQL parsing through result series construction, including a new DataFusion context and plan per query on the prototype path. They exclude inventory retrieval, startup checksum verification, HTTP, JSON serialization and rendering. One warm-up pair precedes five measured pairs with alternating execution order. Each pair is checked for equal series names, tag sets, fields, types, timestamps, nulls and values. Floating-point comparisons allow an absolute error of 1e-8 plus 1e-9 times the larger magnitude.
+
+The former executor converted Arrow batches to owned rows and constructed tag maps per point. [InfluxQL execution](src/influx/fusion.rs) now uses the SQL provider and DataFusion for data queries. The previous executor and its side-by-side benchmark have been retired. The numbers above describe the original experiment. See [SCADA](SCADA.md) for a bounded sample and live cross-protocol checks.
+
 ## Standalone SCADA history, December 25, 2026
 
 The [read-only benchmark](scripts/bench_scada.py) used 2,616,735,926 readings across 10,472 native Parquet segments on a single Windows host. Both builds used release dependencies and optimization level 1 for the MonsterDB crate. One local PostgreSQL connection fetched all result rows. Each successful query ran once to warm up and seven more times for the median. The server was restarted between builds. Timeouts stop a case on the first attempt, so the exact baseline times for those queries are unknown.
@@ -18,12 +37,22 @@ The [read-only benchmark](scripts/bench_scada.py) used 2,616,735,926 readings ac
 
 The time index is an ordered map of disjoint segment intervals. Within an imported segment rows are ordered primarily by tag. For a simple time sort and literal limit, the reader walks from the relevant end and probes timestamps and any equality tag predicate to locate the boundary. It retains all ties for the SQL sort, skips disjoint row groups, and merges regular rows. No files need rewriting. The optimization requires a single native scan with direct columns, supported tag equalities and a combined limit and offset of at most 65,536. Other shapes retain normal planning.
 
-The first request for the newest ten took 17.72 ms. The dashboard API also returned ten rows in 12.14 ms of server job time. These are local results with a warm filesystem cache. For repeatable ordering at equal timestamps add the remaining series keys to the sort. A tag absent from recent history may still require many file probes. A per-tag segment directory and exact snapshot counts for unfiltered COUNT(*) are candidates for further work.
+The first request for the newest ten took 17.72 ms. The dashboard API also returned ten rows in 12.14 ms of server job time. These are local results with a warm filesystem cache. For repeatable ordering at equal timestamps add the remaining series keys to the sort. A tag absent from recent history may still require many file probes.
 
 Run from the repository root with the Python client dependencies in [SCADA.md](SCADA.md).
 
 ```powershell
 python scripts/limited.py 384 bench_scada.py --runs 7 --timeout 5000
+```
+
+### Exact snapshot count
+
+In a subsequent isolated benchmark on this same standalone dataset, `SELECT count(*) FROM readings` returned **2,616,735,926** before and after the change. With the compiler idle, median PostgreSQL latency fell from **3,207.46 ms to 1.436 ms** over seven measured requests after one warm-up per build. The first request on the new server took 9.577 ms. A separate dashboard API request recorded 3.31 ms of server job time.
+
+The native SQL provider exposes the pinned table's exact live row count for unrestricted zero-column scans. DataFusion can then replace the count aggregate with a constant. This includes imported segments and pending writes visible to the reader, without counting overwritten or deleted versions. Filters and counts of nullable columns retain their normal SQL semantics. The query requires no new index or file rewrite.
+
+```powershell
+python scripts/limited.py 384 bench_scada.py --case count --timeout 15000
 ```
 
 ### Tag discovery over the full SCADA history

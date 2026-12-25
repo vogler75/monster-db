@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import psycopg
-from load_native import request,ENDPOINT
+from check_native import request,ENDPOINT
 
 def main(base,live):
     status=request(18083,"/cluster/status")

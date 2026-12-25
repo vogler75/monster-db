@@ -4,12 +4,12 @@ use crate::{
     auth, columnar,
     engine::{Change, Command},
     error::{Error, Result},
-    schema::{Key, Role, Schema, unsigned_time},
+    schema::{Key, Schema, unsigned_time},
     server::App,
     sql::session::Backend,
     storage::{Block, Segment, hex},
     table::{Filter, Table},
-    value::{Kind, Row},
+    value::Row,
 };
 use axum::{
     Json,
@@ -19,8 +19,7 @@ use axum::{
 use bytes::Bytes;
 use datafusion::arrow::{
     array::{
-        Array, BooleanArray, Float64Array, RecordBatch, RecordBatchOptions, StringArray,
-        TimestampNanosecondArray,
+        Array, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, TimestampNanosecondArray,
     },
     compute::filter_record_batch,
 };
@@ -66,7 +65,7 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
     let columns = schema.columns.len();
     let rows = builder.metadata().file_metadata().num_rows();
     if !schema.series
-        || columns < 4
+        || columns < 2
         || columns != builder.schema().fields().len()
         || !(1..=600000).contains(&rows)
         || builder
@@ -80,86 +79,54 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
         return Err(Error::invalid("expected a bounded series batch"));
     }
     for (i, c) in schema.columns.iter().enumerate() {
-        let role = match i {
-            0 => Role::Time,
-            1..=3 => Role::Tag,
-            _ => Role::Field,
-        };
-        if c.role != role
-            || c.generated.is_some()
-            || !matches!(c.kind, Kind::Time | Kind::Text | Kind::F64)
-            || builder.schema().field(i) != &columnar::arrow_field(c, false)
-            || (i < 4 && c.nullable)
-            || (i > 0 && c.kind == Kind::Time)
-        {
+        if c.generated.is_some() || builder.schema().field(i) != &columnar::arrow_field(c, false) {
             return Err(Error::invalid(format!("bad bulk column {}", c.name)));
         }
     }
-    let mut last: Option<(String, String, i64, u64)> = None;
+    let time = schema
+        .time()
+        .ok_or_else(|| Error::invalid("missing time"))?;
+    let kinds = schema.columns.iter().map(|c| c.kind).collect::<Vec<_>>();
+    let mut keys = std::collections::BTreeSet::new();
+    let mut key_bytes = 0usize;
     let (mut start, mut end, mut count) = (i64::MAX, i64::MIN, 0);
     for batch in builder
-        .with_batch_size(32768)
+        .with_batch_size(4096)
         .build()
         .map_err(|e| Error::invalid(e.to_string()))?
     {
-        let b = batch.map_err(|e| Error::invalid(e.to_string()))?;
-        for (c, a) in schema.columns.iter().zip(b.columns()) {
-            if !c.nullable && a.null_count() > 0 {
-                return Err(Error::invalid("unexpected null"));
-            }
-            if let Some(v) = a.as_any().downcast_ref::<Float64Array>()
-                && v.iter().flatten().any(|n| !n.is_finite())
-            {
-                return Err(Error::invalid("nonfinite field"));
-            }
-        }
-        let times = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<TimestampNanosecondArray>()
-            .ok_or_else(|| Error::invalid("missing time"))?;
-        let [Some(a), Some(k), Some(o)] =
-            [1, 2, 3].map(|i| b.column(i).as_any().downcast_ref::<StringArray>())
-        else {
-            return Err(Error::invalid("expected text tags"));
-        };
-        for i in 0..b.num_rows() {
-            let (tag, kind, t, n) = (a.value(i), k.value(i), times.value(i), o.value(i));
-            if tag.is_empty()
-                || kind.is_empty()
-                || tag.contains('\0')
-                || kind.contains('\0')
-                || tag.len() + kind.len() + n.len() + 17 > crate::schema::MAX_KEY
-            {
-                return Err(Error::invalid("bad bulk tag"));
-            }
-            let key = (tag, kind, t);
-            if let Some((x, y, z, prev)) = &mut last {
-                let old = (x.as_str(), y.as_str(), *z);
-                if key < old {
-                    return Err(Error::invalid("unordered series"));
+        let batch = batch.map_err(|e| Error::invalid(e.to_string()))?;
+        for row in columnar::rows(&batch, &kinds)? {
+            for (c, v) in schema.columns.iter().zip(&row) {
+                c.check(v)?;
+                match v {
+                    crate::value::Value::Float(x) if !x.is_finite() => {
+                        return Err(Error::invalid("nonfinite field"));
+                    }
+                    crate::value::Value::Text(s) if s.contains('\0') => {
+                        return Err(Error::invalid("invalid text"));
+                    }
+                    crate::value::Value::Json(s) | crate::value::Value::Jsonb(s)
+                        if c.kind.parse(s)? != *v =>
+                    {
+                        return Err(Error::invalid("noncanonical document"));
+                    }
+                    _ => (),
                 }
-                *prev = if key == old { *prev + 1 } else { 1 };
-                if *x != tag {
-                    x.clear();
-                    x.push_str(tag)
-                }
-                if *y != kind {
-                    y.clear();
-                    y.push_str(kind)
-                }
-                *z = t;
-            } else {
-                last = Some((tag.into(), kind.into(), t, 1))
             }
-            if n.starts_with('0')
-                || n.starts_with('+')
-                || n.parse::<u64>().ok() != last.as_ref().map(|p| p.3)
-            {
-                return Err(Error::invalid("invalid occurrence"));
+            let crate::value::Value::Time(ts) = row[time] else {
+                return Err(Error::invalid("missing time"));
+            };
+            let key = schema.key(&row)?.bytes;
+            key_bytes += key.len() + 48;
+            if key_bytes > 96 << 20 {
+                return Err(Error::limit("bulk key budget exceeded"));
             }
-            start = start.min(t);
-            end = end.max(t);
+            if !keys.insert(key) {
+                return Err(Error::invalid("duplicate time and tag key"));
+            }
+            start = start.min(ts);
+            end = end.max(ts);
             count += 1;
         }
     }
@@ -318,15 +285,22 @@ impl Table {
                 continue;
             }
             let mut times = Vec::new();
-            self.bulk_batches(&probe, &[0], |batch| {
-                let a = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .ok_or_else(|| Error::internal("bad time column"))?;
-                times.extend_from_slice(a.values());
-                Ok(!cancel())
-            })?;
+            self.bulk_batches(
+                &probe,
+                &[self
+                    .schema
+                    .time()
+                    .ok_or_else(|| Error::internal("missing time"))?],
+                |batch| {
+                    let a = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .ok_or_else(|| Error::internal("bad time column"))?;
+                    times.extend_from_slice(a.values());
+                    Ok(!cancel())
+                },
+            )?;
             if times.len() >= need {
                 let pos = if asc { need - 1 } else { times.len() - need };
                 let cutoff = *times.select_nth_unstable(pos).1;
@@ -355,6 +329,10 @@ impl Table {
                 .map(|&i| columnar::arrow_field(&self.schema.columns[i], false))
                 .collect::<Vec<_>>(),
         ));
+        let time_idx = self
+            .schema
+            .time()
+            .ok_or_else(|| Error::internal("missing time"))?;
         for (_, r) in self
             .runs
             .range(..=f.end)
@@ -377,7 +355,7 @@ impl Table {
                 .map_err(Error::internal)?;
             let mut needed = cols.to_vec();
             if time {
-                needed.push(0)
+                needed.push(time_idx)
             }
             needed.extend(f.tags.keys().copied());
             needed.extend(f.patterns.iter().map(|p| p.0));
@@ -391,7 +369,7 @@ impl Table {
                 .filter_map(|(i, g)| {
                     if time
                         && let Some(parquet::file::statistics::Statistics::Int64(s)) =
-                            g.column(0).statistics()
+                            g.column(time_idx).statistics()
                         && (s.min_opt().is_some_and(|&v| v > f.end)
                             || s.max_opt().is_some_and(|&v| v < f.start))
                     {
@@ -421,16 +399,17 @@ impl Table {
                 if time || tags {
                     let keep = BooleanArray::from_iter((0..b.num_rows()).map(|j| {
                         let label = |i| {
-                            b.column(ix(i))
+                            let a = b
+                                .column(ix(i))
                                 .as_any()
                                 .downcast_ref::<StringArray>()
-                                .unwrap()
-                                .value(j)
+                                .unwrap();
+                            if a.is_null(j) { "" } else { a.value(j) }
                         };
                         Some(
                             (!time
                                 || (f.start..=f.end).contains(
-                                    &b.column(ix(0))
+                                    &b.column(ix(time_idx))
                                         .as_any()
                                         .downcast_ref::<TimestampNanosecondArray>()
                                         .unwrap()

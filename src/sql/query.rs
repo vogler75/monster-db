@@ -35,7 +35,7 @@ pub fn df_error(e: DataFusionError) -> Error {
     };
     Error::new(code, msg)
 }
-fn context(db: &Database) -> Result<SessionContext> {
+pub(crate) fn empty_context() -> Result<SessionContext> {
     let conf = SessionConfig::new()
         .with_information_schema(false)
         .with_default_catalog_and_schema("monsterdb", "public")
@@ -51,6 +51,10 @@ fn context(db: &Database) -> Result<SessionContext> {
             ctx.deregister_udtf(name)
         }
     }
+    Ok(ctx)
+}
+fn context(db: &Database) -> Result<SessionContext> {
+    let ctx = empty_context()?;
     for (name, t) in &db.tables {
         ctx.register_table(TableReference::bare(name.clone()), Arc::new(Source::new(t)))
             .map_err(df_error)?;
@@ -293,6 +297,32 @@ mod tests {
         state.apply(&cmd, 1).unwrap();
         let (snapshot, _) = state.checkpoint(dir.path(), true).unwrap();
         for s in [&state, &snapshot] {
+            let db = s.database("lab").unwrap();
+            let plan = context(db)
+                .unwrap()
+                .sql("SELECT count(*) AS n FROM readings r")
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let display = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(true)
+                .to_string();
+            assert!(
+                display.contains("PlaceholderRowExec")
+                    && !display.contains("SnapshotRows")
+                    && !display.contains("StreamingTableExec"),
+                "{display}"
+            );
+            // Five input lines merge into four points.
+            assert_eq!(
+                select(db, "select count(*) from readings", 1)
+                    .await
+                    .unwrap()
+                    .rows[0],
+                [Value::Int(4)]
+            );
             let out = select(
                 s.database("lab").unwrap(),
                 "SELECT count(*) AS n, avg(temperature) AS t FROM readings WHERE machine = 'M7'",

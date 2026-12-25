@@ -1,12 +1,13 @@
 //! Derived, node-local series directory for immutable bulk history. Never part
 //! of the replicated state. A missing or invalid directory costs a rebuild.
+use crate::schema::Role;
 use crate::{
     error::{Error, Result},
     storage,
     table::{Filter, Table},
     value::{Row, Value},
 };
-use datafusion::arrow::array::StringArray;
+use datafusion::arrow::array::{Array, StringArray};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,12 +17,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-type Series = [String; 3];
+// Empty tags are forbidden in stored keys. Use the empty string for absent tags.
+type Series = Vec<String>;
 pub(crate) type Directory = Arc<OnceLock<Option<Index>>>;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Index {
-    // Exact tag triples, plus the IDs present in each disjoint time segment.
+    // Exact tag tuples, plus the IDs present in each disjoint time segment.
     series: Vec<Series>,
     runs: Vec<(String, Vec<u32>)>,
 }
@@ -65,7 +67,14 @@ impl Table {
             "tags-v1-{}.idx",
             storage::hex(&Sha256::digest(self.schema.id.as_bytes()))
         ));
-        let mut index = load(&path).unwrap_or_default();
+        let tags = self.schema.indices(Role::Tag).collect::<Vec<_>>();
+        if tags.is_empty() {
+            self.directory.set(None).ok();
+            return Ok(());
+        }
+        let mut index = load(&path)
+            .filter(|i| i.series.iter().all(|s| s.len() == tags.len()))
+            .unwrap_or_default();
         // Reuse only an exact prefix. A reordered backfill or replacement
         // invalidates all postings and the union of series.
         if index.runs.len() > self.runs.len()
@@ -88,7 +97,7 @@ impl Table {
             let mut size = index
                 .series
                 .iter()
-                .map(|s| 192 + s.iter().map(String::len).sum::<usize>())
+                .map(|s| 192 + s.iter().map(|x| x.len() + 24).sum::<usize>())
                 .sum::<usize>()
                 + index
                     .runs
@@ -102,22 +111,33 @@ impl Table {
                     end: run.meta.end,
                     ..Default::default()
                 };
-                self.bulk_batches(&filter, &[1, 2, 3], |b| {
-                    let [Some(a), Some(k), Some(o)] =
-                        [0, 1, 2].map(|i| b.column(i).as_any().downcast_ref::<StringArray>())
-                    else {
-                        return Err(Error::internal("bad tag type"));
-                    };
-                    let mut previous = None;
+                self.bulk_batches(&filter, &tags, |b| {
+                    let arrays = b
+                        .columns()
+                        .iter()
+                        .map(|a| {
+                            a.as_any()
+                                .downcast_ref::<StringArray>()
+                                .ok_or_else(|| Error::internal("bad tag type"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut previous: Option<usize> = None;
+                    fn label(a: &StringArray, i: usize) -> &str {
+                        if a.is_null(i) { "" } else { a.value(i) }
+                    }
                     for i in 0..b.num_rows() {
-                        let triple = [a.value(i), k.value(i), o.value(i)];
-                        if previous == Some(triple) {
+                        if previous
+                            .is_some_and(|j| arrays.iter().all(|a| label(a, i) == label(a, j)))
+                        {
                             continue;
                         }
-                        previous = Some(triple);
-                        let key = triple.map(str::to_owned);
+                        previous = Some(i);
+                        let key = arrays
+                            .iter()
+                            .map(|a| label(a, i).to_owned())
+                            .collect::<Series>();
                         let id = *ids.entry(key.clone()).or_insert_with(|| {
-                            size += 192 + key.iter().map(String::len).sum::<usize>();
+                            size += 192 + key.iter().map(|x| x.len() + 24).sum::<usize>();
                             let id = index.series.len() as u32;
                             index.series.push(key);
                             id
@@ -172,7 +192,11 @@ impl Table {
         let Some(Some(index)) = self.directory.get() else {
             return self.visit(f, cols, emit);
         };
-        if cols.iter().any(|&i| i > 3) {
+        let tags = self.schema.indices(Role::Tag).collect::<Vec<_>>();
+        if cols
+            .iter()
+            .any(|&i| !matches!(self.schema.columns[i].role, Role::Tag | Role::Time))
+        {
             return self.visit(f, cols, emit);
         }
         if f.start > f.end {
@@ -219,10 +243,15 @@ impl Table {
                 batch.push(
                     cols.iter()
                         .map(|&i| {
-                            if i == 0 {
+                            if self.schema.columns[i].role == Role::Time {
                                 Value::Time(stamp)
                             } else {
-                                Value::Text(s[i - 1].clone())
+                                let label = &s[tags.binary_search(&i).expect("tag column")];
+                                if label.is_empty() {
+                                    Value::Null
+                                } else {
+                                    Value::Text(label.clone())
+                                }
                             }
                         })
                         .collect(),

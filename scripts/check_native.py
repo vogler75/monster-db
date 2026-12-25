@@ -1,5 +1,5 @@
 """Verify the native SCADA import on each member of the local test cluster."""
-from load_native import PORTS, ENDPOINT, request
+import urllib.request
 import argparse
 import hashlib
 import json
@@ -7,6 +7,15 @@ import statistics
 import time
 from pathlib import Path
 import psycopg
+
+
+PORTS = [18083, 18093, 18103]
+ENDPOINT = "/bulk?db=scada&table=readings"
+
+
+def request(port, route):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{route}", timeout=60) as res:
+        return json.load(res)
 
 
 def check(root):

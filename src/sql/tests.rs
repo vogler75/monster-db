@@ -97,6 +97,49 @@ async fn json_manual() {
     );
 }
 #[tokio::test]
+async fn count_tracks_visible_keys() {
+    let (b, mut a, mut observer) = setup();
+    let count = "SELECT COUNT(*) AS n FROM things t";
+    a.simple(&b, "CREATE TABLE things (id INT PRIMARY KEY, label TEXT)")
+        .await
+        .unwrap();
+    assert_eq!(a.simple(&b, count).await.unwrap().rows[0], [Value::Int(0)]);
+    a.simple(&b, "INSERT INTO things VALUES (1,'one'),(2,NULL)")
+        .await
+        .unwrap();
+    a.simple(&b, "BEGIN").await.unwrap();
+    a.simple(&b, "INSERT INTO things VALUES (3,'three')")
+        .await
+        .unwrap();
+    assert_eq!(a.simple(&b, count).await.unwrap().rows[0], [Value::Int(3)]);
+    assert_eq!(
+        observer.simple(&b, count).await.unwrap().rows[0],
+        [Value::Int(2)]
+    );
+    a.simple(&b, "ROLLBACK").await.unwrap();
+    assert_eq!(a.simple(&b, count).await.unwrap().rows[0], [Value::Int(2)]);
+    for sql in [
+        "SELECT count(label) FROM things",
+        "SELECT count(*) FROM things WHERE id=2",
+        "SELECT count(*) FROM (SELECT * FROM things LIMIT 1) t",
+        "SELECT count(*) FILTER (WHERE id=1) FROM things",
+    ] {
+        assert_eq!(
+            a.simple(&b, sql).await.unwrap().rows[0],
+            [Value::Int(1)],
+            "{sql}"
+        );
+    }
+    a.simple(&b, "BEGIN").await.unwrap();
+    observer
+        .simple(&b, "DELETE FROM things WHERE id=1")
+        .await
+        .unwrap();
+    assert_eq!(a.simple(&b, count).await.unwrap().rows[0], [Value::Int(2)]);
+    a.simple(&b, "ROLLBACK").await.unwrap();
+    assert_eq!(a.simple(&b, count).await.unwrap().rows[0], [Value::Int(1)]);
+}
+#[tokio::test]
 async fn conflicting_delete_and_pinned_snapshot() {
     let (b, mut a, mut c) = setup();
     let d = tempfile::tempdir().unwrap();

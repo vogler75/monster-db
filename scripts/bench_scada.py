@@ -24,11 +24,14 @@ def main():
     parser.add_argument("--port",type=int,default=18081)
     parser.add_argument("--timeout",type=int,default=5000)
     parser.add_argument("--runs",type=int,default=7)
+    parser.add_argument("--case",choices=QUERIES,help="Run just one benchmark")
     args=parser.parse_args()
     with psycopg.connect(host="127.0.0.1",port=args.port,user="scada",dbname="scada",
                           sslmode="disable",autocommit=True,prepare_threshold=None) as conn:
         conn.execute(f"SET statement_timeout = {args.timeout}")
         for name,query in QUERIES.items():
+            if args.case and args.case!=name:
+                continue
             samples=[]
             for _ in range(args.runs+1):
                 started=time.perf_counter()

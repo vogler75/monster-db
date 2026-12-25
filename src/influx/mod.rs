@@ -1,8 +1,8 @@
 //! InfluxDB v1 compatibility. Queries and schema discovery use one pinned
 //! read index and the same column roles as SQL, including relational views.
 mod aggregate;
+mod fusion;
 mod parser;
-mod scan;
 
 use crate::{
     auth::Identity,
@@ -12,9 +12,9 @@ use crate::{
     table::Table,
     value::{self, Field, Kind, Output, Row, Value},
 };
-use aggregate::{Accumulator, bucket};
+use aggregate::bucket;
 use parser::{Action, Fill, Function as F, Item, Name, Predicate, Query};
-use scan::Scan;
+
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
@@ -84,7 +84,7 @@ fn field_type(kind: Kind) -> &'static str {
 #[derive(Default)]
 struct Group {
     points: Vec<Row>,
-    buckets: BTreeMap<i64, Vec<Accumulator>>,
+    buckets: BTreeMap<i64, Row>,
 }
 struct Budget<'a> {
     bytes: usize,
@@ -104,7 +104,7 @@ impl Budget<'_> {
 const MAX_ROWS: usize = 250_000;
 const MAX_GROUPS: usize = 50_000;
 
-fn select(
+async fn select(
     q: &Query,
     items: &[Item],
     view: &View,
@@ -112,16 +112,10 @@ fn select(
     now: i64,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
-    let mut scan = Scan::new(view, &q.predicate)?;
-    let cols = aggregate::columns(&mut scan, t, items)?;
+    let cols = aggregate::columns(view, t, items)?;
     let raw = cols[0].func == F::Raw;
-    if q.window.is_some() {
-        if raw {
-            return Err(Error::invalid("GROUP BY time requires an aggregate"));
-        }
-        if scan.filter.end == i64::MAX {
-            scan.filter.end = now
-        }
+    if q.window.is_some() && raw {
+        return Err(Error::invalid("GROUP BY time requires an aggregate"));
     }
     let mut group_cols = BTreeMap::new();
     for g in &q.group {
@@ -131,64 +125,12 @@ fn select(
             return Err(Error::invalid(format!("not a tag: {n}")));
         }
         for m in view.tags.iter().filter(|m| g.matches(&m.alias)) {
-            group_cols.insert(m.alias.clone(), scan.add(m.idx));
+            group_cols.insert(m.alias.clone(), m.idx);
         }
     }
-    let mut groups = BTreeMap::<Tags, Group>::new();
-    let mut count = 0usize;
-    t.visit(&scan.filter, &scan.cols, |rows| {
-        budget.spend(0)?;
-        for r in rows {
-            if !scan.accept(&r) || cols.iter().all(|c| r[c.col] == Value::Null) {
-                continue;
-            }
-            let Value::Time(time) = r[0] else { continue };
-            let tags = group_cols
-                .iter()
-                .filter_map(|(k, &i)| Some((k.clone(), r[i].text()?.to_owned())))
-                .collect::<Tags>();
-            if !groups.contains_key(&tags) {
-                if groups.len() >= MAX_GROUPS {
-                    return Err(Error::limit("too many series"));
-                }
-                budget.spend(
-                    256 + tags
-                        .iter()
-                        .map(|(k, v)| k.len() + v.len() + 64)
-                        .sum::<usize>(),
-                )?;
-            }
-            let g = groups.entry(tags).or_default();
-            if raw {
-                budget.spend(64 + cols.iter().map(|c| r[c.col].bytes()).sum::<usize>())?;
-                g.points.push(
-                    std::iter::once(r[0].clone())
-                        .chain(cols.iter().map(|c| r[c.col].clone()))
-                        .collect(),
-                );
-                count += 1;
-            } else {
-                let ts = if let Some(w) = q.window {
-                    bucket(time, w)?
-                } else {
-                    0
-                };
-                let entry = g.buckets.entry(ts);
-                if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                    budget.spend(128 + cols.len() * std::mem::size_of::<Accumulator>())?;
-                    count += 1;
-                }
-                let acc = entry.or_insert_with(|| vec![Accumulator::default(); cols.len()]);
-                for (a, c) in acc.iter_mut().zip(&cols) {
-                    a.push(c.func, &r[c.col], time)
-                }
-            }
-            if count > MAX_ROWS {
-                return Err(Error::limit("too many matching points or time buckets"));
-            }
-        }
-        Ok(true)
-    })?;
+    let bounds = fusion::bounds(q, now);
+    let groups = fusion::select(q, view, t, &cols, &group_cols, bounds, budget).await?;
+    let mut count: usize = groups.values().map(|g| g.buckets.len()).sum();
     let fields = std::iter::once(Field::new("time", Kind::Time))
         .chain(cols.iter().map(|c| c.field.clone()))
         .collect::<Vec<_>>();
@@ -198,19 +140,16 @@ fn select(
         .skip(q.series_offset)
         .take(q.series_limit)
     {
-        if raw {
-            g.points
-                .sort_by_key(|r| if let Value::Time(t) = r[0] { t } else { 0 })
-        } else {
+        if !raw {
             if let Some(w) = q.window
                 && !matches!(q.fill, Fill::None)
             {
-                let mut ts = if scan.filter.start == i64::MIN {
+                let mut ts = if bounds.0 == i64::MIN {
                     *g.buckets.first_key_value().unwrap().0
                 } else {
-                    bucket(scan.filter.start, w)?
+                    bucket(bounds.0, w)?
                 };
-                let end = bucket(scan.filter.end, w)?;
+                let end = bucket(bounds.1, w)?;
                 while ts <= end {
                     if let std::collections::btree_map::Entry::Vacant(e) = g.buckets.entry(ts) {
                         count += 1;
@@ -226,31 +165,16 @@ fn select(
                     ts = next;
                 }
             }
-            for (mut ts, a) in g.buckets {
-                if q.window.is_none() {
-                    if cols.len() == 1
-                        && matches!(cols[0].func, F::Min | F::Max | F::First | F::Last)
-                    {
-                        ts = a[0].time
-                    } else if scan.filter.start != i64::MIN {
-                        ts = scan.filter.start
-                    }
+            for (ts, mut values) in g.buckets {
+                if values.is_empty() {
+                    values.resize(cols.len(), Value::Null);
                 }
-                let mut row = vec![Value::Time(ts)];
-                if a.is_empty() {
-                    row.resize(cols.len() + 1, Value::Null)
-                } else {
-                    for (c, a) in cols.iter().zip(a) {
-                        let v = a.finish(c)?;
-                        budget.spend(v.bytes())?;
-                        row.push(v);
-                    }
-                }
-                g.points.push(row)
+                values.insert(0, Value::Time(ts));
+                g.points.push(values);
             }
             aggregate::fill(&mut g.points, &q.fill, &cols)
         }
-        if q.descending {
+        if !raw && q.descending {
             g.points.reverse()
         }
         let rows = g
@@ -282,52 +206,7 @@ fn tag_predicate(p: &Predicate, v: &View) -> bool {
         }
     }
 }
-fn tag_values(
-    q: &Query,
-    v: &View,
-    t: &Table,
-    keys: &Name,
-    budget: &mut Budget<'_>,
-) -> Result<Vec<Row>> {
-    let mut scan = Scan::new(v, &q.predicate)?;
-    let selected = v
-        .tags
-        .iter()
-        .filter(|m| keys.matches(&m.alias))
-        .map(|m| (&m.alias, scan.add(m.idx)))
-        .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut values = BTreeSet::new();
-    let collect = |rows: Vec<Row>| {
-        budget.spend(0)?;
-        for row in rows.iter().filter(|r| scan.accept(r)) {
-            for &(alias, i) in &selected {
-                if let Some(value) = row[i].text()
-                    && values.insert((alias, value.to_owned()))
-                {
-                    budget.spend(128 + alias.len() + value.len())?;
-                    if values.len() > MAX_ROWS {
-                        return Err(Error::limit("too many tag values"));
-                    }
-                }
-            }
-        }
-        Ok(true)
-    };
-    if !v.read_only && tag_predicate(&q.predicate, v) {
-        t.visit_tags(&scan.filter, &scan.cols, collect)?;
-    } else {
-        t.visit(&scan.filter, &scan.cols, collect)?;
-    }
-    Ok(values
-        .into_iter()
-        .map(|(k, v)| vec![Value::Text(k.clone()), Value::Text(v)])
-        .collect())
-}
-
-fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Result<Vec<Series>> {
+async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Result<Vec<Series>> {
     use Kind::Text;
     let mut out = vec![];
     let mut names = vec![];
@@ -373,14 +252,7 @@ fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Result<V
         let series = match &q.action {
             Action::Measurements => {
                 if !matches!(&q.predicate,Predicate::And(xs) if xs.is_empty()) {
-                    let s = Scan::new(v, &q.predicate)?;
-                    let mut any = false;
-                    t.visit(&s.filter, &s.cols, |r| {
-                        budget.spend(0)?;
-                        any = r.iter().any(|r| s.accept(r));
-                        Ok(!any)
-                    })?;
-                    if !any {
+                    if !fusion::exists(q, v, t, budget).await? {
                         continue;
                     }
                 }
@@ -415,10 +287,10 @@ fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Result<V
             Action::TagValues(keys) => Series::new(
                 name,
                 &[("key", Text), ("value", Text)],
-                take(tag_values(q, v, t, keys, budget)?),
+                take(fusion::tag_values(q, v, t, keys, budget).await?),
             ),
             Action::Select(items) => {
-                out.extend(select(q, items, v, t, now, budget)?);
+                out.extend(select(q, items, v, t, now, budget).await?);
                 continue;
             }
             _ => return Err(Error::syntax("invalid query")),
@@ -434,7 +306,7 @@ fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Result<V
     Ok(out)
 }
 
-pub fn execute(
+pub async fn execute(
     state: &State,
     identity: &Identity,
     default: &str,
@@ -470,7 +342,7 @@ pub fn execute(
                 return Err(Error::invalid("conflicting database name"));
             }
             let db = state.database(db)?;
-            plan(q, db, now, &mut budget)?
+            plan(q, db, now, &mut budget).await?
         };
         results.push(series)
     }
@@ -541,19 +413,53 @@ pub fn flatten(mut results: Vec<Vec<Series>>, limit: usize) -> Result<Output> {
 mod tests {
     use super::*;
     use crate::{config::Access, ingest};
-    fn run(s: &State, q: &str) -> Result<Json> {
+    async fn run(s: &State, q: &str) -> Result<Json> {
         let id = Identity {
             id: "test".into(),
             role: Access::Reader,
             databases: vec!["lab".into()],
         };
         Ok(response(
-            execute(s, &id, "lab", q, &CancellationToken::new())?,
+            execute(s, &id, "lab", q, &CancellationToken::new()).await?,
             Some(1_000_000),
         ))
     }
-    #[test]
-    fn grafana_and_discovery() -> Result<()> {
+    #[tokio::test]
+    async fn datafusion_selectors_filters_and_types() -> Result<()> {
+        let mut s = State::initial("lab");
+        let points = "demo,unit=a n=5i,f=3.0,flag=true 10\ndemo,unit=a n=1i,f=5.0 20\ndemo,unit=a n=1i,flag=false 30\ndemo,unit=b n=8i 20";
+        s.apply(&ingest::prepare(&s, "lab", points, "s", 0)?, 1)?;
+        for (q, want) in [
+            ("SELECT min(n) FROM demo", json!([[20000, 1]])),
+            ("SELECT max(n) FROM demo", json!([[20000, 8]])),
+            ("SELECT first(n) FROM demo", json!([[10000, 5]])),
+            ("SELECT last(f) FROM demo", json!([[20000, 5.0]])),
+            (
+                "SELECT first(flag),last(flag),sum(n),spread(n),stddev(f),count(f) FROM demo WHERE unit='a'",
+                json!([[0, true, false, 7, 4.0, 2f64.sqrt(), 2]]),
+            ),
+            (
+                "SELECT n FROM demo WHERE (unit='a' AND n>2) OR unit =~ /^b$/ ORDER BY time DESC LIMIT 1",
+                json!([[20000, 8]]),
+            ),
+            (
+                "SELECT mean(f) FROM demo WHERE time>=10s AND time<40s GROUP BY time(10s,5s) fill(previous) ORDER BY time DESC LIMIT 2",
+                json!([[35000, 5.0], [25000, 5.0]]),
+            ),
+            (
+                "SHOW TAG VALUES FROM demo WITH KEY = unit WHERE n>6",
+                json!([["unit", "b"]]),
+            ),
+        ] {
+            let r = run(&s, q).await?;
+            assert_eq!(r["results"][0]["series"][0]["values"], want, "{q}");
+        }
+        let empty = run(&s, "SELECT count(n) FROM demo WHERE unit='missing'").await?;
+        assert!(empty["results"][0]["series"].is_null());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn grafana_and_discovery() -> Result<()> {
         let mut s = State::initial("lab");
         s.apply(
             &ingest::prepare(
@@ -569,7 +475,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let persisted = s.checkpoint(temp.path(), true)?.1.load(temp.path())?;
         for s in [&s, &persisted] {
-            let r = run(s, q)?;
+            let combined=run(s,"SELECT count(temperature),mean(temperature),min(temperature),max(temperature),sum(temperature),stddev(temperature),spread(temperature) FROM readings GROUP BY time(5m),machine fill(none)").await?;
+            assert_eq!(
+                combined["results"][0]["series"][0]["values"],
+                json!([[1735689600000i64, 3, 22.0, 20.0, 24.0, 66.0, 2.0, 4.0]])
+            );
+            let r = run(s, q).await?;
             let series = &r["results"][0]["series"];
             assert_eq!(series[0]["tags"]["machine"], "M7");
             assert_eq!(
@@ -583,7 +494,7 @@ mod tests {
             let r = run(
                 s,
                 r#"SHOW MEASUREMENTS; SHOW TAG KEYS FROM "readings"; SHOW TAG VALUES FROM "readings" WITH KEY = "machine" WHERE "machine" =~ /^M7$/; SHOW FIELD KEYS FROM "readings"; SHOW RETENTION POLICIES ON "lab"; SHOW DATABASES"#,
-            )?;
+            ).await?;
             let vals = |i: usize| r["results"][i]["series"][0]["values"].clone();
             assert_eq!(vals(0), json!([["readings"]]));
             assert_eq!(vals(1), json!([["machine"]]));
@@ -591,12 +502,15 @@ mod tests {
             assert_eq!(vals(3).as_array().unwrap().len(), 2);
             assert_eq!(vals(4)[0][0], "autogen");
             assert_eq!(vals(5), json!([["lab"]]));
-            let last = run(s, "SELECT last(temperature) FROM readings GROUP BY machine")?;
+            let last = run(s, "SELECT last(temperature) FROM readings GROUP BY machine").await?;
             assert_eq!(
                 last["results"][0]["series"][0]["values"],
                 json!([[1735689660000i64, 24.0]])
             );
-            assert_eq!(run(s, "SHOW TAG KEYS ON secret").unwrap_err().code, "42501");
+            assert_eq!(
+                run(s, "SHOW TAG KEYS ON secret").await.unwrap_err().code,
+                "42501"
+            );
         }
         Ok(())
     }
