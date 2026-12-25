@@ -101,7 +101,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='la
 | **OpenRaft** | Order committed changes and recover returning voters through log replay or snapshots. |
 | **GraphQL + embedded console** | Inspect replication, create tables, change settings and page through results. |
 
-Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [Parquet import guide](SCADA.md#generic-native-import) shows how to select a time column, tags, fields and a row limit for a new native table. Imported historical ranges are sealed against overlapping writes.
+Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [Parquet import guide](BULK_IMPORT.md) covers creating a table, mapping files to an existing schema and resuming verified uploads. Imported historical ranges are sealed against overlapping writes.
 
 ## Test a failover
 
@@ -122,7 +122,7 @@ Three processes on one computer exercise elections and recovery. They share the 
 | --- | --- |
 | Check SQL, driver, InfluxQL and PromQL support | [Compatibility](COMPATIBILITY.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](JSON_SQL.md) |
-| Import historical measurements | [SCADA import](SCADA.md) |
+| Import historical measurements | [Native Parquet import](BULK_IMPORT.md) · [SCADA examples](SCADA.md) |
 | Automate the console or explore the API | [Management](MANAGEMENT.md) · [API files](api/) |
 | Operate, back up or restore a cluster | [Operations](OPERATIONS.md) |
 | Understand storage, indexing and consensus | [Architecture](ARCHITECTURE.md) · [Design goals](DESIGN.md) |

@@ -1,0 +1,91 @@
+# Native Parquet import
+
+Use the [loader](scripts/import_parquet.py) for historical time-series data. Each POST is one independently committed, immutable segment. The leader replicates the bytes through Raft. Each node stores its own checksummed copy. The source files can go offline after verification.
+
+## Existing table
+
+Run this SQL once in database `lab` on a disposable node. The second timestamp is an ordinary field.
+
+```sql
+CREATE TIMESERIES TABLE weather (
+  temperature REAL,
+  station TEXT,
+  observed TIMESTAMPTZ NOT NULL,
+  received TIMESTAMPTZ,
+  rainfall DECIMAL(9,2)
+) TIME observed TAGS (station);
+```
+
+From the repository root with PyArrow and psycopg 3 installed, use the local-test profile on ports 18081 (PostgreSQL) and 18083 (admin). Override with `--port` and `--admin-port` as needed. The Python CLI uses loopback HTTP and passwordless PostgreSQL. For secure nodes use an authenticated HTTPS client with a trusted CA and the raw contract below.
+
+```powershell
+$load = @("weather.parquet", "--database", "lab", "--table", "weather", "--time", "ts", "--map", "sensor=station", "--limit", "50000")
+python scripts/limited.py 512 import_parquet.py @load --resume --save-schema weather.json --dry-run
+python scripts/limited.py 512 import_parquet.py @load --schema weather.json --dry-run
+python scripts/limited.py 512 import_parquet.py @load --resume
+```
+
+The Windows launcher sets a 512 MiB job limit. Elsewhere run `python scripts/import_parquet.py` with the same loader arguments. Keep batches small for wide rows. Source names are case-sensitive. Here `ts` supplies `observed` and `sensor` supplies `station`. Other columns match by name. Repeat `--map SOURCE=TARGET` for additional aliases. Missing optional columns become NULL. Explicit mappings, required columns and all generated fields must be present. Extra input columns are ignored.
+
+`--resume` reads ordered columns and generated projections from the live GraphQL catalog. It never creates or alters a table. The first command saves the table object including decimal precision and scale. The second works entirely offline. A dry run checks mapping, conversion, point keys and serialization. Server validation and overlap checks still apply to actual writes. Use the updated server for catalog reads.
+
+## Tagless table
+
+For a new table, omit `--resume`. Supply the source time and one or more fields. No tags means one point per timestamp.
+
+```powershell
+python scripts/limited.py 384 import_parquet.py switches.parquet --database lab --table switches --time tick --epoch ms --field enabled --limit 10000
+```
+
+Create mode names the time column `time`, requires each repeated `--tag` to be present and nonempty, and infers nullable Boolean, signed integer, double, text or timestamp fields. For other types, nullable tags or a different layout, create the destination with SQL first. For example, a required Boolean with time last is `CREATE TIMESERIES TABLE flags (ok BOOLEAN NOT NULL, stamp TIMESTAMPTZ NOT NULL) TIME stamp`. Use `--resume --map enabled=ok --time tick --epoch ms` with that table.
+
+## Native layout
+
+One Parquet file must match the table's column names, declaration order, nullability and Arrow field metadata exactly. Encode the Arrow schema in the file. The loader reorders incoming columns. Raw POST callers must do so themselves.
+
+| Catalog type | Arrow type |
+| --- | --- |
+| BOOLEAN | bool |
+| INT32, INT64, UINT64 | int32, int64, uint64 respectively |
+| FLOAT32, FLOAT64 | float32, float64, finite |
+| TEXT | utf8, no NUL |
+| TIMESTAMP_NS | timestamp[ns, tz=UTC] |
+| DECIMAL | decimal128(decimalPrecision, decimalScale) |
+| JSON, JSONB | utf8 with the three metadata entries below |
+
+For documents set `ARROW:extension:name` to `arrow.json`, `ARROW:extension:metadata` to the empty string and `monsterdb.type` to the exact catalog type. JSON must be valid. JSONB must already have MonsterDB's canonical representation. Use exact decimal values or strings. Use timezone-aware timestamps, ISO strings with offsets or integer ticks with `--epoch s|ms|us|ns`. The epoch option applies to all integer timestamp sources. Only the TIME role sets segment bounds.
+
+Supply every stored generated field in the source, including explicit NULLs. For example, for `amount BIGINT GENERATED ALWAYS AS (JSON_VALUE(doc,'$.n' RETURNING BIGINT)) STORED`, export the stored value from a staging table or use the same MonsterDB SQL expression with the declared empty/error policies. A row with `{"n":7}` needs integer 7. A missing path with NULL ON EMPTY needs SQL NULL. The server validates documents and recomputes projections before committing the original bytes. Any mismatch rejects the file.
+
+## Raw requests and retries
+
+```powershell
+$url = "http://127.0.0.1:18083/bulk?db=lab&table=weather"
+curl.exe --fail-with-body $url
+curl.exe --fail-with-body -H "Content-Type: application/octet-stream" --data-binary "@weather-native.parquet" $url
+curl.exe --fail-with-body $url
+```
+
+URL-encode database and table names. Both methods require a cluster administrator on the admin listener. For TLS supply the HTTPS URL, CA and bearer credential. GET returns total rows, index and runs with inclusive start/end nanoseconds, segment hash and row count. POST returns SHA-256 `hash`, `affected` and `index`. Compare the digest against the exact upload bytes. An identical POST affects zero rows. The loader only skips an existing run when digest, bounds and count all match. After a timeout, retry with the same files in the same order, PyArrow version, options, row limit and batch size. Earlier successful uploads remain committed.
+
+A file seals its entire inclusive time range across all tags, including gaps. Different bytes overlapping any sealed range or live point fail. New live points immediately outside the boundaries remain legal. Split the source into disjoint windows before loading. Changed data inside a sealed window requires a separate target.
+
+## Limits and ordering
+
+- The server accepts unsorted rows, 1–600,000 per file, up to 8 MiB per request, 128 MiB of uncompressed row groups and a 96 MiB key budget. Each encoded key is limited to 16 KiB.
+- Point identity uses the time and all present tags. Null tags are absent. Empty tag strings fail. Duplicate keys anywhere in one file fail, even across row groups.
+- Supply the loader with time-ordered files and compatible source types. It sorts each batch and carries its final timestamp across batch and file boundaries. Use `--duplicate-tag seq` to generate a text tag numbered from 1 per matching time and remaining tags in input order. See [both SCADA layouts](SCADA.md#generic-native-import).
+- The loader defaults to 50,000 input rows and splits oversized payloads only between timestamps, targeting at most 7 MiB compressed. A timestamp group exceeding `--batch-rows` requires a larger batch. A group that cannot fit a request must be reduced or repartitioned into separate tables. Choose a row limit ending at a complete timestamp if you plan to append later.
+
+## Verification
+
+Build the release server and the cluster harness first. Tests use synthetic data in temporary directories, starting at port 24350. Use `--port` to choose another free range.
+
+```powershell
+cargo build --locked --release --bin monsterdb
+cargo build --locked --manifest-path tests/cluster/Cargo.toml
+python scripts/limited.py 384 test_import_parquet.py
+python scripts/limited.py 1280 test_bulk_server.py
+```
+
+On Windows add `--before .local/bulk-before.exe` to the last command with a saved pre-change executable to reproduce the [comparison](BENCHMARKS.md#native-parquet-import). It also checks that the current server can reopen the old segments without migration. The [TLS suite](api/secure.mjs) exercises permission checks separately.

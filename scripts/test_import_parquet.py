@@ -7,7 +7,11 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from import_parquet import prepare, chunks, encode
+from unittest.mock import patch
+import hashlib
+
+from bulk_catalog import Destination, convert, times_utc
+from import_parquet import prepare, chunks, encode, publish, split_payload
 
 
 class ImportTests(unittest.TestCase):
@@ -67,6 +71,94 @@ class ImportTests(unittest.TestCase):
             parts = [d for d, _, _ in chunks(self.args)]
             self.assertEqual([len(d) for d in parts], [1, 3])
             self.assertEqual(parts[1]["seq"].to_pylist(), ["1", "2", "1"])
+
+
+    def dest(self, generated=False):
+        self.args.map = ["power=total"]
+        cols = [dict(name="total", dataType="INT32", nullable=False, role="FIELD"),
+                dict(name="site", dataType="TEXT", nullable=True, role="TAG"),
+                dict(name="at", dataType="TIMESTAMP_NS", nullable=False, role="TIME")]
+        if generated:
+            cols[0]["generatedJson"] = {"path": "$.x"}
+        self.args.dest = Destination(dict(kind="TIME_SERIES", name="events", columns=cols), self.args)
+
+    def test_existing_mapping_and_nullable_keys(self):
+        self.dest()
+        data, ddl = prepare(self.source.drop(["site"]), self.args)
+        self.assertIsNone(ddl)
+        self.assertEqual(data.column_names, ["total", "site", "at"])
+        self.assertEqual(data["site"].null_count, 3)
+        self.assertEqual(data["total"].to_pylist(), [2, 9, 1])
+        for site, reason in [([None, None], "Duplicate"), (["a", ""], "Empty tag")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                prepare(pa.table(dict(site=site, stamp=[1, 1], power=[3, 5])), self.args)
+        for power in (2**31, 1.1, None):
+            with self.assertRaisesRegex(ValueError, "total"):
+                prepare(pa.table(dict(stamp=[1], power=[power])), self.args)
+        self.dest(True)
+        with self.assertRaisesRegex(ValueError, "materialized generated"):
+            prepare(self.source.drop(["power"]), self.args)
+
+    def test_exact_conversions(self):
+        for value in ("2024-01-01T00:00:00", "2300-01-01T00:00:00Z", "2024-01-01T00:00:00.1234567891Z"):
+            with self.assertRaises(ValueError):
+                times_utc(pa.array([value]), None)
+        with self.assertRaises(ValueError):
+            times_utc(pa.array([1], pa.timestamp("ms")), None)
+        self.assertEqual(times_utc(pa.array(["1969-12-31T23:59:59.999999999Z"]), None)[0].value, -1)
+        self.assertEqual(times_utc(pa.array([3], pa.int32()), "s")[0].value, 3000000000)
+        for value, dtype in [(-1, pa.uint64()), (1.01, pa.float32()), ("1.231", pa.decimal128(5, 2)),
+                             ("1000.00", pa.decimal128(5, 2)), (1.11, pa.decimal128(5, 2))]:
+            with self.assertRaises(ValueError):
+                convert(pa.array([value]), pa.field("x", dtype), None)
+
+    def test_split_and_ordinal_across_files(self):
+        self.args.limit = 9
+        self.args.duplicate_tag = "seq"
+        self.args.field = ["power"]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.args.files = [Path(tmp) / str(i) for i in range(2)]
+            for path, ticks in zip(self.args.files, ([1, 2], [2, 3])):
+                pq.write_table(pa.table(dict(stamp=ticks, site=["a"]*2, power=[1, 2])), path)
+            parts = list(chunks(self.args))
+            self.assertEqual([len(d) for d, _, _ in parts], [1, 2, 1])
+            self.assertEqual(parts[1][0]["seq"].to_pylist(), ["1", "2"])
+            self.assertEqual([r for _, _, r in parts], [r for _, _, r in chunks(self.args)])
+            with patch("import_parquet.MAX_BYTES", 1):
+                with self.assertRaisesRegex(ValueError, "Indivisible"):
+                    list(split_payload(parts[1][0], "time"))
+            pq.write_table(pa.table(dict(stamp=[2,2,3], site=["a"]*3, power=[1,2,3])), self.args.files[1])
+            with self.assertRaisesRegex(ValueError, "Too many"):
+                list(chunks(self.args))
+
+    def test_payload_split_only_between_groups(self):
+        data = pa.table(dict(time=pa.array([1, 2, 2, 3], pa.timestamp("ns", tz="UTC")),
+                             tag=["x", "x", "y", "x"], body=["a"*120, "b"*120, "c"*120, "d"*120]))
+        with patch("import_parquet.MAX_BYTES", max(len(encode(data.slice(i, 1))) for i in range(4))):
+            with self.assertRaisesRegex(ValueError, "Indivisible"):
+                list(split_payload(data, "time", ["tag"]))
+        with patch("import_parquet.MAX_BYTES", len(encode(data)) - 1):
+            parts = list(split_payload(data, "time", ["tag"]))
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(pa.concat_tables([part for part, _ in parts]), data)
+        for (lhs, _), (rhs, _) in zip(parts, parts[1:]):
+            self.assertLess(lhs["time"][-1].value, rhs["time"][0].value)
+
+    def test_resume_and_receipt(self):
+        data, _ = prepare(self.source, self.args)
+        raw = encode(data)
+        digest = hashlib.sha256(raw).hexdigest()
+        run = dict(start=20000000, end=50000000, segment=dict(hash=digest, rows=3))
+        with patch("import_parquet.request") as post:
+            publish("test", [run], data, "time", raw)
+            with self.assertRaisesRegex(ValueError, "sealed"):
+                publish("test", [run], data, "time", raw+b"x")
+            post.assert_not_called()
+            for receipt in [dict(hash="wrong", affected=3, index=7), dict(hash=digest, affected=2, index=7),
+                            dict(hash=digest, affected=3, index=0)]:
+                post.return_value = receipt
+                with self.assertRaisesRegex(RuntimeError, "receipt"):
+                    publish("test", [], data, "time", raw)
 
 
 if __name__ == "__main__":

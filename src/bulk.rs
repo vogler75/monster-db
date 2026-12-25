@@ -59,15 +59,38 @@ pub struct Target {
     table: String,
 }
 
+fn check_cell(c: &crate::schema::Column, v: &crate::value::Value) -> Result<()> {
+    use crate::value::Value::*;
+    c.check(v)?;
+    match v {
+        Float(x) if !x.is_finite() => Err(Error::invalid("nonfinite field")),
+        Text(s) if s.contains('\0') => Err(Error::invalid("invalid text")),
+        Json(s) | Jsonb(s) if c.kind.parse(s)? != *v => {
+            Err(Error::invalid("noncanonical document"))
+        }
+        Decimal(s) => c.kind.parse(s).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
+    if !schema.series {
+        return Err(Error::invalid("bulk imports require a time-series table"));
+    }
+    if data.len() > 8 << 20 {
+        return Err(Error::limit("bulk upload exceeds 8 MiB"));
+    }
     let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone())
         .map_err(|e| Error::invalid(e.to_string()))?;
     let columns = schema.columns.len();
     let rows = builder.metadata().file_metadata().num_rows();
-    if !schema.series
-        || columns < 2
-        || columns != builder.schema().fields().len()
-        || !(1..=600000).contains(&rows)
+    if columns != builder.schema().fields().len() {
+        return Err(Error::invalid(format!(
+            "expected {columns} columns, received {}",
+            builder.schema().fields().len()
+        )));
+    }
+    if !(1..=600000).contains(&rows)
         || builder
             .metadata()
             .row_groups()
@@ -78,9 +101,25 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
     {
         return Err(Error::invalid("expected a bounded series batch"));
     }
+    let mut generated = vec![];
     for (i, c) in schema.columns.iter().enumerate() {
-        if c.generated.is_some() || builder.schema().field(i) != &columnar::arrow_field(c, false) {
-            return Err(Error::invalid(format!("bad bulk column {}", c.name)));
+        let expected = columnar::arrow_field(c, false);
+        let actual = builder.schema().field(i);
+        if actual != &expected {
+            return Err(Error::invalid(format!(
+                "bulk column {} expected {} {:?} nullable={} metadata={:?}, received {} {:?} nullable={}",
+                i + 1,
+                c.name,
+                expected.data_type(),
+                expected.is_nullable(),
+                expected.metadata(),
+                actual.name(),
+                actual.data_type(),
+                actual.is_nullable()
+            )));
+        }
+        if c.generated.is_some() {
+            generated.push(i);
         }
     }
     let time = schema
@@ -95,35 +134,51 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
         .build()
         .map_err(|e| Error::invalid(e.to_string()))?
     {
-        let batch = batch.map_err(|e| Error::invalid(e.to_string()))?;
-        for row in columnar::rows(&batch, &kinds)? {
+        let batch = batch
+            .map_err(|e| Error::invalid(format!("batch starting at row {}: {e}", count + 1)))?;
+        for mut row in columnar::rows(&batch, &kinds)? {
+            let pos = count + 1;
             for (c, v) in schema.columns.iter().zip(&row) {
-                c.check(v)?;
-                match v {
-                    crate::value::Value::Float(x) if !x.is_finite() => {
-                        return Err(Error::invalid("nonfinite field"));
+                check_cell(c, v).map_err(|e| {
+                    Error::new(
+                        &e.code,
+                        format!("row {pos}, column {} ({:?}): {}", c.name, c.kind, e.message),
+                    )
+                })?;
+            }
+            if !generated.is_empty() {
+                // Recompute only on the decoded working row. Preserve the uploaded bytes.
+                let supplied = generated
+                    .iter()
+                    .map(|&i| std::mem::take(&mut row[i]))
+                    .collect::<Vec<_>>();
+                schema
+                    .complete(&mut row)
+                    .map_err(|e| Error::new(&e.code, format!("row {pos}: {}", e.message)))?;
+                for (&i, value) in generated.iter().zip(supplied) {
+                    if value != row[i] {
+                        return Err(Error::invalid(format!(
+                            "row {pos}, generated column {} does not match document",
+                            schema.columns[i].name
+                        )));
                     }
-                    crate::value::Value::Text(s) if s.contains('\0') => {
-                        return Err(Error::invalid("invalid text"));
-                    }
-                    crate::value::Value::Json(s) | crate::value::Value::Jsonb(s)
-                        if c.kind.parse(s)? != *v =>
-                    {
-                        return Err(Error::invalid("noncanonical document"));
-                    }
-                    _ => (),
                 }
             }
             let crate::value::Value::Time(ts) = row[time] else {
                 return Err(Error::invalid("missing time"));
             };
-            let key = schema.key(&row)?.bytes;
+            let key = schema
+                .key(&row)
+                .map_err(|e| Error::new(&e.code, format!("row {pos}: {}", e.message)))?
+                .bytes;
             key_bytes += key.len() + 48;
             if key_bytes > 96 << 20 {
                 return Err(Error::limit("bulk key budget exceeded"));
             }
             if !keys.insert(key) {
-                return Err(Error::invalid("duplicate time and tag key"));
+                return Err(Error::invalid(format!(
+                    "row {pos}: duplicate time and tag key"
+                )));
             }
             start = start.min(ts);
             end = end.max(ts);

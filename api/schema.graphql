@@ -169,6 +169,8 @@ type Column {
   id: ID!
   name: String!
   dataType: DataType!
+  decimalPrecision: Int
+  decimalScale: Int
   role: ColumnRole!
   nullable: Boolean!
   generatedJson: JsonProjection

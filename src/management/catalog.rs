@@ -18,7 +18,12 @@ fn col(s: &Schema, i: usize) -> J {
         Role::Field => "FIELD",
     };
     let policy = |b: bool| if b { "ERROR" } else { "NULL_VALUE" };
+    let (precision, scale) = match c.kind {
+        Kind::Decimal(p, s) => (Some(p), Some(s)),
+        _ => (None, None),
+    };
     json!({"id":s.column_id(i),"name":c.name,"role":role,"dataType":c.kind.api(),"nullable":c.nullable,
+        "decimalPrecision":precision,"decimalScale":scale,
         "generatedJson":c.generated.as_ref().map(|p|json!({
             "sourceColumnId":s.column_id(p.source),"path":p.path,"onEmpty":policy(p.error_on_empty),"onError":policy(p.error_on_error)
         }))

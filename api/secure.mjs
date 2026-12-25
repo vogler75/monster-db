@@ -224,6 +224,14 @@ try {
   const write = { method: "POST", port: "http", body: await fixture("readings.lp") }
   assert.equal((await http(a, "/write?db=lab&precision=s", { ...write, user: "reader" })).status, 403)
   assert.equal((await http(a, "/write?db=lab&precision=s", { ...write, user: "ingest" })).status, 204)
+  const bulk = "/bulk?db=lab&table=readings"
+  for (const method of ["GET", "POST"]) {
+    for (const user of [null, "reader", "ingest", "observer", "tenant"]) {
+      assert.equal((await http(leader, bulk, { method, user })).status, user ? 403 : 401)
+    }
+  }
+  assert.equal((await http(leader, bulk)).status, 200)
+  console.info("PASS bulk inventory and uploads require cluster administrator access")
   const q = "/query?db=lab&q=" + encodeURIComponent("SHOW MEASUREMENTS")
   const credentials = Buffer.from("reader:" + tokens.reader).toString("base64")
   const fields = await http(b, q, {

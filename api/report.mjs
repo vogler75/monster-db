@@ -56,9 +56,21 @@ const table = (cols, rows) =>
 const output = []
 const write = (t) => output.push(t.trim())
 const inputInfo = s.load.value.input
+// Standalone SCADA and import measurements have their own fixtures. Preserve
+// those sections when refreshing the generated three-node report.
+const doc = join(root, "BENCHMARKS.md")
+const current = (await readFile(doc, "utf8")).replaceAll("\r\n", "\n")
+const start = current.indexOf("## InfluxQL on DataFusion,")
+const end = current.indexOf("## Three-node synthetic tests")
+assert(start >= 0 && end > start, "Missing standalone benchmark section boundaries")
+const standalone = current.slice(start, end).trimEnd()
 write(`# MonsterDB benchmark results
 
 [Home](README.md) · [Test instructions](TESTING.md) · [Raw reports](tests/evidence/)
+
+${standalone}
+
+## Three-node synthetic tests
 
 Measured on ${s.generatedAt.slice(0, 10)} with MonsterDB ${s.version ?? "0.1.0"}, ${s.host.os} ${s.host.arch}, ${s.host.cpu}, ${s.host.threads} logical CPUs, ${n(s.host.ramBytes / 2 ** 30, 1)} GiB RAM and Node ${s.client}. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.
 
@@ -238,7 +250,6 @@ write(
   `Use \`node api/suite.mjs quick\` for a smaller smoke test. Use \`node api/report.mjs --check\` to validate this document against the committed measurements. To replace the report and its four data files with a new full run, use \`node api/report.mjs --capture\` and review the changes. The individual request ledger remains in \`.local\`.`
 )
 const markdown = output.join("\n\n") + "\n"
-const doc = join(root, "BENCHMARKS.md")
 if (name === "--preview") console.info(markdown)
 else if (name === "--capture") {
   await mkdir(evidence, { recursive: true })
@@ -255,6 +266,6 @@ else if (name === "--capture") {
   await writeFile(doc, markdown)
   console.info("Published benchmark report and evidence")
 } else {
-  assert.equal((await readFile(doc, "utf8")).replaceAll("\r\n", "\n"), markdown)
+  assert.equal(current, markdown)
   console.info("PASS benchmark evidence and report")
 }

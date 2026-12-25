@@ -14,6 +14,8 @@ To restart existing storage from PowerShell, run the following command once the 
 
 ## Generic native import
 
+Both layouts use the same [native bulk endpoint and schema validator](BULK_IMPORT.md). The loader assigns duplicate labels and converts nonfinite readings before sending the file. The server treats these as ordinary columns.
+
 Run from `mdb` with PyArrow and psycopg 3. This example reads at most 50,000 rows from one file. Use a fresh destination name for a new run. Add `--dry-run` to validate and encode without connecting. The Windows launcher applies a memory cap before loading Python dependencies.
 
 ```powershell
@@ -24,7 +26,15 @@ python -u scripts/limited.py 384 test_influx_datafusion.py --database scada --ta
 
 [import_parquet.py](scripts/import_parquet.py) creates a native table in an existing database, with a UTC time column, zero or more text tags and one or more typed fields. Repeat `--tag` and `--field` as needed. Integer time requires `--epoch` with s, ms, us or ns. Optional `--duplicate-tag seq` numbers rows sharing a time and tag tuple from 1. Without it duplicate keys are rejected. `--preserve-nonfinite` stores nonfinite labels in companion text columns and numeric NULLs. The sample uses tags `tag` and `seq`, with `type` as a field. The original `readings` keeps its existing schema.
 
-Each batch is committed independently to the local admin endpoint. The default batch size is 50,000 rows. Use time-ordered input. The loader carries the final timestamp into the next batch before assigning duplicate numbers. A timestamp with more rows than the batch limit requires a larger batch. The client rejects overlapping ranges and payloads over 7 MiB. Earlier commits survive a later error. Use `--resume` only with the intended existing table and identical batch boundaries. The server recognizes identical retries by content hash. The default create-only mode refuses an existing table.
+Each batch is committed independently to the local admin endpoint. The default batch size is 50,000 rows. Use time-ordered input. The loader carries the final timestamp into the next batch before assigning duplicate numbers. A timestamp with more rows than the batch limit requires a larger batch. The client rejects overlapping ranges and splits payloads over 7 MiB between timestamps. Earlier commits survive a later error. Use `--resume` only with the intended existing table and identical batch boundaries. The server recognizes identical retries by content hash. The default create-only mode refuses an existing table.
+
+For the original layout use `type` as a tag and number repeats per time, tag and type. This example creates a separate test table with the original key shape. It leaves `readings` unchanged.
+
+```powershell
+python scripts/limited.py 512 import_parquet.py T:\export\data\2026_12_24.parquet --database scada --table readings_occurrence_test --time ts --tag tag --tag type --duplicate-tag occurrence --field ms --field value --preserve-nonfinite --limit 50000
+```
+
+For an existing table add `--resume`. The catalog determines column roles. Supply all required source fields and map any aliases, including precomputed sentinels or source filenames. If the original timestamp is also a destination field named `ts`, the loader can use the same source for that field and the TIME column. The examples create `value_nonfinite` as the companion text field. For a differently named sentinel, prepare the numeric NULL and text label in the source and use `--map` for the label.
 
 ```sql
 SELECT tag, count("value"), avg("value") FROM readings_sample GROUP BY tag ORDER BY tag;

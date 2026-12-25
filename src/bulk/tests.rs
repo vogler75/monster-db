@@ -4,6 +4,74 @@ use crate::{schema::Role, value::Kind};
 use datafusion::arrow::array::Float64Array;
 use parquet::arrow::ArrowWriter;
 
+#[test]
+fn generated_fields_are_verified_without_rewriting_history() {
+    let mut field = Column::new("observed", Kind::I64, Role::Field);
+    field.generated = Some(crate::schema::Projection {
+        source: 0,
+        path: "$.v".into(),
+        error_on_empty: false,
+        error_on_error: true,
+    });
+    let schema = Schema::new(
+        "samples",
+        true,
+        vec![
+            Column::new("doc", Kind::Jsonb, Role::Field),
+            field,
+            Column::new("received", Kind::Time, Role::Field),
+            Column::new("at", Kind::Time, Role::Time),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let encode = |doc: &str, observed: Option<i64>| {
+        let fields = Arc::new(arrow_schema::Schema::new(
+            schema
+                .columns
+                .iter()
+                .map(|c| columnar::arrow_field(c, false))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![None, Some(doc)])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    None, observed,
+                ])),
+                Arc::new(TimestampNanosecondArray::from(vec![-100, 800]).with_timezone("UTC")),
+                Arc::new(TimestampNanosecondArray::from(vec![4, 2]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes, fields, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(bytes)
+    };
+    let good = encode(r#"{"v":7}"#, Some(7));
+    let upload = validate(&schema, good.clone()).unwrap();
+    assert_eq!(upload.data, good);
+    assert_eq!((upload.meta.start, upload.meta.end), (2, 4));
+    validate(&schema, encode("{}", None)).unwrap();
+    for (doc, value, column) in [
+        ("{}", Some(1), "observed"),
+        (r#"{"v":7}"#, None, "observed"),
+        (r#"{"v":7}"#, Some(8), "observed"),
+        (r#"{ "v":7 }"#, Some(7), "doc"),
+        ("{", None, "doc"),
+    ] {
+        let err = validate(&schema, encode(doc, value)).unwrap_err();
+        assert!(
+            err.message.contains("row 2") && err.message.contains(column),
+            "{}",
+            err.message
+        );
+    }
+}
+
 #[tokio::test]
 async fn arbitrary_column_order_and_nullable_tags() {
     let dir = tempfile::tempdir().unwrap();

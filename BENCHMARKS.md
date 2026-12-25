@@ -75,6 +75,18 @@ The directory stores actual tag combinations and their membership in each immuta
 
 Each node builds its own checksummed cache in the background. Matching segment hashes allow reuse after restart and incremental extension on append. The cache is disposable. Missing or corrupt files trigger reconstruction. The reader falls back to scans while building or if the estimated directory exceeds its 32 MiB budget.
 
+## Native Parquet import
+
+The [bulk import test](scripts/test_bulk_server.py) sent the same three 50,000-row files per fixture to two standalone Windows release builds on loopback. Each run verified 150,000 rows, their sum and the segment hashes. The new server also reopened each old data directory and accepted an identical retry with zero affected rows.
+
+| Synthetic fixture | Before rows/s | After rows/s | Before peak MiB | After peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Tagless | 769,104 | 757,808 | 37.1 | 25.1 |
+| SCADA with occurrence | 563,068 | 520,483 | 26.9 | 26.8 |
+| SCADA with seq | 510,794 | 549,139 | 26.6 | 26.7 |
+
+These are single runs. Rates include HTTP, validation and commit, excluding client encoding. Peak memory is the server process peak working set through the final receipt. The original SCADA fixture was about 8% slower in this sample. Repeat on the deployment hardware before tuning. Server batch and duplicate detection limits remain unchanged. See [reproduction instructions](BULK_IMPORT.md#verification).
+
 ## Three-node synthetic tests
 
 Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](tests/evidence/bench-series.json) includes the exact executable hash and query text.
