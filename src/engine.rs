@@ -1,5 +1,6 @@
 //! Deterministic state machine shared by SQL, Line Protocol and management.
-//! No wall clock, parsing of SQL, file I/O or generated expressions during apply.
+//! Commands never consult a clock or parse SQL during apply. Active-active
+//! patches can read pinned pages and recompute projections after merging.
 use crate::{
     error::{Error, Result},
     schema::{Key, Schema, View, validate_name},
@@ -19,6 +20,8 @@ pub const MAX_MUTATIONS: usize = 100_000;
 
 #[derive(Debug, Clone)]
 pub struct Database {
+    /// Persistent-map root of the same snapshot used for SQL system views.
+    pub(crate) observation_fields: OrdMap<crate::active::Cell, Arc<crate::active::Field>>,
     pub name: String,
     pub revision: u64,
     pub tables: BTreeMap<String, Table>,
@@ -38,6 +41,7 @@ impl Database {
 
     fn new(name: &str) -> Self {
         Self {
+            observation_fields: Default::default(),
             name: name.into(),
             revision: 1,
             tables: BTreeMap::new(),
@@ -118,6 +122,8 @@ pub struct Applied {
     pub resource: Option<String>,
     pub revision: Option<u64>,
     pub affected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<crate::active::BatchId>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {
@@ -176,6 +182,10 @@ pub enum Change {
     Bulk(crate::bulk::Import),
     /// Remove the database of the command with all tables and measurements.
     DropDatabase,
+    /// Typed fields prior to any default filling. Never executed outside a journal batch.
+    Observe(crate::active::Observations),
+    Resolve(Box<crate::active::Resolution>),
+    Journal(Box<crate::active::Action>),
 }
 impl Change {
     pub fn write(schema: &Schema, rows: Vec<Mutation>) -> Self {
@@ -230,6 +240,10 @@ impl Command {
             if let Change::Write { rows, .. } = c {
                 count += rows.len();
                 size += rows.iter().map(Mutation::bytes).sum::<usize>();
+            } else if let Change::Observe(observations) = c {
+                let (n, bytes) = observations.size();
+                count += n;
+                size += bytes;
             } else if let Change::Bulk(b) = c {
                 size += b.data.len() + 1024;
             } else {
@@ -245,6 +259,7 @@ impl Command {
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    pub dual: Option<crate::active::Journal>,
     pub index: u64,
     pub databases: BTreeMap<String, Database>,
     pub receipts: crate::receipts::Ledger,
@@ -266,6 +281,8 @@ pub struct Image {
     pub settings: BTreeMap<u64, Settings>,
     #[serde(default)]
     pub retry_pages: crate::receipts::Pages,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual: Option<crate::active::Snapshot>,
 }
 impl Image {
     pub fn files(&self) -> impl Iterator<Item = &Segment> {
@@ -281,6 +298,7 @@ impl Image {
                     .flat_map(|t| t.runs.iter().map(|r| &r.segment)),
             )
             .chain(&self.retry_pages.blocks)
+            .chain(self.dual.iter().flat_map(|d| d.files()))
     }
     pub fn load(&self, dir: &Path) -> Result<State> {
         self.load_with(dir, &|_| {})
@@ -293,6 +311,7 @@ impl Image {
     ) -> Result<State> {
         use rayon::prelude::*;
         let mut state = State {
+            dual: self.dual.as_ref().map(|d| d.load(dir)).transpose()?,
             index: self.index,
             receipts: crate::receipts::Ledger::load(
                 dir,
@@ -312,6 +331,9 @@ impl Image {
             .map_err(Error::internal)?;
         for db in &self.databases {
             let mut d = Database::new(&db.name);
+            if let Some(j) = &state.dual {
+                d.observation_fields = j.fields.clone();
+            }
             d.views = db.views.clone();
             d.revision = db.revision;
             d.tables = pool.install(|| {
@@ -383,16 +405,26 @@ impl State {
             return previous;
         }
         let mut next = self.clone();
-        let result = next.execute(cmd);
+        let result = match cmd.changes.as_slice() {
+            [Change::Journal(action)] => next.apply_journal(action),
+            _ if next.dual.is_some() => Err(Error::invalid(
+                "active-active command missing journal envelope",
+            )),
+            _ => next.execute(cmd),
+        };
         if result.is_ok() {
             *self = next
         }
-        if let Some(t) = &cmd.token {
+        // An outbox capacity race made no durable promise to this producer.
+        // Let it retry the same ID as soon as the peer drains the queue.
+        if let Some(t) = &cmd.token
+            && !(self.dual.is_some() && result.as_ref().is_err_and(|e| e.code == "53300"))
+        {
             self.receipts.record(t, index, result.clone());
         }
         result
     }
-    fn execute(&mut self, cmd: &Command) -> Result<Applied> {
+    pub(crate) fn execute(&mut self, cmd: &Command) -> Result<Applied> {
         if cmd.base >= self.index {
             return Err(Error::conflict());
         }
@@ -454,6 +486,11 @@ impl State {
                 .get_mut(&cmd.db)
                 .ok_or_else(|| Error::new("3D000", "unknown database"))?;
             match c {
+                Change::Journal(_) | Change::Observe(_) | Change::Resolve(_) => {
+                    return Err(Error::invalid(
+                        "unexpected internal active-active operation",
+                    ));
+                }
                 Change::CreateDatabase
                 | Change::DropDatabase
                 | Change::Configure { .. }
@@ -617,6 +654,7 @@ impl State {
             .flat_map(|db| db.tables.values())
             .flat_map(Table::files)
             .chain(self.receipts.files())
+            .chain(self.dual.iter().flat_map(|d| d.files()))
     }
     pub fn checkpoint(&self, dir: &Path, compact: bool) -> Result<(Self, Image)> {
         self.checkpoint_with_workers(dir, compact, 1)
@@ -651,6 +689,11 @@ impl State {
         persisted.pending_bytes = 0;
         let (receipts, retry_pages) = persisted.receipts.checkpoint(dir)?;
         let image = Image {
+            dual: persisted
+                .dual
+                .as_mut()
+                .map(|d| d.checkpoint(dir))
+                .transpose()?,
             index: self.index,
             receipts,
             retry_pages,
@@ -669,6 +712,9 @@ impl State {
         Ok((persisted, image))
     }
     pub fn adopt(&mut self, persisted: &Self, flushed: u64) {
+        if let (Some(active), Some(saved)) = (&mut self.dual, &persisted.dual) {
+            active.adopt(saved);
+        }
         self.receipts.adopt(&persisted.receipts, persisted.index);
         for (name, db) in &mut self.databases {
             if let Some(old) = persisted.databases.get(name) {

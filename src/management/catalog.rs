@@ -29,7 +29,7 @@ fn col(s: &Schema, i: usize) -> J {
         }))
     })
 }
-fn table(db: &Database, t: &Table) -> J {
+fn table(db: &Database, t: &Table, dual: bool) -> J {
     let s = &t.schema;
     let archived = crate::archive::mounted(db).filter(|a| a.catalog.schema.id == s.id);
     let primary = s
@@ -45,6 +45,18 @@ fn table(db: &Database, t: &Table) -> J {
             "kind":if s.series{"SERIES_TIME"}else{"PRIMARY_KEY"},"columnIds":primary,"state":"READY"}],
         "estimatedRows":t.rows.to_string(),"parquetBytes":t.bytes().to_string(),"partitionCount":t.partitions().to_string(),
     });
+    if dual {
+        let reason = crate::active::owner_only_reason(s);
+        result["sharedWrites"] = json!(reason.is_none());
+        result["ownerOnlyReason"] = json!(reason);
+        result["mergePolicy"] = json!(if !s.series {
+            "LAST_WRITE_WINS"
+        } else if reason.is_some() {
+            "CATALOG_OWNER"
+        } else {
+            "FIELD_UNION"
+        });
+    }
     if let Some(a) = archived {
         result["indexes"] = json!([]);
         result["parquetBytes"] = json!(a.bytes.to_string());
@@ -155,9 +167,8 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                 "maxTime": bounds.map(|b| crate::value::timestamp(b.1))}),
             )
         }
-        "table" => {
-            Ok(find_table(s, id, str_field(args, "id")?).map_or(J::Null, |(d, t)| table(d, t)))
-        }
+        "table" => Ok(find_table(s, id, str_field(args, "id")?)
+            .map_or(J::Null, |(d, t)| table(d, t, s.dual.is_some()))),
         "tables" | "measurements" => {
             let d = database(s, id, str_field(args, "databaseId")?)?;
             let scope = format!("{op}/{}/{}", d.id(), d.revision);
@@ -173,7 +184,7 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                     .chain(crate::archive::mounted(d).map(|a| &a.catalog))
                     .skip(r.start)
                     .take(r.len())
-                    .map(|t| table(d, t))
+                    .map(|t| table(d, t, s.dual.is_some()))
                     .collect::<Vec<_>>()
             } else {
                 d.views

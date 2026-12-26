@@ -14,6 +14,13 @@ For JSON/JSONB, the string "null" represents JSON null, and a null cell represen
 scalar Cell
 
 type Query {
+  "Local deployment state, including both independent writer positions. Null outside active-active."
+  activeActive: ActiveActive
+  activeActiveConflicts(databaseId: ID!, first: Int! = 50, after: ID): [MeasurementConflict!]!
+  activeActiveIncidents(first: Int! = 50, after: ID): [RequestIncident!]!
+  activeActiveResolutions(databaseId: ID!, first: Int! = 50, after: ID): [ConflictResolution!]!
+  "Wait for a local read snapshot to include a batch returned by the writer."
+  activeActiveBatch(token: ID!, waitMs: Int! = 0): Boolean!
   "Null outside pair mode. Return local state even when the partner is unavailable."
   redundancy: Redundancy
   redundancyOperation(requestId: ID!): RedundancyOperation
@@ -56,6 +63,9 @@ type Query {
 }
 
 type Mutation {
+  "Persistently pause or resume inbound and outbound delivery on this node."
+  setActiveActivePaused(paused: Boolean!): ActiveActive!
+  resolveActiveActive(input: ResolveObservation!): ConflictResolution!
   updateRedundancySettings(input: RedundancySettingsInput!): RedundancyOperation!
   switchActive(input: SwitchActiveInput!): RedundancyOperation!
   promotePassive(input: PromotePassiveInput!): RedundancyOperation!
@@ -88,10 +98,98 @@ type Mutation {
 }
 
 type Subscription {
+  activeActiveChanged: ActiveActive!
   redundancyChanged: Redundancy!
 
   clusterChanged: Cluster!
   queryChanged(id: ID!): QueryJob!
+}
+
+type OriginPosition {
+  sequence: UInt64!
+  digest: String!
+  bytes: UInt64!
+}
+
+"""Positions are ordered by origin 1, 2. A position advances only after durable application."""
+type ActiveActive {
+  nodeId: ID!
+  peerId: ID!
+  catalogOwnerId: ID!
+  state: String!
+  connected: Boolean!
+  paused: Boolean!
+  enrolled: Boolean!
+  acceptingWrites: Boolean!
+  "Tables that accept writes on both nodes, discovered in the default database."
+  sharedTables: [String!]!
+  databaseId: ID
+  requireTwoCopies: Boolean!
+  ackTimeoutMs: Int!
+  queueLimitBytes: UInt64!
+  reserveBytes: UInt64!
+  freeBytes: UInt64
+  lastContact: Instant
+  lastError: String
+  lastWriteCopies: Int
+  positions: [OriginPosition!]!
+  peerPositions: [OriginPosition!]
+  acknowledged: UInt64!
+  queuedBytes: UInt64!
+  queuedBatches: UInt64!
+  oldestQueuedAt: Instant
+  conflictCount: UInt64!
+  "Ordinary rows ignored here on replay because a newer value or delete had already won."
+  olderSqlRowsSkipped: UInt64!
+  requestIncidents: UInt64!
+  verifiedPositions: [OriginPosition!]
+  verifiedDigest: String
+  sentBytes: UInt64!
+  receivedBytes: UInt64!
+  sendBytesPerSecond: Float!
+  applyBytesPerSecond: Float!
+  drainBytesPerSecond: Float!
+}
+
+type RequestIncident {
+  id: ID!
+  producer: String!
+  requestId: ID!
+  versions: [RequestVersion!]!
+}
+type RequestVersion {
+  writer: ID!
+  sequence: UInt64!
+  fingerprint: String!
+}
+type MeasurementConflict {
+  "Identifies the point, field, revision and complete ordered candidate set."
+  id: ID!
+  table: String!
+  time: Instant!
+  tags: [ObservationTag!]!
+  field: String!
+  revision: UInt64!
+  candidates: [Cell]!
+}
+type ObservationTag { name: String! value: String! }
+input ResolveObservation {
+  databaseId: ID!
+  requestId: ID!
+  conflictId: ID!
+  "Zero-based index into the candidates returned for this conflict ID."
+  candidateIndex: Int!
+}
+type ConflictResolution {
+  requestId: ID!
+  conflictId: ID!
+  actor: String!
+  table: String!
+  field: String!
+  time: Instant!
+  revision: UInt64!
+  alternatives: [Cell]!
+  chosen: Cell
 }
 
 enum Permission {
@@ -343,6 +441,11 @@ type Table {
   databaseId: ID!
   name: String!
   kind: TableKind!
+  "Derived from the table schema. Null outside active-active mode."
+  sharedWrites: Boolean
+  ownerOnlyReason: String
+  "LAST_WRITE_WINS by primary key, FIELD_UNION by observation or CATALOG_OWNER for required measurement fields."
+  mergePolicy: String
   revision: UInt64!
   columns: [Column!]!
   primaryKey: [ID!]!

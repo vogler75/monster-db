@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Loopback example. Start EACH fresh writer once with --bootstrap.
+profile: local-active-active
+database: lab
+cluster:
+  cluster_id: example-active-active
+  node_id: 1
+  voters:
+    - 127.0.0.1:24582
+    - 127.0.0.1:24592
+  active_active:
+    catalog_owner: 1
+    require_two_copies: false
+    ack_timeout_ms: 1000
+    max_queue_bytes: 68719476736
+    reserve_bytes: 1073741824
+network:
+  http: 127.0.0.1:24580
+  postgres: 127.0.0.1:24581
+  raft: 127.0.0.1:24582
+  admin: 127.0.0.1:24583
+storage:
+  data_dir: active-writer-1

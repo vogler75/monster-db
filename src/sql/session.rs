@@ -322,7 +322,9 @@ impl Session {
             if !self.write {
                 return Err(Error::forbidden());
             }
-            let (mut output, change) = dml::prepare(db, stmt, bindings, self.tx.is_some()).await?;
+            let policy = state.dual.as_ref().map(|j| &j.policy);
+            let (mut output, change) =
+                dml::prepare(db, stmt, bindings, self.tx.is_some(), policy).await?;
             if let Some(tx) = &mut self.tx {
                 tx.stage(&self.db, change)?
             } else {

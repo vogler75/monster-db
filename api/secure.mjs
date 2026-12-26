@@ -15,7 +15,8 @@ const hash = (v) => createHash("sha256").update(v).digest("hex")
 // explicitly even if the invoking shell normally suppresses these.
 process.env.RUST_LOG = "monsterdb=info,openraft=warn"
 const pair = process.argv.includes("--pair")
-const lab = await Lab.create({ size: pair ? 2 : 3, controls: false })
+const active = process.argv.includes("--active-active")
+const lab = await Lab.create({ size: pair || active ? 2 : 3, controls: false })
 const file = (name) => join(lab.dir, name)
 const openssl = (...args) =>
   promisify(execFile)("openssl", args, { cwd: lab.dir, windowsHide: true, timeout: 30000 })
@@ -99,7 +100,13 @@ async function pki() {
   const peer_fingerprints = {}
   for (const n of lab.nodes) peer_fingerprints[n.id] = await leaf("node" + n.id, "cluster", n.id)
   for (const n of lab.nodes) {
-    n.config.profile = pair ? "secure-pair" : "secure"
+    n.config.profile = active ? "secure-active-active" : pair ? "secure-pair" : "secure"
+    if (active)
+      n.config.active_active = {
+        catalog_owner: 2,
+        ack_timeout_ms: 500,
+        require_two_copies: true,
+      }
     n.config.graphql = { allowed_origins: ["https://console.example.org"] }
     n.config.accounts = accounts
     n.config.tls = {
@@ -193,10 +200,133 @@ try {
       return r.data
     }
   }
-  if (pair) await securePair()
+  if (active) await secureWriters()
+  else if (pair) await securePair()
   else await secureCluster()
 } finally {
   await lab.close(false)
+}
+
+async function secureWriters() {
+  const [a, b] = lab.nodes
+  await Promise.all(lab.nodes.map((n) => n.start(true)))
+  const converged = () =>
+    until(
+      async () => {
+        const list = await Promise.all(lab.nodes.map((n) => n.status()))
+        return list.every((s) => s.activeActive.state === "VERIFIED")
+      },
+      30000,
+      "mutually authenticated writers"
+    )
+  await converged()
+  const observer = await gql(
+    a,
+    "observer",
+    "{activeActive{state databaseId sharedTables} cluster{nodes{id ready}}}"
+  )
+  for (const name of ["reader", "observer"]) {
+    assert((await gql(a, name, "{activeActiveIncidents{requestId}}")).errors)
+  }
+  assert.deepEqual(observer.data.activeActive, { state: "VERIFIED", databaseId: null, sharedTables: [] })
+  assert.deepEqual(
+    observer.data.cluster.nodes.map((x) => x.ready),
+    [true, true]
+  )
+  const pause = "mutation Pause($paused:Boolean!){setActiveActivePaused(paused:$paused){paused}}"
+  for (const user of ["observer", "reader", "tenant", "ingest"]) {
+    assert((await gql(a, user, pause, { paused: true })).errors)
+  }
+  const owner = await connect(b, "root")
+  const config =
+    "query Setup($target:ConfigTarget!){settings(target:$target){revision entries{key configuredValue}}}"
+  const target = { scope: "NODE", nodeId: "1" }
+  const original = (await gql(b, "root", config, { target })).data.settings
+  const draft = {
+    target,
+    expectedRevision: original.revision,
+    changes: [{ key: "COMPACTION_WORKERS", value: "2" }],
+  }
+  const validate = "query Check($draft:SettingsDraft!){validateSettings(input:$draft){valid}}"
+  assert.equal((await gql(a, "root", validate, { draft })).data.validateSettings.valid, false)
+  assert.equal((await gql(b, "root", validate, { draft })).data.validateSettings.valid, true)
+  const save = "mutation Save($input:ApplySettings!){applySettings(input:$input){state}}"
+  assert.equal(
+    (await gql(b, "root", save, { input: { requestId: "writer-1-settings", draft } })).data.applySettings
+      .state,
+    "APPLIED"
+  )
+  const updated = (await gql(a, "root", config, { target })).data.settings
+  assert.equal(updated.entries.find((e) => e.key === "COMPACTION_WORKERS").configuredValue, "2")
+  assert((await gql(a, "root", config, { target: { scope: "NODE", nodeId: "3" } })).errors)
+  await owner.query("CREATE TABLE equipment(id INT PRIMARY KEY, value INT NOT NULL)")
+  const reader = await connect(a, "reader")
+  const writer = await connect(a, "ingest")
+  await assert.rejects(reader.query("INSERT INTO equipment VALUES(1,1)"), { code: "42501" })
+  await writer.query("INSERT INTO equipment VALUES(1,1)")
+  assert.equal((await owner.query("SELECT value FROM equipment")).rows[0].value, 1)
+  await owner.query(
+    "CREATE TIMESERIES TABLE power(time TIMESTAMPTZ NOT NULL,unit TEXT,watts DOUBLE PRECISION) TIME time TAGS(unit)"
+  )
+  const query = 'query A {activeActiveConflicts(databaseId:"db-lab"){id field candidates}}'
+  assert((await gql(a, "observer", query)).errors)
+  assert((await gql(a, "root", pause, { paused: true })).data.setActiveActivePaused.paused)
+  await assert.rejects(
+    writer.query("UPDATE equipment SET value=2 WHERE id=1"),
+    /locally committed.*second copy unconfirmed/
+  )
+  assert.equal((await reader.query("SELECT value FROM equipment")).rows[0].value, 2)
+  assert.equal((await owner.query("SELECT value FROM equipment")).rows[0].value, 1)
+  const requestId = "strict-graph-sql"
+  const stmt = { requestId, databaseId: "db-lab", statement: "INSERT INTO equipment VALUES(2,7)" }
+  const mutate = "mutation Write($input:ExecuteStatement!){executeStatement(input:$input){state}}"
+  const check = "query Poll($requestId:ID!){operation(requestId:$requestId){state}}"
+  const poll = async (n) => (await gql(n, "ingest", check, { requestId })).data.operation?.state
+  assert.equal((await gql(a, "ingest", mutate, { input: stmt })).data.executeStatement.state, "PENDING")
+  assert.equal(await poll(a), "PENDING")
+  assert.equal(await poll(b), undefined)
+  const write = (node, user, key, value) =>
+    http(node, "/write?db=lab&precision=s", {
+      method: "POST",
+      user,
+      port: "http",
+      headers: { "Content-Type": "text/plain", "Idempotency-Key": key },
+      body: "power,unit=H1 watts=" + value + ".0 1735689600",
+    })
+  assert.equal((await write(a, "reader", "read", 10)).status, 403)
+  for (const r of await Promise.all([write(a, "ingest", "left", 10), write(b, "ingest", "right", 20)])) {
+    assert.equal(r.status, 503, JSON.stringify(r))
+    assert.match(r.data.error, /locally committed.*second copy unconfirmed/)
+  }
+  assert.equal((await write(a, "ingest", "left", 10)).status, 503)
+  assert.equal((await gql(a, "root", pause, { paused: false })).data.setActiveActivePaused.paused, false)
+  await converged()
+  assert.equal((await write(a, "ingest", "left", 10)).status, 204)
+  assert.equal(await poll(a), "APPLIED")
+  assert.equal(await poll(b), "APPLIED")
+  assert.equal((await gql(a, "ingest", mutate, { input: stmt })).data.executeStatement.state, "APPLIED")
+  assert.deepEqual((await owner.query("SELECT value FROM equipment ORDER BY id")).rows, [
+    { value: 2 },
+    { value: 7 },
+  ])
+  const [row] = (await gql(b, "reader", query)).data.activeActiveConflicts
+  assert.deepEqual(row.candidates, [10, 20])
+  const mutation =
+    'mutation Correct($id:ID!){ resolveActiveActive(input:{databaseId:"db-lab",requestId:"choose",conflictId:$id,candidateIndex:1}){chosen} }'
+  assert((await gql(b, "ingest", mutation, { id: row.id })).errors)
+  assert.equal((await gql(b, "root", mutation, { id: row.id })).data.resolveActiveActive.chosen, 20)
+  await converged()
+  assert.equal((await http(b, "/cluster/status", { user: null })).status, 401)
+  const response = await http(b, "/internal/append", {
+    port: "raft",
+    peer: 1,
+    method: "POST",
+    headers: { "x-monster-target": "2", "x-monster-source": "1", "x-monster-cluster": a.config.cluster_id },
+  })
+  assert.equal(response.status, 409)
+  console.info(
+    "PASS secure-active-active, second catalog owner, mTLS, database grants, strict timeouts and retry confirmation"
+  )
 }
 
 async function securePair() {

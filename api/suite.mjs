@@ -4,17 +4,38 @@ import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { resolve } from "node:path"
 const here = fileURLToPath(new URL(".", import.meta.url))
-const server = ["live", "data", "recovery", "membership", "backup", "secure", "consistency", "receipts"]
+const dual = ["active-active --small", "secure --active-active"]
+const server = [
+  "live",
+  "data",
+  "recovery",
+  "membership",
+  "backup",
+  "secure",
+  "consistency",
+  "receipts",
+  ...dual,
+  "active-faults",
+]
 const reference = ["reference", "documents", "parquet", "gateway"]
 const bench = ["bench-series", "bench-json", "bench-ledger"]
-const production = ["release", "backup", "secure", "clients", "ui", ...reference]
+const production = [
+  "release",
+  "backup",
+  "secure",
+  "clients",
+  "ui",
+  "active-ui",
+  "secure --active-active",
+  ...reference,
+]
 const suites = {
   server,
   reference,
   bench,
   quick: bench,
   production,
-  all: [...server, "clients", "ui", ...reference],
+  all: [...server, "clients", "ui", "active-ui", ...reference],
 }
 const name = process.argv[2]
 if (!Object.hasOwn(suites, name)) throw Error("Choose " + Object.keys(suites).join(", "))
@@ -29,7 +50,8 @@ const results = []
 for (const task of tasks) {
   const start = Date.now()
   console.info("\nRunning", task)
-  const args = [task + ".mjs", ...(name === "quick" ? ["--quick"] : [])]
+  const [file, ...flags] = task.split(" ")
+  const args = [file + ".mjs", ...flags, ...(name === "quick" ? ["--quick"] : [])]
   const { status, signal, error } = spawnSync(process.execPath, args, {
     env,
     cwd: here,

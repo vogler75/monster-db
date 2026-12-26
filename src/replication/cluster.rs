@@ -23,6 +23,7 @@ const WRITE_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Replica {
+    pub dual: Option<Arc<super::dual::Coordinator>>,
     pub pair: Option<Arc<super::pair::Pair>>,
     pub monitor: Arc<crate::management::Monitor>,
     pub(crate) proposals: Arc<tokio::sync::RwLock<()>>,
@@ -61,7 +62,7 @@ impl Replica {
         bootstrap: bool,
     ) -> anyhow::Result<Self> {
         config.validate()?;
-        if bootstrap && config.node_id != 1 {
+        if bootstrap && config.node_id != 1 && !config.dual() {
             anyhow::bail!("only node 1 may bootstrap a new cluster")
         }
         tracing::info!(
@@ -108,6 +109,9 @@ impl Replica {
                 anyhow::bail!("refusing to bootstrap initialized storage")
             }
             let mut initial = config.initial()?;
+            if config.dual() {
+                initial.retain(|id, _| *id == config.node_id);
+            }
             if config.pair() {
                 initial.remove(&2);
             }
@@ -122,7 +126,13 @@ impl Replica {
         } else {
             None
         };
+        let dual = if config.dual() {
+            Some(Arc::new(super::dual::Coordinator::open(&store.disk)?))
+        } else {
+            None
+        };
         Ok(Self {
+            dual,
             pair,
             monitor: Default::default(),
             proposals: Default::default(),
@@ -162,7 +172,7 @@ impl Replica {
             && (self.config.pair()
                 || (m.current_leader.is_some()
                     && voters.contains(&self.config.node_id)
-                    && !isolated))
+                    && (!isolated || self.config.dual())))
             && m.last_applied.is_some()
             && applied >= commit;
         let s = &self.store;
@@ -187,7 +197,7 @@ impl Replica {
     }
     pub fn leader(&self) -> Result<u64> {
         let m = self.metrics();
-        if self.net.isolated.load(Ordering::Acquire)
+        if self.net.isolated.load(Ordering::Acquire) && !self.config.dual()
             || m.running_state.is_err()
             || self.store.disk.fault.get().is_some()
         {
@@ -201,6 +211,7 @@ impl Replica {
             return Err(Error::unavailable("node is not an active voter"));
         }
         if !self.config.pair()
+            && !self.config.dual()
             && !self.config.single()
             && (m.committed_membership_config.voter_ids().count() < 2
                 || m.membership_config.voter_ids().count() < 2)
@@ -227,6 +238,15 @@ impl Replica {
     pub async fn submit(&self, command: Command) -> Result<Applied> {
         let _proposal = self.proposals.read().await;
         self.allow_write()?;
+        if self.dual.is_some() {
+            let cmd = self.prepare_publish(command)?;
+            let applied = self.local_commit(cmd).await?;
+            drop(_proposal);
+            return self.wait_delivery(applied).await;
+        }
+        self.local_commit(command).await
+    }
+    pub(super) async fn local_commit(&self, command: Command) -> Result<Applied> {
         if self.leader()? != self.config.node_id {
             return Err(Error::unavailable("leadership changed"));
         }
@@ -246,7 +266,15 @@ impl Replica {
             .writes
             .try_acquire()
             .map_err(|_| Error::new("53300", "write queue is full"))?;
-        let size = command.check_size()?;
+        let size = if let [Change::Journal(action)] = command.changes.as_slice() {
+            match action.as_ref() {
+                crate::active::Action::Publish { payload, .. } => payload.len(),
+                crate::active::Action::Receive(f) => f.payload.len(),
+                crate::active::Action::Acknowledge(_) => 0,
+            }
+        } else {
+            command.check_size()?
+        };
         if self.store.state.load().pending_bytes + size as u64 > 256 << 20 {
             let _ = self.raft.trigger().snapshot().await;
             return Err(Error::new("53300", "checkpoint required, retry later"));

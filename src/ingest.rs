@@ -196,6 +196,16 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
             .map_err(|_| Error::invalid(format!("invalid Line Protocol at point {}", n + 1)))?;
         let name = line.series.measurement.as_str();
         let original = database.tables.get(name);
+        if state.dual.is_some() {
+            let t = original.ok_or_else(|| {
+                Error::invalid("create the time-series table on the catalog owner before ingesting")
+            })?;
+            if crate::active::shared_measurement(&t.schema) && line.timestamp.is_none() {
+                return Err(Error::invalid(
+                    "shared measurements require an explicit timestamp",
+                ));
+            }
+        }
         if database.views.get(name).is_some_and(|v| v.read_only)
             || original.is_some_and(|t| !t.schema.series)
         {
@@ -248,6 +258,11 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
         let schema = if let Some(t) = packet.original {
             let mut s = (*t.schema).clone();
             if s.columns.len() != packet.columns.len() {
+                if state.dual.is_some() {
+                    return Err(Error::invalid(
+                        "automatic column creation is disabled in active-active mode",
+                    ));
+                }
                 let expected = Some(s.revision);
                 s.columns = packet.columns;
                 s.revision += 1;
@@ -270,6 +285,10 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
             ddl = true;
             s
         };
+        if state.dual.is_some() && crate::active::shared_measurement(&schema) {
+            changes.push(crate::active::observations(&schema, packet.points)?);
+            continue;
+        }
         let rows = merge_batch(packet.original, &schema, packet.points)?;
         bytes += rows.iter().map(Mutation::bytes).sum::<usize>();
         if bytes > MAX_COMMAND {

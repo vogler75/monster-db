@@ -1100,7 +1100,8 @@ impl VisitorMut for Rewrite<'_> {
         if n.0.len() == 2
             && let Some(s) = n.0[0].as_ident().map(syntax::ident)
             && (matches!(s.as_str(), "pg_catalog" | "information_schema")
-                || (s == "monsterdb" && name == "segments"))
+                || (s == "monsterdb"
+                    && matches!(name.as_str(), "segments" | "measurement_conflicts")))
         {
             self.relations.insert((s, name));
         }
@@ -1164,6 +1165,39 @@ fn projection_names(stmt: &mut Statement) -> BTreeMap<String, String> {
         }
     }
     names
+}
+
+fn conflicts(db: &Database) -> Result<Arc<MemTable>> {
+    let mut rows = Vec::new();
+    for (cell, field) in &db.observation_fields {
+        if cell.database != db.name || !field.disputed() {
+            continue;
+        }
+        let t = db.table(&cell.table)?;
+        let col = &t.schema.columns[cell.column];
+        let time = crate::schema::unsigned_time(&cell.key.bytes)
+            .ok_or_else(|| Error::internal("invalid conflict key"))?;
+        let candidates = field
+            .candidates
+            .iter()
+            .map(|v| v.cell(col.kind))
+            .collect::<Vec<_>>();
+        let tags = cell.tags(t)?;
+        rows.push(vec![
+            Value::Text(field.fingerprint(cell)?),
+            Value::Text(cell.table.clone()),
+            Value::Time(time),
+            Value::Text(serde_json::to_string(&tags).map_err(Error::internal)?),
+            Value::Text(col.name.clone()),
+            Value::Int(field.revision as i64),
+            Value::Text(serde_json::to_string(&candidates).map_err(Error::internal)?),
+        ]);
+    }
+    mem(
+        "conflict_id table_name time:t tags field_name revision:l candidates",
+        rows,
+        false,
+    )
 }
 
 fn segments(db: &Database) -> Result<Arc<MemTable>> {
@@ -1244,9 +1278,12 @@ pub fn register(
             .entry(schema)
             .or_insert_with(|| Arc::new(MemorySchemaProvider::new()));
         if system {
-            schema
-                .register_table(name, segments(original)?)
-                .map_err(df_error)?;
+            let table = if name == "measurement_conflicts" {
+                conflicts(original)?
+            } else {
+                segments(original)?
+            };
+            schema.register_table(name, table).map_err(df_error)?;
         } else if let Some(table) = catalog.table(&name)? {
             schema.register_table(name, table).map_err(df_error)?;
         }

@@ -89,6 +89,13 @@ pub async fn export(State(app): State<App>, headers: HeaderMap) -> Result<Respon
         .filter(|s| s.state.index >= at)
         .ok_or_else(|| Error::unavailable("no durable checkpoint at read index"))?;
     let mut image = snapshot.manifest.image.clone();
+    if let Some(d) = &n.dual {
+        image
+            .dual
+            .as_mut()
+            .ok_or_else(|| Error::internal("writer metadata missing"))?
+            .for_export(&d.verified_cut()?)?;
+    }
     // Request IDs belong to the old cluster and must not suppress a new client.
     image.receipts.clear();
     image.retry_pages = Default::default();
@@ -185,7 +192,10 @@ pub fn verify(archive: &Path) -> anyhow::Result<()> {
 }
 pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
     config.validate()?;
-    ensure!(config.node_id == 1, "restore on node 1 of a fresh cluster");
+    ensure!(
+        config.node_id == 1 || config.dual(),
+        "restore on node 1 of a fresh cluster"
+    );
     let target = config.data_dir.clone();
     ensure!(
         !target.try_exists()?,
@@ -215,7 +225,25 @@ pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
     {
         let disk = Disk::open(&staged)?;
         extract(&h, &mut src, &disk.tables())?;
-        let nodes = config.initial()?;
+        let mut nodes = config.initial()?;
+        let mut image = h.image;
+        if let Some(policy) = &disk.active {
+            // The archive image includes every catalog ID, seal and segment digest.
+            // Both restored writers start at the same origin-independent cut.
+            let seed = storage::hex(&encode(&image)?[..32]);
+            let mut j = if let Some(previous) = image.dual.take() {
+                previous.seed(policy.clone(), seed)?
+            } else {
+                crate::active::Journal::new(policy.clone(), seed)
+            };
+            image.dual = Some(j.checkpoint(&disk.tables())?);
+            nodes.retain(|id, _| *id == config.node_id);
+        } else if let Some(history) = image.dual.take() {
+            ensure!(
+                history.resolved(),
+                "resolve active-active conflicts before restoring into another mode"
+            );
+        }
         let voters = if config.pair() {
             std::collections::BTreeSet::from([1])
         } else {
@@ -227,9 +255,9 @@ pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
         let id = LogId::new(
             openraft::alias::CommittedLeaderIdOf::<Types> {
                 term: 0,
-                node_id: 1,
+                node_id: config.node_id,
             },
-            h.image.index,
+            image.index,
         );
         let meta = Meta {
             last_log_id: Some(id),
@@ -240,7 +268,7 @@ pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
             id: uuid::Uuid::new_v4().simple().to_string(),
             cluster: config.cluster_id.clone(),
             meta,
-            image: h.image,
+            image,
         };
         m.check(&disk)?;
         if config.pair() {

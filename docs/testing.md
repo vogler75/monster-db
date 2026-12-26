@@ -12,6 +12,8 @@ Verify that external clients see the same results while data moves from memory i
 
 ## Run the suites
 
+The [active-active acceptance matrix](../plans/active-active.md#reproducible-tests) covers independent writers, outage replay and live reconciliation. The local server suite uses temporary data. The separate full SCADA trial is opt-in.
+
 Start in `mdb`. Use an up-to-date Rust toolchain, Node.js 24 and npm. On Windows the MSVC Rust toolchain, Visual Studio C++ Build Tools, CMake and NASM support the native dependencies. The release executable serves the web console without Node.js. Install OpenSSL 3 on the test machine for the disposable TLS certificates. No customer data or existing server is required.
 
 ```powershell

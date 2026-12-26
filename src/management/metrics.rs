@@ -81,7 +81,7 @@ fn process_sample(system: &mut System) -> Option<ProcessSample> {
         when: Instant::now(),
     })
 }
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let absolute = std::path::absolute(dir).ok()?;
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
@@ -225,7 +225,7 @@ pub fn local(n: &Replica, id: &Identity) -> J {
     })
 }
 pub fn members(n: &Replica) -> Vec<u64> {
-    if n.config.pair() {
+    if n.config.pair() || n.config.dual() {
         return vec![1, 2];
     }
     let members = n
@@ -278,7 +278,7 @@ pub async fn cluster(n: &Replica, id: &Identity) -> Result<J> {
     };
     Ok(json!({
         "id":s.cluster_id,"observedAt":timestamp(value::now()),"leaderId":s.leader_id.filter(|_|current).map(|id|id.to_string()),
-        "term":latest.term.to_string(),"quorum":quorum,"requiredDurableCopies":if n.config.single() || n.pair.as_ref().is_some_and(|p|p.single_copy(s.node_id)){1}else{(s.voters.len()/2+1).max(2)},"nodes":nodes
+        "term":latest.term.to_string(),"quorum":quorum,"requiredDurableCopies":if n.config.single() || n.config.active_active.as_ref().is_some_and(|p| !p.require_two_copies) || n.pair.as_ref().is_some_and(|p|p.single_copy(s.node_id)){1}else{(s.voters.len()/2+1).max(2)},"nodes":nodes
     }))
 }
 pub fn local_history(n: &Replica, args: &J) -> Result<J> {

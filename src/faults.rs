@@ -14,6 +14,8 @@ pub const PAIR_FENCE: u8 = 8;
 pub const PAIR_SETTLED: u8 = 9;
 pub const PAIR_PROMOTE: u8 = 10;
 pub const PAIR_ARCHIVE: u8 = 11;
+pub const ACTIVE_RECEIVE: u8 = 12;
+pub const ACTIVE_RESERVE: u8 = 13;
 pub fn arm(action: &str) -> bool {
     let code = match action {
         "crash-before-footer" => FOOTER,
@@ -27,6 +29,8 @@ pub fn arm(action: &str) -> bool {
         "crash-pair-settled" => PAIR_SETTLED,
         "crash-pair-promote" => PAIR_PROMOTE,
         "crash-pair-archive" => PAIR_ARCHIVE,
+        "crash-active-receive" => ACTIVE_RECEIVE,
+        "crash-active-reserve" => ACTIVE_RESERVE,
         "disarm" => 0,
         _ => return false,
     };

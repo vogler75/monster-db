@@ -4,6 +4,8 @@
 
 **Status** — Manual active/passive mode implemented and tested locally. See the [operator guide](../docs/redundancy.md) for current behavior and limitations.
 
+The [active-active mode](../docs/active-active.md) lets both nodes change ordinary rows and write measurements independently during an outage. The [design and acceptance criteria](active-active.md) describe how those histories converge.
+
 **Agreed client behavior** — One writer. All public data interfaces read locally on the passive. Reject writes there, even for administrators. Never proxy, redirect, queue for later delivery or migrate sessions. A client chooses the active endpoint for its next write. See the [local acceptance suite](pair-acceptance.md) and [GraphQL contract](../api/schema.graphql).
 
 ## Starting point

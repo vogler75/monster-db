@@ -10,7 +10,14 @@ fn target(n: &Replica, scope: &J) -> Result<u64> {
         "CLUSTER" if scope["nodeId"].is_null() => Ok(0),
         "NODE" => {
             let id = uint(scope, "nodeId")?;
-            if id == 0 || n.metrics().membership_config.get_node(&id).is_none() {
+            // Each active-active writer has a one-voter Raft membership.
+            // Both configured endpoints are valid administration targets.
+            let known = if n.config.dual() {
+                (1..=2).contains(&id)
+            } else {
+                id != 0 && n.metrics().membership_config.get_node(&id).is_some()
+            };
+            if !known {
                 return Err(Error::invalid("unknown node"));
             }
             Ok(id)
@@ -19,6 +26,17 @@ fn target(n: &Replica, scope: &J) -> Result<u64> {
     }
 }
 pub(super) fn command(n: &Replica, s: &State, draft: &J) -> Result<Command> {
+    if let Some(policy) = &n.config.active_active
+        && policy.catalog_owner != n.config.node_id
+    {
+        return Err(Error::new(
+            "25006",
+            format!(
+                "settings changes require catalog owner {}",
+                policy.catalog_owner
+            ),
+        ));
+    }
     let node = target(n, &draft["target"])?;
     let expected = uint(draft, "expectedRevision")?;
     if s.settings_for(node).revision != expected {

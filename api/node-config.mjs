@@ -12,6 +12,7 @@ export function nodeYaml({
   node_id,
   voters,
   pair,
+  active_active,
   peers,
   http,
   postgres,
@@ -31,7 +32,7 @@ export function nodeYaml({
     {
       profile,
       database,
-      cluster: { cluster_id, node_id, voters, pair, peers: byId(peers) },
+      cluster: { cluster_id, node_id, voters, pair, active_active, peers: byId(peers) },
       network: { http, postgres, raft, admin, bind_address, advertise_address },
       storage,
       security:

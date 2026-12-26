@@ -33,6 +33,8 @@ pub enum Profile {
     SecureStandalone,
     LocalPair,
     SecurePair,
+    LocalActiveActive,
+    SecureActiveActive,
     LocalTest,
     LanReadTest,
     Secure,
@@ -44,13 +46,17 @@ pub struct Cluster {
     /// Optional two-node replication policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pair: Option<PairConfig>,
+    /// Two independent writers for all native time-series tables with nullable fields.
+    /// Required only in active-active profiles. Table membership follows the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_active: Option<ActiveActive>,
     /// Unique deployment identifier. Keep unchanged across restarts.
     #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._-]+$"))]
     cluster_id: String,
     /// One-based node ID. A standalone node always uses 1.
     #[schemars(range(min = 1))]
     node_id: u64,
-    /// Raft addresses ordered by node ID. One standalone endpoint, two pair endpoints or 3–31 voters.
+    /// Peer addresses ordered by node ID. One standalone endpoint, two pair or active-active endpoints or 3–31 voters.
     #[schemars(length(min = 1, max = 31))]
     voters: Vec<SocketAddr>,
     /// Optional complete endpoint overrides, keyed by numeric node ID.
@@ -164,6 +170,7 @@ impl NodeFile {
                 cluster_id: format!("local-{}", uuid::Uuid::new_v4()),
                 node_id: 1,
                 pair: None,
+                active_active: None,
                 voters: vec![p.raft],
                 peers: BTreeMap::new(),
             },
@@ -252,6 +259,7 @@ impl From<NodeFile> for Config {
         } = file;
         let Cluster {
             pair,
+            active_active,
             cluster_id,
             node_id,
             voters,
@@ -287,12 +295,15 @@ impl From<NodeFile> for Config {
                 Profile::SecureStandalone => "secure-standalone",
                 Profile::LocalPair => "local-pair",
                 Profile::SecurePair => "secure-pair",
+                Profile::LocalActiveActive => "local-active-active",
+                Profile::SecureActiveActive => "secure-active-active",
                 Profile::LocalTest => "local-test",
                 Profile::LanReadTest => "lan-read-test",
                 Profile::Secure => "secure",
             }
             .into(),
             pair_timeout: pair.map(|p| p.ack_timeout_ms),
+            active_active,
             database,
             graphql,
             cluster_id,

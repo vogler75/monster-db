@@ -76,7 +76,7 @@ async fn write(
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
     body: Bytes,
-) -> Result<StatusCode> {
+) -> Result<Response> {
     // Set by the listener for remote peers, which must never inherit local admin.
     let id = match remote {
         Some(axum::Extension(id)) => id,
@@ -112,16 +112,18 @@ async fn write(
     };
     let text = std::str::from_utf8(&body)
         .map_err(|_| Error::new("22021", "Line Protocol input is not UTF-8"))?;
-    let _guard = tokio::time::timeout(Duration::from_secs(2), app.ingest_lock.lock())
-        .await
-        .map_err(|_| Error::new("53300", "ingestion is busy"))?;
+    let mut guard = Some(
+        tokio::time::timeout(Duration::from_secs(2), app.ingest_lock.lock())
+            .await
+            .map_err(|_| Error::new("53300", "ingestion is busy"))?,
+    );
     for attempt in 0..3 {
         let current = app.node.read().await?;
         if let Some(t) = &token
             && let Some(old) = current.receipt(t, now)
         {
-            old?;
-            return Ok(StatusCode::NO_CONTENT);
+            drop(guard);
+            return write_response(app.node.wait_delivery(old?).await?);
         }
         let db = db.clone();
         let data = text.to_owned();
@@ -131,17 +133,39 @@ async fn write(
                 .await
                 .map_err(Error::internal)??;
         command.token = token.clone();
+        // Shared patches never inherit values during parsing. The local
+        // sequencer evaluates them atomically, so a remote ACK must not
+        // serialize all collectors behind one network round trip.
+        if matches!(
+            command.changes.first(),
+            Some(crate::engine::Change::Observe(_))
+        ) {
+            guard.take();
+        }
         match app.node.commit(command).await {
             Err(e) if attempt < 2 && token.is_none() && e.code == "40001" => continue,
             result => {
-                result.map_err(Error::public_write_gate)?;
+                let applied = result.map_err(Error::public_write_gate)?;
                 #[cfg(feature = "test-controls")]
                 crate::faults::crash(crate::faults::ACK);
-                return Ok(StatusCode::NO_CONTENT);
+                return write_response(applied);
             }
         }
     }
     Err(Error::conflict())
+}
+fn write_response(applied: crate::engine::Applied) -> Result<Response> {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Some(b) = applied.batch {
+        let token = format!("{}:{}:{}", b.writer, b.sequence, b.digest);
+        response
+            .headers_mut()
+            .insert("x-monsterdb-batch", token.parse().map_err(Error::internal)?);
+        response
+            .headers_mut()
+            .insert("x-monsterdb-copies", u16::from(b.copies).into());
+    }
+    Ok(response)
 }
 pub(crate) async fn series_query<T: Send + 'static>(
     app: &App,
@@ -239,6 +263,9 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoR
     let mut status = serde_json::json!(app.node.status());
     if let Some(p) = &app.node.pair {
         status["redundancy"] = app.node.view_pair(p);
+    }
+    if let Some(d) = &app.node.dual {
+        status["activeActive"] = app.node.dual_status(d);
     }
     Ok(Json(status))
 }
@@ -668,7 +695,7 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     );
     tracing::info!("startup took {:.2} s", begun.elapsed().as_secs_f64());
     if !node.raft.is_initialized().await? {
-        if c.single() {
+        if c.single() || c.dual() {
             tracing::warn!(
                 "data directory {} is not initialized. If this is a new database, stop the server and start it once with --bootstrap",
                 c.data_dir.display()
@@ -716,6 +743,9 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     ));
     if node.pair.is_some() {
         services.spawn(crate::replication::pair::monitor(node.clone()));
+    }
+    if node.dual.is_some() {
+        services.spawn(crate::replication::dual::monitor(node.clone()));
     }
     services.spawn(maintenance(app));
     services.spawn(integrity(node.clone()));

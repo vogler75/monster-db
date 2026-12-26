@@ -57,7 +57,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
@@ -67,13 +67,25 @@ use std::{
 enum Location {
     Pending(Arc<Row>),
     Disk(Arc<Block>, usize),
+    Patched(Arc<PatchedRow>),
     Deleted,
+}
+// A sparse observation over a wide persisted row must not pull the entire
+// document into the pending WAL tail. Pin its base until the next checkpoint,
+// which writes a normal complete row. A second patch replaces the same overlay.
+#[derive(Debug, Clone)]
+struct PatchedRow {
+    file: Arc<Block>,
+    offset: usize,
+    cells: BTreeMap<usize, Value>,
 }
 #[derive(Debug, Clone)]
 struct Entry {
     version: u64,
     location: Location,
 }
+
+type HourProofs = [Arc<OnceLock<[u8; 32]>>; 24];
 
 #[derive(Clone, Debug, Default)]
 struct Partition {
@@ -85,8 +97,23 @@ struct Partition {
     // sortable time. Late arrivals only add a prefix if it is new.
     series: OrdSet<SharedKey>,
     blocks: Vec<Arc<Block>>,
+    // Computed only by active-active verification. Each immutable snapshot
+    // can reuse unaffected UTC hours through writes and local compaction.
+    verified: OnceLock<Box<HourProofs>>,
 }
 impl Partition {
+    fn invalidate_proof(&mut self, ts: Option<i64>) {
+        if let Some(hours) = self.verified.get_mut() {
+            let hour = ts.unwrap_or(0).rem_euclid(DAY) / (60 * MINUTE);
+            let slot = &mut hours[hour as usize];
+            // A verifier may still be populating the older snapshot's slot.
+            if let Some(lock) = Arc::get_mut(slot) {
+                lock.take();
+            } else {
+                *slot = Arc::default();
+            }
+        }
+    }
     fn record_time(&mut self, key: &SharedKey, ts: i64) {
         self.minutes
             .entry(ts.div_euclid(MINUTE))
@@ -247,6 +274,7 @@ fn materialize<'a>(
     type Selection<'b> = (&'b Block, Vec<(usize, usize)>);
     let mut groups: HashMap<&str, Selection<'_>> = HashMap::new();
     let mut out = Vec::with_capacity(items.size_hint().0);
+    let mut patches = vec![];
     for e in items {
         match &e.location {
             Location::Deleted => out.push(vec![]),
@@ -255,12 +283,20 @@ fn materialize<'a>(
                     .map(|&i| row.get(i).cloned().unwrap_or_default())
                     .collect(),
             ),
-            Location::Disk(file, offset) => {
+            Location::Disk(..) | Location::Patched(_) => {
+                let (file, offset) = match &e.location {
+                    Location::Disk(file, offset) => (file, *offset),
+                    Location::Patched(p) => {
+                        patches.push((out.len(), p));
+                        (&p.file, p.offset)
+                    }
+                    _ => unreachable!(),
+                };
                 groups
                     .entry(&file.meta.hash)
                     .or_insert_with(|| (file, vec![]))
                     .1
-                    .push((*offset, out.len()));
+                    .push((offset, out.len()));
                 out.push(vec![]);
             }
         }
@@ -273,10 +309,89 @@ fn materialize<'a>(
             out[dst] = row
         }
     }
+    for (dst, patch) in patches {
+        for (i, col) in cols.iter().enumerate() {
+            if let Some(value) = patch.cells.get(col) {
+                out[dst][i] = value.clone();
+            }
+        }
+    }
     Ok(out)
 }
 
 impl Table {
+    /// Origin-neutral verification of one changed partition. Versions are
+    /// local MVCC positions. Preserve keys and tombstones, omit those positions.
+    pub(crate) fn hash_active(
+        &self,
+        day: i64,
+        hash: &mut sha2::Sha256,
+        sql: &crate::active::SqlHistory,
+    ) -> Result<()> {
+        use sha2::Digest;
+        let Some(p) = self.parts.get(&day) else {
+            return Ok(());
+        };
+        // A stamp can retire when the other writer advances, independent
+        // of any row mutation. Keep it outside the cached value digest.
+        if !self.schema.series && !sql.is_empty() {
+            for (key, entry) in &p.index {
+                if let Some(stamp) = sql.stamp(entry.version) {
+                    hash.update(rmp_serde::to_vec(&(key, stamp)).map_err(Error::internal)?);
+                }
+            }
+        }
+        let hours = p.verified.get_or_init(Box::default);
+        for (h, slot) in hours
+            .iter()
+            .enumerate()
+            .take(if self.schema.series { 24 } else { 1 })
+        {
+            if slot.get().is_none() {
+                let digest = if self.schema.series {
+                    // Minute index includes tombstones. Minute, then key is a
+                    // stable order independent of physical segment boundaries.
+                    let start = day * 1440 + h as i64 * 60;
+                    let keys = p
+                        .minutes
+                        .range(start..start + 60)
+                        .flat_map(|(_, m)| m.iter());
+                    self.hash_range(keys.map(|k| (k, &p.index[k])))?
+                } else {
+                    self.hash_range(p.index.iter())?
+                };
+                let _ = slot.set(digest);
+            }
+            hash.update(slot.get().unwrap());
+        }
+        Ok(())
+    }
+    fn hash_range<'a>(
+        &self,
+        mut iter: impl Iterator<Item = (&'a SharedKey, &'a Entry)>,
+    ) -> Result<[u8; 32]> {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        let cols = self.columns();
+        loop {
+            let chunk = iter
+                .by_ref()
+                .take(self.batch_size(&cols))
+                .collect::<Vec<_>>();
+            if chunk.is_empty() {
+                break;
+            }
+            let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
+            for ((key, e), row) in chunk.into_iter().zip(rows) {
+                hash.update(
+                    rmp_serde::to_vec(&(key, matches!(e.location, Location::Deleted), row))
+                        .map_err(Error::internal)?,
+                );
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
     pub fn hash_into(&self, hash: &mut sha2::Sha256) -> Result<()> {
         use sha2::Digest;
         hash.update(rmp_serde::to_vec(&(&self.schema, self.last_write)).map_err(Error::internal)?);
@@ -405,6 +520,24 @@ impl Table {
         Ok(())
     }
     pub fn put(&mut self, k: &Key, row: Option<Arc<Row>>, version: u64) {
+        self.put_inner(k, row, version, None)
+    }
+    pub(crate) fn put_observation(
+        &mut self,
+        k: &Key,
+        row: Arc<Row>,
+        version: u64,
+        fields: &[usize],
+    ) {
+        self.put_inner(k, Some(row), version, Some(fields))
+    }
+    fn put_inner(
+        &mut self,
+        k: &Key,
+        row: Option<Arc<Row>>,
+        version: u64,
+        fields: Option<&[usize]>,
+    ) {
         if self.widths.len() < self.schema.columns.len() {
             Arc::make_mut(&mut self.widths).resize(self.schema.columns.len(), 0);
         }
@@ -423,10 +556,47 @@ impl Table {
         let key = existing
             .map(|(key, _)| key.clone())
             .unwrap_or_else(|| SharedKey::from(k.bytes.as_slice()));
-        if existing.is_none()
-            && self.schema.series
-            && let Some(ts) = unsigned_time(&key)
-        {
+        let new_key = existing.is_none();
+        let patch = if let (Some(fields), Some(row), Some((_, prior))) = (fields, &row, existing) {
+            let base = match &prior.location {
+                Location::Disk(file, offset)
+                    if row.iter().enumerate().any(|(i, v)| {
+                        !fields.contains(&i) && v.text().is_some_and(|s| s.len() >= 1024)
+                    }) =>
+                {
+                    Some(PatchedRow {
+                        file: file.clone(),
+                        offset: *offset,
+                        cells: Default::default(),
+                    })
+                }
+                Location::Patched(p) => Some((**p).clone()),
+                _ => None,
+            };
+            base.map(|mut p| {
+                for &i in fields {
+                    p.cells.insert(i, row[i].clone());
+                }
+                for (i, c) in self.schema.columns.iter().enumerate() {
+                    if c.generated
+                        .as_ref()
+                        .is_some_and(|g| fields.contains(&g.source))
+                    {
+                        p.cells.insert(i, row[i].clone());
+                    }
+                }
+                Location::Patched(Arc::new(p))
+            })
+        } else {
+            None
+        };
+        let time = if self.schema.series && (new_key || p.verified.get().is_some()) {
+            unsigned_time(&key)
+        } else {
+            None
+        };
+        p.invalidate_proof(time);
+        if new_key && let Some(ts) = time {
             p.record_time(&key, ts);
         }
         self.rows = self.rows + u64::from(row.is_some()) - u64::from(present);
@@ -434,7 +604,7 @@ impl Table {
             key.clone(),
             Entry {
                 version,
-                location: row.map_or(Location::Deleted, Location::Pending),
+                location: patch.unwrap_or_else(|| row.map_or(Location::Deleted, Location::Pending)),
             },
         );
         p.dirty.insert(key);
@@ -574,7 +744,7 @@ impl Table {
         }
         Ok(())
     }
-    fn batch_size(&self, cols: &[usize]) -> usize {
+    pub(crate) fn batch_size(&self, cols: &[usize]) -> usize {
         let bytes = cols.iter().fold(0usize, |total, i| {
             total
                 .saturating_add(std::mem::size_of::<Value>())
@@ -852,6 +1022,7 @@ impl Table {
                     let e = &current.index[k];
                     if e.version > height {
                         let p = Arc::make_mut(&mut next);
+                        p.invalidate_proof(self.schema.series.then(|| unsigned_time(k)).flatten());
                         p.index.insert(k.clone(), e.clone());
                         p.dirty.insert(k.clone());
                     }

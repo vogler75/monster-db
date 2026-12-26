@@ -136,10 +136,26 @@ impl Store {
             .read::<Manifest>("checkpoint")?
             .map(|m| m.load_reporting(&disk))
             .transpose()?;
-        let (meta, state) = current
+        let (meta, mut state) = current
             .as_ref()
             .map(|p| (p.manifest.meta.clone(), p.state.clone()))
             .unwrap_or_else(|| (Meta::default(), Arc::new(State::initial(db))));
+        if current.is_none()
+            && let Some(policy) = &disk.active
+        {
+            Arc::make_mut(&mut state).dual = Some(crate::active::Journal::new(
+                policy.clone(),
+                "empty-v1".into(),
+            ));
+        }
+        if state.dual.as_ref().map(|d| &d.policy) != disk.active.as_ref() {
+            return Err(err(
+                "active-active checkpoint policy or writer identity mismatch",
+            ));
+        }
+        if let Some(j) = &state.dual {
+            j.validate_catalog(&state).map_err(err)?;
+        }
         let height = state.index;
         for file in state.files() {
             file.protect(&disk.fault);
@@ -369,14 +385,16 @@ impl RaftStateMachine<Types> for Machine {
                 }
             }
             let id = entry.log_id;
-            let response = {
-                let mut h = self.0.header.lock();
+            let store = self.0.clone();
+            let journal = store.disk.active.is_some();
+            let apply = move || {
+                let mut h = store.header.lock();
                 if let Some(last) = h.meta.last_log_id
                     && last.index + 1 != id.index
                 {
                     return Err(err("noncontiguous state machine application"));
                 }
-                let mut state = self.0.state.load_full();
+                let mut state = store.state.load_full();
                 let next = Arc::make_mut(&mut state);
                 let mut result = Ok(Applied {
                     index: id.index,
@@ -390,16 +408,33 @@ impl RaftStateMachine<Types> for Machine {
                     }
                     EntryPayload::Normal(cmd) => {
                         result = next.apply(&cmd, id.index);
+                        // A read failure while merging a persisted point or
+                        // verifying an ACK must never become a skipped batch.
+                        // Keep the WAL and stop before advancing the checkpoint.
+                        if journal
+                            && let Err(e) = &result
+                            && e.code == "XX000"
+                        {
+                            store.disk.fault.get_or_init(|| e.to_string());
+                            return Err(err(e));
+                        }
                         if let Ok(ref applied) = result
                             && applied.index == id.index
                         {
-                            self.0.points.fetch_add(applied.affected, Ordering::Relaxed);
+                            store.points.fetch_add(applied.affected, Ordering::Relaxed);
                         }
                     }
                 }
                 h.meta.last_log_id = Some(id);
-                self.0.state.store(state);
-                result
+                store.state.store(state);
+                Ok(result)
+            };
+            let response = if journal {
+                // Active-active merges may read existing Parquet pages. The
+                // state-machine sequencer still publishes exactly one frame.
+                tokio::task::spawn_blocking(apply).await.map_err(err)??
+            } else {
+                apply()?
             };
             if let Some(r) = responder {
                 r.send(response)

@@ -9,7 +9,15 @@ const check = new Ajv({ validateFormats: false }).compile(schema)
 const example = (name) => parse(readFileSync(join(__dirname, "../examples", name + ".yaml"), "utf8"))
 
 test("YAML examples match the generated node schema", () => {
-  for (const name of ["standalone", "standalone-lan", "cluster", "pair", "production"]) {
+  for (const name of [
+    "standalone",
+    "standalone-lan",
+    "cluster",
+    "pair",
+    "active-active-1",
+    "active-active-2",
+    "production",
+  ]) {
     const node = example(name)
     if (name === "production") {
       // Supply syntactically valid digests in place of intentionally invalid credentials.
@@ -19,6 +27,26 @@ test("YAML examples match the generated node schema", () => {
       })
     }
     assert(check(node), JSON.stringify(check.errors))
+  }
+})
+
+test("active-active examples use separate storage and the same peer contract", () => {
+  const [a, b] = [1, 2].map((n) => example("active-active-" + n))
+  assert.deepEqual(a.cluster.active_active, b.cluster.active_active)
+  assert(!("tables" in a.cluster.active_active))
+  assert.deepEqual(a.cluster.voters, b.cluster.voters)
+  assert.notEqual(a.storage.data_dir, b.storage.data_dir)
+  assert.equal(new Set([...Object.values(a.network), ...Object.values(b.network)]).size, 8)
+  for (const [key, value] of [
+    ["catalog_owner", 3],
+    ["tables", ["power"]],
+    ["ack_timeout_ms", 99],
+    ["max_queue_bytes", 0],
+    ["reserve_bytes", 0],
+  ]) {
+    const node = example("active-active-1")
+    node.cluster.active_active[key] = value
+    assert.equal(check(node), false, key)
   }
 })
 

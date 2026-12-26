@@ -32,8 +32,11 @@ import { exportRange, parquetFiles, rowsOverTime } from "./storage.js"
 
 let current,
   search = ""
-const editable = () => can("CATALOG_WRITE")
-const droppable = () => can("CATALOG_DROP")
+const editable = () => {
+  const p = state.status.activeActive
+  return can("CATALOG_WRITE") && (!p || (p.nodeId === p.catalogOwnerId && p.connected))
+}
+const droppable = () => can("CATALOG_DROP") && !state.status.activeActive
 const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
 
@@ -185,6 +188,10 @@ function defineTable(db, source, reload) {
             field("Table name", name),
             field("Table kind", kind, "Changing the table kind resets this form’s columns.")
           ),
+      state.status.activeActive &&
+        note(
+          "Ordinary tables accept writes on both nodes. Time series do too when their measurement fields are nullable."
+        ),
       columns,
       !adding && button("Add column", () => add(), "add"),
     ],
@@ -501,11 +508,21 @@ async function inspect(target, db, summary, views, tables, reload) {
       ),
       actions
     ),
+    summary.sharedWrites != null &&
+      note(
+        summary.sharedWrites
+          ? summary.mergePolicy === "LAST_WRITE_WINS"
+            ? "Both nodes accept SQL writes. The newest whole row or delete wins per primary key."
+            : "Both nodes accept timestamped observations. Disputed fields return NULL until resolved."
+          : "Write on node " + state.status.activeActive.catalogOwnerId + ". " + summary.ownerOnlyReason
+      ),
     t.kind === "TIME_SERIES" && rowsOverTime(t, files.show),
     section(
       "Columns",
       table(["Name", "Type", "Role", "Nullable", "Generated from"], rows),
-      editable() && button("Add column", () => defineTable(db, t, reload), "add", "small")
+      !state.status.activeActive &&
+        editable() &&
+        button("Add column", () => defineTable(db, t, reload), "add", "small")
     ),
     section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
     files.panel,
@@ -514,7 +531,8 @@ async function inspect(target, db, summary, views, tables, reload) {
       mapped.length
         ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows)
         : empty("No measurements published."),
-      editable() &&
+      !state.status.activeActive &&
+        editable() &&
         button(
           t.kind === "TIME_SERIES" ? "Join with lookup table" : "Publish measurement",
           () => publish(t, tables, reload),

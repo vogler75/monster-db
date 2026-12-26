@@ -4,6 +4,20 @@ Use one UTF-8 YAML document per node. The server requires a `.yaml` or `.yml` fi
 
 For [two-node redundancy](redundancy.md), use [pair.yaml](../examples/pair.yaml) with `local-pair` or configure `secure-pair` with TLS and accounts. Specify exactly two ordered endpoints, IDs 1 and 2, and optionally `cluster.pair.ack_timeout_ms` (100–60,000 ms, default 2,000). After initialization use the dashboard to update the persisted timeout.
 
+## Two independent writers
+
+Use the [active-active guide](active-active.md) and the [first](../examples/active-active-1.yaml) and [second](../examples/active-active-2.yaml) node examples. Use `local-active-active` on loopback or `secure-active-active` with TLS, accounts and peer fingerprints. Set exactly two ordered endpoints, with node IDs 1 and 2. Both run their own single-voter log. Keep the two data directories separate. The profiles accept `cluster.active_active` exclusively.
+
+| Key under `cluster.active_active` | Required or default | Meaning |
+| --- | --- | --- |
+| `catalog_owner` | Required, 1 or 2 | This node creates databases and tables, applies settings and resolves measurement conflicts. Both nodes can commit ordinary SQL transactions. |
+| `require_two_copies` | `false` | With `true`, local commits may return an uncertain result until their second copy is confirmed. Both nodes must agree. |
+| `ack_timeout_ms` | 1,000 | Maximum wait for the other writer, 100 through 60,000 milliseconds. |
+| `max_queue_bytes` | 68,719,476,736 | Local admission limit on unacknowledged encoded payload, minimum 1,024. Includes changes still in the WAL. |
+| `reserve_bytes` | 1,073,741,824 | Free disk space to reserve before admitting writes, minimum 1,048,576. Allow additional room for checkpoints and incoming changes. |
+
+Writer ID and catalog ownership are bound to the storage identity. To change them, first converge and follow the [backup and recovery procedure](active-active.md#backup-and-recovery). [Table eligibility is automatic](active-active.md#automatic-table-selection) across databases. A `tables` key under `cluster.active_active` fails validation. Anonymous LAN grants belong to other profiles. Use the secure profile for separate hosts.
+
 ## New standalone node
 
 ```sh

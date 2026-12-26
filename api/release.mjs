@@ -8,7 +8,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { Lab, Server, binary, fixture } from "./lab.mjs"
+import { Lab, Server, binary, fixture, root } from "./lab.mjs"
 
 async function base() {
   for (let i = 0; i < 32; i++) {
@@ -54,6 +54,10 @@ try {
   }
   await writeFile(defaults, defaultsYaml)
   await cli("validate", "--config", defaults)
+  for (const suffix of [1, 2]) {
+    const example = join(root, "examples", "active-active-" + suffix + ".yaml")
+    await cli("validate", "--config", example)
+  }
   const schema = await readFile(new URL("../schemas/monsterdb-config.schema.json", import.meta.url), "utf8")
   assert.deepEqual(JSON.parse((await cli("config", "schema")).stdout), JSON.parse(schema))
   await assert.rejects(cli("config", "defaults", "--format", "json"))

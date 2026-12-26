@@ -70,6 +70,19 @@ await testLab(async (lab, leader) => {
   await contract(a)
   console.info("GraphQL introspection matches api/schema.graphql")
   const dash = await call(a, "Dashboard")
+  assert.equal(dash.activeActive, null)
+  await assert.rejects(subscribe(a, "ActiveActiveChanged"), /not in active-active mode/)
+  for (const name of [
+    "ActiveActiveConflicts",
+    "ActiveActiveIncidents",
+    "ActiveActiveResolutions",
+    "ActiveActiveBatch",
+    "SetActiveActivePaused",
+    "ResolveActiveActive",
+  ]) {
+    const rejected = await a.graphql(operation(name), variables[name], name)
+    assert.match(rejected.errors[0].message, /not in active-active mode/)
+  }
   assert.equal(dash.redundancy, null)
   assert.equal(await call(a, "PairOperation"), null)
   await assert.rejects(subscribe(a, "PairChanged"), /no longer available/)

@@ -1,0 +1,519 @@
+use super::*;
+use crate::{
+    engine::{REQUEST_RETENTION, Token},
+    ingest,
+    schema::{Column, Role, Schema},
+    value::{Kind, Value},
+};
+
+fn pair() -> (State, State) {
+    let schema = Schema::new(
+        "sensor",
+        true,
+        vec![
+            Column::new("time", Kind::Time, Role::Time),
+            Column::new("tag", Kind::Text, Role::Tag).required(),
+            Column::new("occurrence", Kind::Text, Role::Tag),
+            Column::new("value", Kind::F64, Role::Field),
+            Column::new("other", Kind::I64, Role::Field),
+            Column::new("doc", Kind::Jsonb, Role::Field),
+            Column::new("raw", Kind::Json, Role::Field),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let mut state = State::initial("plant");
+    state
+        .apply(
+            &Command::new(
+                "plant",
+                0,
+                vec![Change::Schema {
+                    schema,
+                    expected: None,
+                    guard_data: false,
+                }],
+            ),
+            1,
+        )
+        .unwrap();
+    let make = |writer| {
+        let mut s = state.clone();
+        s.dual = Some(Journal::new(Policy { writer, owner: 1 }, "seed".into()));
+        s
+    };
+    (make(1), make(2))
+}
+fn j(s: &State) -> &Journal {
+    s.dual.as_ref().unwrap()
+}
+fn proposal(s: &State, body: &str) -> Command {
+    ingest::prepare(s, "plant", body, "ns", 100).unwrap()
+}
+fn publish(s: &mut State, cmd: Command) -> Result<Applied> {
+    s.apply(&Action::publish(cmd, u64::MAX).unwrap(), s.index + 1)
+}
+fn put(s: &mut State, body: &str) {
+    publish(s, proposal(s, body)).unwrap();
+}
+fn deliver(s: &mut State, f: &Frame) -> Result<Applied> {
+    s.apply(&Action::Receive(f.clone()).command("plant"), s.index + 1)
+}
+fn ack(s: &mut State, pos: Position) -> Result<Applied> {
+    s.apply(&Action::Acknowledge(pos).command("plant"), s.index + 1)
+}
+fn exchange(a: &mut State, b: &mut State) {
+    for f in j(a).window(j(a).ack.sequence + 1).unwrap() {
+        deliver(b, &f).unwrap();
+    }
+    ack(a, j(b).head(j(a).policy.writer).clone()).unwrap();
+}
+fn read(s: &State) -> Vec<Value> {
+    let t = s.table("plant", "sensor").unwrap();
+    let k = t
+        .schema
+        .key(&[Value::Time(1), Value::Text("x".into())])
+        .unwrap();
+    t.get(&k).unwrap().unwrap()
+}
+fn sql_pair() -> (State, State) {
+    let (mut a, mut b) = pair();
+    let schema = Schema::new(
+        "assets",
+        false,
+        vec![
+            Column::new("id", Kind::I64, Role::Attribute),
+            Column::new("value", Kind::I64, Role::Attribute).required(),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    let mut cmd = Command::new(
+        "plant",
+        a.index,
+        vec![Change::Schema {
+            schema,
+            expected: None,
+            guard_data: false,
+        }],
+    );
+    cmd.issued = 10;
+    assert_eq!(publish(&mut b, cmd.clone()).unwrap_err().code, "25006");
+    publish(&mut a, cmd).unwrap();
+    exchange(&mut a, &mut b);
+    (a, b)
+}
+
+fn sql_write(s: &State, nanos: i64, changes: &[(i64, Option<i64>)]) -> Command {
+    let t = s.table("plant", "assets").unwrap();
+    let rows = changes
+        .iter()
+        .map(|&(id, v)| {
+            let row = vec![Value::Int(id), Value::Int(v.unwrap_or(0))];
+            crate::engine::Mutation {
+                key: t.schema.key(&row).unwrap(),
+                row: v.map(|_| Arc::new(row)),
+            }
+        })
+        .collect();
+    let mut cmd = Command::new("plant", s.index, vec![Change::write(&t.schema, rows)]);
+    cmd.issued = nanos;
+    cmd
+}
+fn scalar(s: &State, id: i64) -> Option<Value> {
+    let t = s.table("plant", "assets").unwrap();
+    t.get(&t.schema.key(&[Value::Int(id), Value::Null]).unwrap())
+        .unwrap()
+        .map(|row| row[1].clone())
+}
+
+#[test]
+fn sql_equal_clocks_per_key_winners_and_clock_rollback() {
+    for reverse in [false, true] {
+        let (mut a, mut b) = sql_pair();
+        let x = sql_write(&a, 100, &[(1, Some(11)), (2, Some(12)), (3, Some(13))]);
+        let y = sql_write(&b, 100, &[(1, Some(21)), (2, None), (4, Some(24))]);
+        publish(&mut a, x).unwrap();
+        publish(&mut b, y).unwrap();
+        // Both received independent transactions at exactly the same physical time.
+        // The second origin wins keys 1 and 2, both keep their unique keys.
+        if reverse {
+            exchange(&mut a, &mut b);
+            exchange(&mut b, &mut a);
+        } else {
+            exchange(&mut b, &mut a);
+            exchange(&mut a, &mut b);
+        }
+        for s in [&a, &b] {
+            assert_eq!(scalar(s, 1), Some(Value::Int(21)));
+            assert_eq!(scalar(s, 2), None);
+            assert_eq!(scalar(s, 3), Some(Value::Int(13)));
+            assert_eq!(scalar(s, 4), Some(Value::Int(24)));
+            assert!(j(s).sql.is_empty());
+        }
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+        // A subsequent causally newer local write wins despite clock rollback.
+        let z = sql_write(&a, 5, &[(1, Some(31)), (2, Some(32))]);
+        publish(&mut a, z).unwrap();
+        assert!(j(&a).local().clock > j(&b).local().clock);
+        exchange(&mut a, &mut b);
+        assert_eq!(scalar(&b, 2), Some(Value::Int(32)));
+        assert_eq!(scalar(&b, 1), Some(Value::Int(31)));
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    }
+}
+
+#[test]
+fn sql_mixed_delivery_and_compaction_match_a_full_history_oracle() {
+    // The oracle never discards a key's stamp. Exercise the compact journal
+    // with intermittent one-way links, physical ties and backwards clocks.
+    let (mut a, mut b) = sql_pair();
+    let mut expected = std::collections::BTreeMap::new();
+    let mut rnd = 12345u64;
+    let mut rand = || {
+        rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rnd >> 32
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for i in 1..=450 {
+        let s = if rand() % 2 == 0 { &mut a } else { &mut b };
+        let change = (0..3)
+            .map(|p| {
+                (
+                    ((rand() % 11) + 11 * p) as i64,
+                    (rand() % 5 != 0).then_some(i),
+                )
+            })
+            .collect::<Vec<_>>();
+        let cmd = sql_write(s, (rand() % 40) as i64 + 10, &change);
+        publish(s, cmd).unwrap();
+        let stamp = (j(s).local().clock, j(s).policy.writer);
+        for (key, value) in change {
+            if expected.get(&key).is_none_or(|(old, _)| *old < stamp) {
+                expected.insert(key, (stamp, value));
+            }
+        }
+        match rand() % 13 {
+            0 | 1 => exchange(&mut a, &mut b),
+            2 => exchange(&mut b, &mut a),
+            _ => {}
+        }
+        if i % 90 == 0 {
+            let (_, image) = b.checkpoint(dir.path(), true).unwrap();
+            b = image.load(dir.path()).unwrap();
+            j(&b).validate_catalog(&b).unwrap();
+        }
+        if i % 75 == 0 {
+            exchange(&mut a, &mut b);
+            exchange(&mut b, &mut a);
+            assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+            for (&key, (_, v)) in &expected {
+                for s in [&a, &b] {
+                    assert_eq!(scalar(s, key), v.map(Value::Int));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sql_tombstones_survive_checkpoint_partial_delivery_and_stale_transactions() {
+    let (mut a, mut b) = sql_pair();
+    let dir = tempfile::tempdir().unwrap();
+    let initial = sql_write(&a, 20, &[(1, Some(100)), (2, Some(200))]);
+    publish(&mut a, initial).unwrap();
+    exchange(&mut a, &mut b);
+    let stale = sql_write(&b, 120, &[(1, Some(42)), (9, Some(9))]);
+    let older = sql_write(&b, 40, &[(1, Some(110)), (2, Some(210)), (3, Some(310))]);
+    publish(&mut b, older).unwrap();
+    let newer = sql_write(&b, 60, &[(2, Some(220))]);
+    publish(&mut b, newer).unwrap();
+    let delete = sql_write(&a, 50, &[(1, None), (2, None)]);
+    publish(&mut a, delete).unwrap();
+    let (_, image) = a.checkpoint(dir.path(), true).unwrap();
+    let mut a = image.load(dir.path()).unwrap();
+    let frames = j(&b).window(1).unwrap();
+    deliver(&mut a, &frames[0]).unwrap();
+    assert_eq!(scalar(&a, 1), None);
+    assert_eq!(scalar(&a, 2), None);
+    assert_eq!(scalar(&a, 3), Some(Value::Int(310)));
+    exchange(&mut a, &mut b);
+    let before = j(&b).local().clone();
+    assert_eq!(publish(&mut b, stale).unwrap_err().code, "40001");
+    assert_eq!(j(&b).local(), &before);
+    assert_eq!(scalar(&b, 9), None);
+    deliver(&mut a, &frames[1]).unwrap();
+    assert_eq!(scalar(&a, 2), Some(Value::Int(220)));
+    assert_eq!(scalar(&b, 1), None);
+    assert_eq!(j(&a).sql.skipped, 2);
+    assert_eq!(j(&b).sql.skipped, 1);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    let mut forged = frames[1].clone();
+    forged.end.clock.logical += 1;
+    assert!(deliver(&mut a, &forged).is_err());
+}
+#[test]
+fn union_independent_of_order_and_late_duplicate() {
+    for order in [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ] {
+        let (mut a, mut b) = pair();
+        for v in order {
+            put(&mut a, &format!("sensor,tag=x value={v}.0 1"));
+        }
+        put(&mut b, "sensor,tag=x value=2.0,other=17i 1");
+        put(&mut b, "sensor,tag=x,occurrence=1 value=3.0 1");
+        let before = j(&a).window(1).unwrap();
+        exchange(&mut b, &mut a);
+        exchange(&mut a, &mut b);
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+        assert_eq!(read(&a)[3..5], [Value::Null, Value::Int(17)]);
+        assert_eq!(a.table("plant", "sensor").unwrap().rows, 2);
+        let (cell, field) = j(&a).disputed().next().unwrap();
+        assert_eq!(
+            field.candidates,
+            vec![Value::Float(1.), Value::Float(2.), Value::Float(3.)]
+        );
+        let decision = Resolution {
+            request: "resolution".into(),
+            actor: "admin".into(),
+            cell: cell.clone(),
+            expected: field.fingerprint(cell).unwrap(),
+            revision: 1,
+            alternatives: field.candidates.clone(),
+            chosen: Value::Float(2.),
+            candidate_index: 1,
+        };
+        let cmd = Command::new("plant", a.index, vec![Change::Resolve(Box::new(decision))]);
+        publish(&mut a, cmd).unwrap();
+        put(&mut b, "sensor,tag=x value=3.0 1");
+        exchange(&mut a, &mut b);
+        exchange(&mut b, &mut a);
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+        assert_eq!(read(&a)[3], Value::Float(2.));
+        assert_eq!(j(&a).conflicts, 0);
+        assert!(deliver(&mut b, &before[0]).is_err());
+    }
+}
+
+#[test]
+fn explicit_null_json_null_raw_text_and_generated_identity() {
+    let (mut a, mut b) = pair();
+    let s = &a.table("plant", "sensor").unwrap().schema;
+    let obs = observations(
+        s,
+        vec![vec![
+            (0, Value::Time(1)),
+            (1, Value::Text("x".into())),
+            (3, Value::Null),
+            (5, Value::Null),
+            (6, Value::Json(" null ".into())),
+        ]],
+    )
+    .unwrap();
+    let cmd = Command::new("plant", a.index, vec![obs]);
+    publish(&mut a, cmd).unwrap();
+    put(
+        &mut b,
+        r#"sensor,tag=x value=1.0,other=7i,doc="null",raw="null" 1"#,
+    );
+    exchange(&mut a, &mut b);
+    exchange(&mut b, &mut a);
+    assert_eq!(j(&a).conflicts, 3);
+    assert_eq!(read(&a)[4], Value::Int(7));
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    assert_eq!(j(&b).fields.len(), 3);
+}
+
+#[test]
+fn delivery_rejects_gaps_changed_bytes_and_forged_acknowledgements() {
+    let (mut a, mut b) = pair();
+    put(&mut a, "sensor,tag=x value=1.0 1");
+    put(&mut a, "sensor,tag=x other=2i 2");
+    let frames = j(&a).window(1).unwrap();
+    assert!(deliver(&mut b, &frames[1]).is_err());
+    assert_eq!(j(&b).head(1).sequence, 0);
+    deliver(&mut b, &frames[0]).unwrap();
+    deliver(&mut b, &frames[0]).unwrap();
+    let mut bad = frames[0].clone();
+    bad.payload = Bytes::from_static(b"changed content");
+    assert!(deliver(&mut b, &bad).is_err());
+    let mut pos = bad.end.clone();
+    pos.digest.push('1');
+    assert!(ack(&mut a, pos).is_err());
+    assert_eq!(j(&a).ack.sequence, 0);
+    assert_eq!(j(&b).head(1).sequence, 1);
+    exchange(&mut a, &mut b);
+    assert_eq!(j(&a).queued(), 0);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+}
+
+#[test]
+fn packs_survive_partial_delivery_crash_checkpoint_races_and_corruption() {
+    let path = tempfile::tempdir().unwrap();
+    let dir = path.path();
+    let (mut a, mut b) = pair();
+    for t in 0..310 {
+        put(&mut a, &format!("sensor,tag=x value=0.0 {t}"));
+    }
+    assert_eq!(j(&a).fields.len(), 0);
+    let (saved, image) = a.checkpoint(dir, true).unwrap();
+    assert_eq!(j(&saved).files().count(), 2);
+    let first = j(&a).window(1).unwrap();
+    for f in &first[..73] {
+        deliver(&mut b, f).unwrap();
+    }
+    ack(&mut a, j(&b).head(1).clone()).unwrap();
+    put(&mut a, "sensor,tag=x other=5i -1000");
+    a.adopt(&saved, saved.pending_bytes);
+    assert_eq!(j(&a).ack.sequence, 73);
+    assert_eq!(j(&a).local().sequence, 311);
+    let (_, mid) = a.checkpoint(dir, true).unwrap();
+    let mut restart = mid.load(dir).unwrap();
+    while j(&restart).queued() > 0 {
+        exchange(&mut restart, &mut b);
+    }
+    assert_eq!(j(&restart).files().count(), 0);
+    assert_eq!(restart.active_digest().unwrap(), b.active_digest().unwrap());
+    // Simulate the original sender crashing before persisting the first ACK.
+    let mut older = image.load(dir).unwrap();
+    assert_eq!(j(&older).window(74).unwrap()[0].end.sequence, 74);
+    ack(&mut older, first[72].end.clone()).unwrap();
+    let segment = j(&older).files().next().unwrap().path.clone();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[10] ^= 1;
+    std::fs::write(segment, bytes).unwrap();
+    assert!(image.load(dir).is_err());
+}
+
+#[test]
+fn overflow_is_atomic_and_receipt_expiry_does_not_drop_delivery_obligations() {
+    let (mut a, mut b) = pair();
+    let mut cmd = proposal(&a, "sensor,tag=x value=0.0 1");
+    cmd.issued = crate::value::now();
+    let token = Token::new("sensor", "request", b"sample").unwrap();
+    cmd.token = Some(token.clone());
+    let tiny = Action::publish(cmd.clone(), 1).unwrap();
+    assert!(a.apply(&tiny, a.index + 1).is_err());
+    assert_eq!(j(&a).local().sequence, 0);
+    assert_eq!(a.table("plant", "sensor").unwrap().rows, 0);
+    assert!(a.receipt(&token, cmd.issued).is_none());
+    publish(&mut a, cmd.clone()).unwrap();
+    let earlier = cmd.issued;
+    cmd.issued += (REQUEST_RETENTION + 2) * 1_000_000_000;
+    assert!(a.receipt(&token, cmd.issued).is_none());
+    publish(&mut a, cmd).unwrap();
+    assert_eq!(j(&a).oldest, Some(earlier));
+    assert_eq!(j(&a).local().sequence, 2);
+    exchange(&mut a, &mut b);
+    assert_eq!(j(&a).oldest, None);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    assert_eq!(b.table("plant", "sensor").unwrap().rows, 1);
+}
+
+#[test]
+fn cap_new_candidates_without_losing_the_partner_stream() {
+    let (mut a, mut b) = pair();
+    for i in 0..64 {
+        put(&mut a, &format!("sensor,tag=x value={i}.0 1"));
+    }
+    let cmd = proposal(&a, "sensor,tag=x value=64.0 1");
+    assert!(publish(&mut a, cmd).is_err());
+    put(&mut b, "sensor,tag=x value=65.0 1");
+    exchange(&mut a, &mut b);
+    exchange(&mut b, &mut a);
+    assert_eq!(j(&b).disputed().next().unwrap().1.candidates.len(), 65);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+}
+
+#[test]
+fn complementary_updates_over_large_documents_survive_partial_materialization() {
+    let path = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = pair();
+    // Two individually legal batches put more than 16 MiB on A. The
+    // disconnected numeric update on B is only a few KiB.
+    let raw = format!(r#"{{"payload":"{}"}}"#, "v".repeat(512 << 10));
+    for offset in [1, 19] {
+        let schema = a.table("plant", "sensor").unwrap().schema.clone();
+        let points = (offset..offset + 18)
+            .map(|i| {
+                vec![
+                    (0, Value::Time(i)),
+                    (1, Value::Text("x".into())),
+                    (6, Value::Json(raw.clone())),
+                ]
+            })
+            .collect();
+        let cmd = Command::new(
+            "plant",
+            a.index,
+            vec![observations(&schema, points).unwrap()],
+        );
+        publish(&mut a, cmd).unwrap();
+    }
+    let (mut a, _) = a.checkpoint(path.path(), true).unwrap();
+    let lines = (1..=36)
+        .map(|i| format!("sensor,tag=x other={i}i {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    put(&mut b, &lines);
+    exchange(&mut b, &mut a);
+    assert!(a.pending_bytes < 1 << 20);
+    assert_eq!(read(&a)[4], Value::Int(1));
+    let pinned = a.clone();
+    put(&mut a, "sensor,tag=x value=7.0 1");
+    assert_eq!(read(&pinned)[3], Value::Null);
+    assert_eq!(read(&a)[3], Value::Float(7.));
+    assert_eq!(read(&a)[4], Value::Int(1));
+    assert_eq!(read(&a)[6].text(), Some(raw.as_str()));
+    while j(&a).queued() != 0 {
+        exchange(&mut a, &mut b);
+    }
+    let (_, image) = a.checkpoint(path.path(), true).unwrap();
+    let recovered = image.load(path.path()).unwrap();
+    assert_eq!(read(&recovered), read(&a));
+    assert_eq!(
+        recovered.active_digest().unwrap(),
+        b.active_digest().unwrap()
+    );
+}
+
+#[test]
+fn verification_reuses_only_unchanged_hours_and_preserves_a_racing_late_write() {
+    let path = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = pair();
+    for t in [-3600000000001i64, -1, 1, 3600000000000] {
+        put(&mut a, &format!("sensor,tag=x value=1.0 {t}"));
+    }
+    exchange(&mut a, &mut b);
+    let old = a.clone();
+    let original = old.active_digest().unwrap();
+    let (flushed, _) = a.checkpoint(path.path(), true).unwrap();
+    put(&mut a, "sensor,tag=x other=4i 1\nsensor,tag=x other=9i -1");
+    a.adopt(&flushed, old.pending_bytes);
+    exchange(&mut a, &mut b);
+    assert_eq!(old.active_digest().unwrap(), original);
+    let digest = a.active_digest().unwrap();
+    assert_eq!(digest, b.active_digest().unwrap());
+    // Hold origin and catalog metadata constant, varying just a stored row.
+    let t = a
+        .databases
+        .get_mut("plant")
+        .unwrap()
+        .tables
+        .get_mut("sensor")
+        .unwrap();
+    let k = t
+        .schema
+        .key(&[Value::Time(-1), Value::Text("x".into())])
+        .unwrap();
+    let mut row = t.get(&k).unwrap().unwrap();
+    row[4] = Value::Int(90);
+    t.put(&k, Some(row.into()), a.index);
+    assert_ne!(a.active_digest().unwrap(), digest);
+}

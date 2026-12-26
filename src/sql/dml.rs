@@ -169,7 +169,12 @@ pub async fn describe(db: &Database, stmt: &Statement) -> Result<Output> {
     .await
 }
 
-async fn insert(db: &Database, i: ast::Insert, tx: bool) -> Result<(Output, Change)> {
+async fn insert(
+    db: &Database,
+    i: ast::Insert,
+    tx: bool,
+    policy: Option<&crate::active::Policy>,
+) -> Result<(Output, Change)> {
     if i.on.is_some() || i.overwrite || i.ignore || i.or.is_some() {
         return Err(Error::unsupported("only plain INSERT is supported"));
     }
@@ -214,6 +219,21 @@ async fn insert(db: &Database, i: ast::Insert, tx: bool) -> Result<(Output, Chan
         }
     }
     let count = rows.len();
+    if policy.is_some() && crate::active::shared_measurement(s) {
+        if i.returning.is_some() {
+            return Err(Error::unsupported(
+                "RETURNING cannot predict a concurrently merged measurement",
+            ));
+        }
+        let change = crate::active::observations(s, rows)?;
+        return Ok((
+            Output {
+                tag: format!("INSERT 0 {count}"),
+                ..Default::default()
+            },
+            change,
+        ));
+    }
     let changes = if s.series {
         ingest::merge_batch(Some(table), s, rows)?
     } else {
@@ -345,11 +365,12 @@ pub async fn prepare(
     stmt: &Statement,
     bindings: &[(Kind, Value)],
     tx: bool,
+    policy: Option<&crate::active::Policy>,
 ) -> Result<(Output, Change)> {
     let mut stmt = stmt.clone();
     params::bind(&mut stmt, bindings)?;
     let (out, change) = match stmt {
-        Statement::Insert(i) => insert(db, i, tx).await?,
+        Statement::Insert(i) => insert(db, i, tx, policy).await?,
         s => modify(db, s, tx).await?,
     };
     if let Change::Write { rows, .. } = &change

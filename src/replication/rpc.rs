@@ -59,6 +59,22 @@ pub async fn authorize(State(node): State<Replica>, req: Request, next: Next) ->
     if node.net.isolated.load(Ordering::Acquire) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if node.config.dual() {
+        // Two separate single-voter journals. A partner can never append,
+        // vote, install a snapshot or submit an unsequenced command here.
+        if source != Some(3 - node.config.node_id)
+            || h.get("x-monster-pair").and_then(|v| v.to_str().ok())
+                != Some(node.net.contract.as_str())
+            || !matches!(
+                req.uri().path(),
+                "/internal/sync" | "/internal/observe" | "/internal/status"
+            )
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+    } else if req.uri().path() == "/internal/sync" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Some(pair) = &node.pair {
         if source != Some(3 - node.config.node_id)
             || h.get("x-monster-pair").and_then(|v| v.to_str().ok())
@@ -137,6 +153,7 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
         "barrier" => encode(&n.barrier().await),
         "submit" => encode(&n.submit(decode(body)?).await),
         "pair" => n.pair_rpc(body),
+        "sync" => n.sync_rpc(body).await,
         "status" => encode(&n.status()),
         "hello" => encode(&super::membership::Hello::own(n)),
         "membership" => {

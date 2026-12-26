@@ -86,6 +86,10 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
     let state = app.node.read().await?;
     let db = database(&state, id, str_field(input, "databaseId")?)?;
     if let Some(result) = state.receipt(&token, value::now()) {
+        let result = match result {
+            Ok(applied) => app.node.wait_delivery(applied).await,
+            other => other,
+        };
         return Ok(receipt(key, result));
     }
     let limit = state.setting(0, "QUERY_TIMEOUT_MS", 30_000) as usize;

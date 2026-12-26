@@ -188,9 +188,9 @@ fn check(n: &Replica, id: &Identity, edit: &Edit) -> Result<()> {
     {
         return Err(Error::forbidden());
     }
-    if c.single() || c.pair() {
+    if c.single() || c.pair() || c.dual() {
         return Err(Error::unsupported(
-            "standalone and pair modes do not support cluster changes",
+            "standalone and pair modes do not support cluster changes, including active-active",
         ));
     }
     if edit.node_id == 0 || (edit.action != Action::Promote && edit.replace_id.is_some()) {

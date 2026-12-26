@@ -109,6 +109,49 @@
       },
       "additionalProperties": false
     },
+    "ActiveActive": {
+      "type": "object",
+      "required": [
+        "catalog_owner"
+      ],
+      "properties": {
+        "ack_timeout_ms": {
+          "description": "Maximum wait for the other node to apply a local batch, in milliseconds.",
+          "default": 1000,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 100.0
+        },
+        "catalog_owner": {
+          "description": "Node that creates databases and tables, applies settings and resolves measurement disputes. Both nodes can change ordinary SQL rows.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 2.0,
+          "minimum": 1.0
+        },
+        "max_queue_bytes": {
+          "description": "Maximum unacknowledged encoded payload per node. Full queues reject writes.",
+          "default": 68719476736,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1024.0
+        },
+        "require_two_copies": {
+          "description": "Wait for both copies before reporting success. On timeout a local commit may have succeeded.",
+          "default": false,
+          "type": "boolean"
+        },
+        "reserve_bytes": {
+          "description": "Keep at least this much free disk space before accepting local writes.",
+          "default": 1073741824,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1048576.0
+        }
+      },
+      "additionalProperties": false
+    },
     "AnonymousAccess": {
       "description": "Passwordless access from explicit private IPv4 ranges in a test lab.",
       "type": "object",
@@ -139,6 +182,17 @@
         "voters"
       ],
       "properties": {
+        "active_active": {
+          "description": "Two independent writers for all native time-series tables with nullable fields. Required only in active-active profiles. Table membership follows the catalog.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ActiveActive"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cluster_id": {
           "description": "Unique deployment identifier. Keep unchanged across restarts.",
           "type": "string",
@@ -171,7 +225,7 @@
           }
         },
         "voters": {
-          "description": "Raft addresses ordered by node ID. One standalone endpoint, two pair endpoints or 3–31 voters.",
+          "description": "Peer addresses ordered by node ID. One standalone endpoint, two pair or active-active endpoints or 3–31 voters.",
           "type": "array",
           "items": {
             "type": "string"
@@ -285,6 +339,8 @@
         "secure-standalone",
         "local-pair",
         "secure-pair",
+        "local-active-active",
+        "secure-active-active",
         "local-test",
         "lan-read-test",
         "secure"

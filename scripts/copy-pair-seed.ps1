@@ -1,8 +1,10 @@
 # Offline SCADA fixture only. Keep the original node stopped throughout this copy.
+param([switch]$ActiveActive)
 $ErrorActionPreference = 'Stop'
 $source = 'D:\MonsterDB\single\data'
-$lab = 'D:\MonsterDB\redu'
-$copy = Join-Path $lab 'source\data'
+$lab = if ($ActiveActive) { 'D:\MonsterDB\active-active' } else { 'D:\MonsterDB\redu' }
+$seed = if ($ActiveActive) { 'seed' } else { 'source' }
+$copy = Join-Path $lab "$seed\data"
 function Assert-PlainPath([string]$Path) {
     $item = Get-Item -Force -LiteralPath $Path
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing link at $Path" }
@@ -31,7 +33,7 @@ try {
     # Source clone, archive, both replicas and one transient snapshot, plus reserve.
     if ((Get-PSDrive D).Free -lt (5 * $bytes + 10GB)) { throw 'Insufficient space on D:' }
     New-Item -ItemType Directory -Path $lab | Out-Null
-    foreach ($name in @('source','node1','node2')) {
+    foreach ($name in @($seed,'node1','node2')) {
         New-Item -ItemType Directory -Path (Join-Path $lab $name) | Out-Null
     }
     foreach ($file in $files) {
@@ -40,7 +42,7 @@ try {
         [IO.File]::Copy($file.FullName, $dst, $false)
         if ([IO.FileInfo]::new($dst).Length -ne $file.Length) { throw "Short copy at $dst" }
     }
-    [IO.File]::WriteAllText("$lab\source\copy.json", (@{ files=$files.Count; bytes=$bytes } | ConvertTo-Json))
+    [IO.File]::WriteAllText("$lab\$seed\copy.json", (@{ files=$files.Count; bytes=$bytes } | ConvertTo-Json))
     Write-Output "Copied $($files.Count) files ($bytes bytes) to $copy"
 } finally {
     $lock.Dispose()

@@ -2,11 +2,12 @@
 //! Typed catalog commands, editor statements and read-only job plans share the
 //! data path.
 mod catalog;
+mod dual;
 mod exports;
 mod files;
 mod gql;
 mod jobs;
-mod metrics;
+pub(crate) mod metrics;
 mod pagination;
 mod settings;
 mod statements;
@@ -115,6 +116,10 @@ async fn change(app: &App, id: &Identity, op: &str, input: &J) -> Result<J> {
     )?;
     let state = app.node.read().await?;
     if let Some(result) = state.receipt(&token, value::now()) {
+        let result = match result {
+            Ok(applied) => app.node.wait_delivery(applied).await,
+            other => other,
+        };
         return Ok(receipt(key, result));
     }
     let base = state.index;
@@ -144,6 +149,16 @@ async fn change(app: &App, id: &Identity, op: &str, input: &J) -> Result<J> {
 }
 async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     match op {
+        "activeActive"
+        | "activeActiveChanged"
+        | "activeActiveConflicts"
+        | "activeActiveIncidents"
+        | "activeActiveResolutions"
+        | "activeActiveBatch"
+        | "setActiveActivePaused"
+        | "resolveActiveActive" => {
+            return dual::resolve(&app.node, id, op, args).await;
+        }
         "redundancy"
         | "redundancyChanged"
         | "redundancyOperation"
@@ -209,17 +224,41 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "operation" if id.can_write() => {
             let req = str_field(args, "requestId")?;
             let token = Token::new(&id.id, req, &[])?;
-            Ok(s.receipts
+            let Some(stored) = s
+                .receipts
                 .get(&token.key)
                 .filter(|r| r.expires > value::now())
-                .map_or(J::Null, |r| receipt(req, r.outcome.clone())))
+            else {
+                return Ok(J::Null);
+            };
+            // Polling a lost response must respect the same durability
+            // policy as submitting it. Keep this query nonblocking.
+            if app
+                .node
+                .config
+                .active_active
+                .as_ref()
+                .is_some_and(|p| p.require_two_copies)
+                && let Some(j) = &s.dual
+                && let Ok(applied) = &stored.outcome
+                && let Some(batch) = &applied.batch
+                && !j.delivered(batch)
+            {
+                return Ok(receipt(
+                    req,
+                    Err(Error::unavailable(
+                        "locally committed, waiting for confirmation of the second copy",
+                    )),
+                ));
+            }
+            Ok(receipt(req, stored.outcome.clone()))
         }
         _ => Err(Error::forbidden()),
     }
 }
 pub fn peer_routes(app: App) -> Router {
     let mut routes = Router::new().route("/internal/control", post(internal));
-    if app.node.config.pair() {
+    if app.node.config.pair() || app.node.config.dual() {
         routes = routes.route("/internal/observe", post(observe));
     }
     routes
@@ -294,7 +333,7 @@ async fn remote(node: &Replica, target: u64, id: &Identity, op: &str, args: &J) 
         .post(
             target,
             &node.peer(target)?,
-            if node.config.pair() && observation(op) {
+            if (node.config.pair() || node.config.dual()) && observation(op) {
                 "observe"
             } else {
                 "control"

@@ -59,7 +59,20 @@ impl Transport {
     pub fn new(cfg: Arc<Config>, client: PeerClients) -> Self {
         Self {
             client,
-            contract: if cfg.pair() {
+            contract: if let Some(policy) = &cfg.active_active {
+                crate::auth::token_hash(
+                    &rmp_serde::to_vec(&(
+                        "active-active-v3",
+                        env!("CARGO_PKG_VERSION"),
+                        &cfg.voters,
+                        &cfg.database,
+                        &cfg.accounts,
+                        policy.catalog_owner,
+                        policy.require_two_copies,
+                    ))
+                    .expect("active-active protocol settings"),
+                )
+            } else if cfg.pair() {
                 crate::auth::token_hash(
                     &rmp_serde::to_vec(&(
                         env!("CARGO_PKG_VERSION"),

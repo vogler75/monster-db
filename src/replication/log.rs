@@ -82,6 +82,7 @@ pub struct Disk {
     pub dir: PathBuf,
     pub cluster: String,
     pub id: u64,
+    pub active: Option<crate::active::Policy>,
     pub durable: AtomicU64,
     pub fault: Arc<std::sync::OnceLock<String>>,
     pub gate: Gate,
@@ -115,7 +116,9 @@ impl Disk {
             cfg.database.clone(),
             cfg.single(),
         );
-        let encoded_identity = if cfg.pair() {
+        let encoded_identity = if let Some(a) = &cfg.active_active {
+            encode(&(identity, "active-active-v2", a.catalog_owner))?
+        } else if cfg.pair() {
             encode(&(identity, "pair"))?
         } else {
             encode(&identity)?
@@ -153,6 +156,13 @@ impl Disk {
                 }
                 meta.insert("identity", encoded_identity.as_slice())
                     .map_err(err)?;
+                if cfg.dual() {
+                    meta.insert(
+                        "active_identity",
+                        encode(&super::dual::Identity::fresh())?.as_slice(),
+                    )
+                    .map_err(err)?;
+                }
             }
             let purged = meta
                 .get("purged")
@@ -222,6 +232,7 @@ impl Disk {
             #[cfg(feature = "test-controls")]
             log_bytes_appended: AtomicU64::new(0),
             cluster: cfg.cluster_id.clone(),
+            active: crate::active::Policy::new(cfg),
             id: cfg.node_id,
             dir: dir.clone(),
             db,

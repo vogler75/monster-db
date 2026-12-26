@@ -6,7 +6,7 @@
 
 MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
 
-[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Two-node redundancy](docs/redundancy.md) · [Clustering](#test-a-failover) · [Documentation](#documentation)
+[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Active/passive](docs/redundancy.md) · [Active-active](docs/active-active.md) · [Clustering](#test-a-failover) · [Documentation](#documentation)
 
 [Node configuration](docs/configuration.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
 
@@ -115,9 +115,20 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='la
 
 Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [Parquet import guide](docs/bulk-import.md) covers creating a table, mapping files to an existing schema and resuming verified uploads. Imported historical ranges are sealed against overlapping writes.
 
-## Test a failover
+## Choose a replication mode
 
-Standalone mode keeps one copy. An active/passive pair replicates to a readable passive and can acknowledge a single durable copy during an outage. Switch writers explicitly. In a three-voter cluster, a write needs durable acknowledgment from two voters. Each node stores a full copy, so plan for the whole dataset on every node.
+Each node stores a full copy, so plan for the whole dataset on every node.
+
+| Deployment | Who can write during a link failure? |
+| --- | --- |
+| [Standalone](docs/configuration.md) | The single node keeps one copy. |
+| [Active/passive](docs/redundancy.md) | The active node. The passive serves reads. Switch writers explicitly. |
+| [Active-active](docs/active-active.md) | Both nodes accept SQL transactions and eligible measurements during a split. The newest row or delete wins per primary key. Conflicting measurement fields remain available for review. |
+| [Majority cluster](docs/operations.md) | A leader with a majority. A three-voter cluster needs two durable copies to acknowledge a write. |
+
+Try [SQL writes on both nodes](docs/active-active.md#try-ordinary-sql-on-both-writers) or the [disconnected write example](docs/active-active.md#try-a-split). It covers duplicate points, complementary fields and a conflicting value you can resolve in the dashboard. During an outage, one-copy acknowledgments leave the latest points at risk if that disk is lost.
+
+### Test a failover
 
 After building the release binary, run the [cluster harness](tests/cluster/README.md) from the repository root. This example uses a fresh lab on a separate port range.
 
@@ -143,6 +154,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Chart rows, download Parquet files or export a time range | [Rows over time](docs/management.md#rows-over-time) · [Exports](docs/management.md#export-a-time-range) |
 | Automate the console or explore the API | [Management](docs/management.md) · [API files](api/) |
 | Operate, back up or restore a cluster | [Operations](docs/operations.md) |
+| Ingest at two disconnected sites and reconcile | [Active-active guide](docs/active-active.md) · [Acceptance tests](plans/active-active.md) |
 | Understand storage, indexing and consensus | [Architecture](docs/architecture.md) · [Design goals](plans/design-goals.md) |
 | Reproduce tests and performance measurements | [Testing](docs/testing.md) · [Benchmarks](docs/benchmarks.md) |
 | Explore implementation choices and dependencies | [Source guide](docs/references.md) |

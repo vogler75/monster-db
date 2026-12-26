@@ -128,6 +128,39 @@ impl Graphql {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveActive {
+    /// Node that creates databases and tables, applies settings and resolves
+    /// measurement disputes. Both nodes can change ordinary SQL rows.
+    #[schemars(range(min = 1, max = 2))]
+    pub catalog_owner: u64,
+    /// Wait for both copies before reporting success. On timeout a local commit may have succeeded.
+    #[serde(default)]
+    pub require_two_copies: bool,
+    /// Maximum wait for the other node to apply a local batch, in milliseconds.
+    #[serde(default = "active_timeout")]
+    #[schemars(range(min = 100, max = 60000))]
+    pub ack_timeout_ms: u64,
+    /// Maximum unacknowledged encoded payload per node. Full queues reject writes.
+    #[serde(default = "queue_bytes")]
+    #[schemars(range(min = 1024))]
+    pub max_queue_bytes: u64,
+    /// Keep at least this much free disk space before accepting local writes.
+    #[serde(default = "reserve_bytes")]
+    #[schemars(range(min = 1048576))]
+    pub reserve_bytes: u64,
+}
+fn active_timeout() -> u64 {
+    1000
+}
+fn queue_bytes() -> u64 {
+    64 << 30
+}
+fn reserve_bytes() -> u64 {
+    1 << 30
+}
+
 /// Validated runtime settings. NodeFile owns the external configuration format.
 #[derive(Clone)]
 pub struct Config {
@@ -151,6 +184,7 @@ pub struct Config {
     pub database: String,
     pub profile: String,
     pub pair_timeout: Option<u64>,
+    pub active_active: Option<ActiveActive>,
     pub peers: BTreeMap<u64, Peer>,
     pub tls: Option<Tls>,
     pub accounts: Vec<Account>,
@@ -226,11 +260,17 @@ impl Config {
     pub fn local(&self) -> bool {
         matches!(
             self.profile.as_str(),
-            "local-test" | "local-pair" | "standalone" | "lan-read-test"
+            "local-test" | "local-pair" | "local-active-active" | "standalone" | "lan-read-test"
         )
     }
     pub fn pair(&self) -> bool {
         matches!(self.profile.as_str(), "local-pair" | "secure-pair")
+    }
+    pub fn dual(&self) -> bool {
+        matches!(
+            self.profile.as_str(),
+            "local-active-active" | "secure-active-active"
+        )
     }
     pub fn single(&self) -> bool {
         self.profile == "standalone" || self.profile == "secure-standalone"
@@ -350,7 +390,22 @@ impl Config {
                 "cluster.pair needs pair mode and ack_timeout_ms within 100..60000",
             ));
         }
-        if self.pair() {
+        if self.dual() != self.active_active.is_some() {
+            return Err(Error::invalid(
+                "cluster.active_active is required exclusively for active-active profiles",
+            ));
+        }
+        if let Some(policy) = &self.active_active
+            && (!(1..=2).contains(&policy.catalog_owner)
+                || !(100..=60_000).contains(&policy.ack_timeout_ms)
+                || policy.max_queue_bytes < 1024
+                || policy.reserve_bytes < 1 << 20)
+        {
+            return Err(Error::invalid(
+                "invalid active-active policy, owner or capacity",
+            ));
+        }
+        if self.pair() || self.dual() {
             if self.voters.len() != 2 || self.node_id > 2 || self.peers.keys().any(|id| *id > 2) {
                 return Err(Error::invalid(
                     "pair requires exactly two endpoints and IDs 1 and 2",
@@ -375,7 +430,7 @@ impl Config {
             }
         } else if !matches!(
             self.profile.as_str(),
-            "secure" | "secure-pair" | "secure-standalone"
+            "secure" | "secure-pair" | "secure-standalone" | "secure-active-active"
         ) || self.tls.is_none()
             || self.accounts.is_empty()
             || self.test_controls

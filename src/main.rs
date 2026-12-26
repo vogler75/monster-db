@@ -69,7 +69,8 @@ enum Action {
         #[arg(long, default_value_t = 8086, value_parser = clap::value_parser!(u16).range(1..=65532))]
         base_port: u16,
     },
-    /// Start a MonsterDB node. Bootstrap only node 1 of a fresh cluster.
+    /// Start a MonsterDB node. Bootstrap each fresh active-active writer once.
+    /// In other modes bootstrap only node 1 of a fresh deployment.
     /// Standalone and local-pair support optional scoped LAN grants. Only the active pair node accepts writes.
     Serve {
         /// Local immutable Parquet archive directory, provisioned separately on each host.
@@ -88,7 +89,7 @@ enum Action {
         #[arg(long)]
         backup: PathBuf,
     },
-    /// Restore node 1 under a new cluster identity and a fresh directory.
+    /// Restore node 1 under a new identity, or restore each active-active writer from the same backup.
     Restore {
         /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]

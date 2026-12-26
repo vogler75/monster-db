@@ -10,6 +10,14 @@ On [paired nodes](redundancy.md) open Redundancy in either dashboard. The page s
 
 Read `redundancy` on either node and subscribe to `redundancyChanged` for updates. Standalone and majority deployments return null for the status query. Administrative requests include a unique request ID, the pair ID and the current epoch. Update settings with the expected revision. Poll `redundancyOperation(requestId: ...)` if the response is lost. Each node retains up to 128 recent receipts. The operation examples include explicit confirmations for disaster recovery. Only submit these after the old writer has been fenced externally.
 
+## Active-active writers
+
+In the [active-active deployment](active-active.md), open **Active-active** in either console. Check that the two applied positions match the last verified positions. A green local process alone says nothing about the remote disk. Pausing delivery on either node persists across restarts. Allow the queues to drain before reviewing alternatives on the catalog owner.
+
+Read `activeActive`, subscribe to `activeActiveChanged` or wait for a batch token with `activeActiveBatch`. A monitor sees delivery counters. The `olderSqlRowsSkipped` count is local to the receiver. It counts incoming rows and deletes superseded by newer SQL writes. It excludes measurement conflicts. A reader can inspect `sharedWrites`, `ownerOnlyReason` and `mergePolicy` on each authorized table and review disputes within the selected database. A database administrator can resolve a field on the catalog owner, and a cluster administrator can set the local pause flag. The [example operations](../api/examples/dashboard.graphql) include each call. In other deployment modes the status is null.
+
+In strict two-copy mode, checking `operation(requestId: ...)` on the originating writer returns `PENDING` until the peer confirms the batch. The local change can already be visible. Reuse the same request ID and arguments when retrying. Both dashboards can inspect cluster and per-node settings. Submit changes on the catalog owner.
+
 ## GraphQL CORS
 
 Set `graphql.allowed_origins` in each node's YAML configuration. Validate the file with `monsterdb validate --config node.yaml` and restart the node. Apply the same settings across nodes behind a load balancer.

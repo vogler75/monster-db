@@ -10,9 +10,10 @@ import { inventory } from "./pair-inventory.mjs"
 import { binary, Server, until } from "./lab.mjs"
 
 assert.equal(process.platform, "win32")
-const root = "D:\\MonsterDB\\redu"
-const dir = join(root, "source")
-const out = join(root, "node1")
+const active = process.argv[2] === "--active-active"
+const root = active ? "D:\\MonsterDB\\active-active" : "D:\\MonsterDB\\redu"
+const dir = join(root, active ? "seed" : "source")
+const out = active ? root : join(root, "node1")
 for (const path of [dir, join(dir, "data"), out]) assert.equal(await realpath(path), path)
 const copy = JSON.parse(await readFile(join(dir, "copy.json"), "utf8"))
 assert(copy.bytes > 0 && copy.files > 0)
@@ -47,7 +48,7 @@ const verify = async (path) => {
   return info
 }
 {
-  assert.equal(process.argv.length, 2)
+  assert.equal(process.argv.length, active ? 3 : 2)
   await Promise.all(
     [archive, tmp, join(out, "seed.json")].map((path) => assert.rejects(stat(path), { code: "ENOENT" }))
   )
