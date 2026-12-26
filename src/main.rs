@@ -37,6 +37,7 @@ enum Action {
         base_port: u16,
     },
     /// Start a MonsterDB node. Bootstrap only node 1 of a fresh cluster.
+    /// Standalone and local-pair support optional scoped LAN grants. Only the active pair node accepts writes.
     Serve {
         /// Local immutable Parquet archive directory, provisioned separately on each host.
         #[arg(long)]

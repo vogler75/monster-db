@@ -353,12 +353,16 @@ async function run() {
   }
   const endpoint = (p) => "127.0.0.1:" + p
   const base = large ? 24180 : 24280
+  // Exercise both grants on the ordinary small pair without exposing the lab.
+  const grant = !large && !faults ? { allowed_cidrs: ["192.168.1.0/24"], database } : undefined
   const nodes = [base, base + 10].map(
     (port, i) =>
       new Server(
         join(lab.dir, "node" + (i + 1)),
         {
           profile: "local-pair",
+          anonymous_read_access: grant,
+          anonymous_write_access: grant && { ...grant, allowed_cidrs: [...grant.allowed_cidrs] },
           test_controls: faults,
           ...(faults ? { checkpoint_interval: 8, retained_logs: 1 } : {}),
           pair: { ack_timeout_ms: 2000 },

@@ -110,11 +110,11 @@ pub struct Storage {
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Security {
-    /// Passwordless read access from explicit private IPv4 networks. Test use only.
+    /// Passwordless reads from listed private IPv4 networks for standalone, local-pair or lan-read-test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anonymous_read_access: Option<AnonymousAccess>,
     /// Passwordless Line Protocol writes to `/write` on the HTTP listener from explicit
-    /// private IPv4 networks. Standalone profile only. Test use only.
+    /// private IPv4 networks. Test only, on standalone or the active member of a local-pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anonymous_write_access: Option<AnonymousAccess>,
     /// Public and peer TLS files, resolved relative to this YAML file.

@@ -272,16 +272,20 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.graphql.validate()?;
-        if self.profile != "standalone"
-            && (self.profile == "lan-read-test") != self.anonymous_read_access.is_some()
-        {
+        let scoped_lan = matches!(self.profile.as_str(), "standalone" | "local-pair");
+        if self.profile == "lan-read-test" && self.anonymous_read_access.is_none() {
             return Err(Error::invalid(
                 "lan-read-test requires an explicit anonymous_read_access",
             ));
         }
-        if self.anonymous_write_access.is_some() && self.profile != "standalone" {
+        if self.anonymous_read_access.is_some() && !scoped_lan && self.profile != "lan-read-test" {
             return Err(Error::invalid(
-                "anonymous_write_access requires the standalone profile",
+                "anonymous_read_access requires standalone, local-pair or lan-read-test",
+            ));
+        }
+        if self.anonymous_write_access.is_some() && !scoped_lan {
+            return Err(Error::invalid(
+                "anonymous_write_access requires standalone or local-pair",
             ));
         }
         for (name, lan) in [
@@ -638,6 +642,41 @@ mod tests {
             assert!(open.validate().is_err(), "{listener}");
         }
         cfg.profile = "secure-standalone".into();
+        assert!(cfg.validate().is_err());
+    }
+    #[test]
+    fn pair_lan_grants_are_scoped_to_data_listeners() {
+        let mut cfg = Config::from(NodeFile::standalone("scada", 8086).unwrap());
+        cfg.profile = "local-pair".into();
+        cfg.voters.push("127.0.0.1:8098".parse().unwrap());
+        let grant = AnonymousAccess {
+            allowed_cidrs: vec!["192.168.1.0/24".parse().unwrap()],
+            database: "scada".into(),
+        };
+        cfg.anonymous_read_access = Some(grant.clone());
+        cfg.anonymous_write_access = Some(grant);
+        cfg.validate().unwrap();
+        cfg.advertise_address = Some("127.0.0.1".parse().unwrap());
+        cfg.http = "0.0.0.0:8086".parse().unwrap();
+        cfg.postgres = "0.0.0.0:8087".parse().unwrap();
+        cfg.validate().unwrap();
+        let mut exposed = cfg.clone();
+        exposed.admin = "0.0.0.0:8089".parse().unwrap();
+        assert!(exposed.validate().is_err());
+        let mut secure = cfg.clone();
+        secure.profile = "secure-pair".into();
+        assert!(
+            secure
+                .validate()
+                .unwrap_err()
+                .message
+                .contains("anonymous_read_access")
+        );
+        cfg.anonymous_read_access = None;
+        assert!(cfg.validate().is_err());
+        cfg.postgres = "127.0.0.1:8087".parse().unwrap();
+        cfg.validate().unwrap();
+        cfg.anonymous_write_access = None;
         assert!(cfg.validate().is_err());
     }
     #[test]

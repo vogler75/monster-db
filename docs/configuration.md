@@ -46,9 +46,15 @@ security:
 
 The list is required and cannot be empty. Clients can connect to any private IPv4 address on which the service listens. HTTP clients must use the destination IP as the host. Each range must lie entirely within private IPv4 space. Specify the network address with host bits cleared, or use /32 for a single client.
 
+### Two-node test pairs
+
+Keep `profile: local-pair` on both nodes. The read and write grants can be used separately or together. Configure both nodes if clients need the same permissions after a role switch. Grants leave listener addresses unchanged. A listener on `127.0.0.1` remains local.
+
+To allow HTTP queries or ingestion from listed clients, change the host of each `network.http` address to `0.0.0.0`, preserve its port and add `network.advertise_address: 127.0.0.1`. PostgreSQL can similarly accept read-only connections with a read grant. Keep Raft and the dashboard on loopback. Leave `bind_address` unset. See the [pair example](../examples/pair.yaml).
+
 ## Passwordless LAN writes
 
-`anonymous_write_access` lets listed clients send Line Protocol to `POST /write` on the `network.http` listener without credentials. It requires the `standalone` profile and is off by default. **Anyone in the listed networks can add or overwrite points in that database, and traffic is unencrypted.** List single hosts with /32 where possible.
+`anonymous_write_access` lets listed clients send Line Protocol to `POST /write` on the `network.http` listener without credentials. It is off by default and supported on `standalone` and `local-pair`. The passive rejects writes with HTTP 409. **Anyone in the listed networks can add or overwrite points in that database, and traffic is unencrypted.** List single hosts with /32 where possible.
 
 ```yaml
 network:
