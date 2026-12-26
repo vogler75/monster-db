@@ -1,16 +1,21 @@
-# Operating MonsterDB 0.2
+# Operating MonsterDB
 
 [Quick start](../README.md) · [Compatibility](compatibility.md) · [Cluster lab](../tests/cluster/README.md) · [Storage model](architecture.md#5-parquet-compression-and-recovery)
 
 ## Deployment choices
 
+[Compare clustering, active/passive and active/active](replication-modes.md) before choosing a profile. The profile determines who can accept writes, which copies have to be durable and how to recover from an outage.
+
 | Profile | Listeners and credentials | Replication |
 |---|---|---|
-| `standalone` | Loopback, no credentials. Created by `monsterdb init`. | One voter and one copy |
+| `standalone` | Loopback by default. Created by `monsterdb init`. | One voter and one copy |
+| `secure-standalone` | TLS, configured accounts and a private peer identity | One voter and one copy |
 | [`local-pair`](redundancy.md) | Loopback by default, optional [LAN data grants](configuration.md#two-node-test-pairs) | One active and one passive |
 | [`secure-pair`](redundancy.md) | TLS, accounts and peer fingerprints | One active and one passive |
+| [`local-active-active`](active-active.md) | Loopback, no credentials | Two independent writers |
+| [`secure-active-active`](active-active.md) | TLS, accounts and peer fingerprints | Two independent writers |
 | `local-test` | Loopback, no credentials. Created by the cluster launcher. | Three voters in the standard lab |
-| `secure-standalone` | TLS, configured accounts and a private peer identity | One voter and one copy |
+| `lan-read-test` | Test cluster with an explicit [anonymous reader](configuration.md#passwordless-lan-reads) | 3 to 31 initial voters |
 | `secure` | TLS, configured accounts and mutually authenticated Raft RPC | 3 to 31 initial voters |
 
 With three voters a successful commit is durable on at least two distinct nodes. One can retain a command in the replicated log while the other has already written a Parquet checkpoint. Place the nodes on independent hosts with separate storage and failure domains. Keep a separate backup. A shared physical disk, OS failure or power loss can bring down an entire local lab.
@@ -37,7 +42,9 @@ Each start immediately logs the version to standard output, then every startup s
 monsterdb serve --config lab-one/node.yaml
 ```
 
-For a **fresh replicated cluster**, prepare a distinct directory and configuration on each host. Start nodes 2 and 3 first without `--bootstrap`. Start only node 1 with `--bootstrap` once. Raft initializes the shared voter set. Install the service command without this flag for every normal startup. Never initialize another cluster to fix a failed election. Keep the original data directories and restore the missing quorum or recover a backup to a separate identity.
+For a **fresh three-voter cluster**, prepare a distinct directory and configuration on each host. Start nodes 2 and 3 first without `--bootstrap`. Start only node 1 with `--bootstrap` once. Raft initializes the shared voter set. Install the service command without this flag for every normal startup. Never initialize another cluster to fix a failed election. Keep the original data directories and restore the missing quorum or recover a backup to a separate identity.
+
+For two machines follow the [active/passive startup](redundancy.md#start-a-local-pair) or [active/active startup](active-active.md#start-two-fresh-writers). A fresh active/passive pair bootstraps once on node 1. Two fresh active/active writers each bootstrap their own log.
 
 For three development processes on one computer, the [launcher](../tests/cluster/README.md) does the first-start ordering and remembers whether startup has occurred.
 
@@ -55,7 +62,7 @@ Version 0.2.0 and earlier cannot open a database in which a [joined measurement]
 
 ## Dropping a database
 
-`DROP DATABASE` removes a database with all its tables, measurements and rows. It cannot be undone. Take a [verified backup](#backup-and-restore) first if you may need the data again. Connect to another database as an administrator and use autocommit.
+`DROP DATABASE` removes a database with all its tables, measurements and rows. It cannot be undone. Take a [verified backup](#backup-and-restore) first if you may need the data again. Connect to another database as an administrator and use autocommit. Active/active deployments [require stable schemas](active-active.md#write-and-query-contract) and reject this operation.
 
 ```sql
 DROP DATABASE IF EXISTS staging;
@@ -124,6 +131,8 @@ Every non-administrator needs an explicit database list. Use a PostgreSQL accoun
 
 ## Routing and diagnostics
 
+The probe descriptions below apply to **majority clusters**. For [active/passive](redundancy.md#compatibility-and-monitoring), route writes to the active and allow for stale reads on the passive. In [active/active](replication-modes.md#check-a-running-deployment), each node leads its own log. Both can pass the leader probe even when disconnected. Use the local writer for each site and the catalog owner for administration.
+
 [examples/haproxy.cfg](../examples/haproxy.cfg) is a working TCP passthrough configuration for the default three-node lab. It exposes management on `127.0.0.1:28083`, PostgreSQL on `127.0.0.1:28081` and time-series HTTP on `127.0.0.1:28080`. Use `haproxy -c -f examples/haproxy.cfg` before starting it on the lab host. [HAProxy's configuration manual](https://docs.haproxy.org/3.2/configuration.html) describes health checks and TLS options. For secure nodes, use private backend addresses and configure the checks themselves to use TLS with CA and service-name verification. Use redundant routing infrastructure if the entry point itself must tolerate failure.
 
 | Management path | Use |
@@ -176,6 +185,8 @@ Checkpoints need pending writes. An idle node merges finished days after the nex
 
 ## Return or replace a member
 
+This procedure applies to **majority clusters**. For two nodes follow [active/passive recovery](redundancy.md#switch-and-recover) or [active/active recovery](active-active.md#backup-and-recovery). A returning active/active writer may hold the only copy of changes made offline.
+
 Restart a healthy, previously active member with its original directory. It catches up through log replication or a snapshot and subsequent replay. A snapshot pins the manifest and files at a specific index. Transfers validate file length and SHA-256, reuse already verified files and protect active readers. Local compaction can produce different files on different members. Compare logical contents at a common index.
 
 If the process reports a damaged segment, a damaged log, a missing metadata store or an identity error, remove it from traffic and preserve its directory. Do not copy live Raft metadata between nodes or edit the data files. Verify the majority's state before replacing a member. With fewer than a majority of healthy original voters, prioritize recovering the original disks. Restore a verified external backup to a separate cluster if necessary.
@@ -212,7 +223,9 @@ To cancel admission of an unpromoted learner, pass its node ID to `remove` with 
 
 ## Backup and restore
 
-Run a backup against a healthy, current voter. The exporter pins one checkpoint and streams a checksummed manifest and every referenced Parquet file. It includes catalog state, row versions, tombstones, projections, views and cluster settings. It excludes client credentials, votes, source membership, retry receipts and node-specific overrides. Protect the backup as sensitive data. It is an unencrypted snapshot. Store protected copies outside the cluster and record the verified index, origin and creation time.
+Back up a healthy, current voter in a majority cluster or the active node in an active/passive pair. For [active/active](active-active.md#backup-and-recovery), wait for both writers to be connected, both queues to drain and the common state to be verified before exporting.
+
+The exporter pins one checkpoint and streams a checksummed manifest and every referenced Parquet file. It includes catalog state, row versions, tombstones, projections, views and cluster settings. It excludes client credentials, votes, source membership, retry receipts and node-specific overrides. Protect the backup as sensitive data. It is an unencrypted snapshot. Store protected copies outside the cluster and record the verified index, origin and creation time.
 
 This example targets the standalone quick start. Choose a new output file. For TLS use the verified HTTPS endpoint and a cluster admin token supplied in a request header.
 
@@ -230,7 +243,12 @@ monsterdb restore --config recovered-lab/node.yaml --backup $backup
 monsterdb serve --config recovered-lab/node.yaml
 ```
 
-The restore command creates an initialized snapshot. **All restored nodes start without `--bootstrap`.** For a replicated recovery, prepare separate configurations with the new cluster ID and the desired initial voters. Restore only node 1. Start the remaining empty members and node 1, check quorum and catch-up, and compare the recovered catalog and application totals to the backup's recorded point. Keep clients off the recovered cluster until verification succeeds. Recreate any node-scoped overrides and account policy. Never reuse old retry responses as evidence of writes on the restored cluster.
+The restore command creates an initialized snapshot. **All restored nodes start without `--bootstrap`.** Prepare separate configurations under a new cluster ID and follow the [restore rules for the destination mode](replication-modes.md#start-or-restore-the-right-topology).
+
+- **Majority cluster or active/passive.** Restore only node 1. Start the remaining members with empty storage and allow them to catch up from node 1.
+- **Active/active.** Restore the same verified archive into each new writer's separate data directory. Start both and wait for `VERIFIED`. Follow the [active/active backup requirements](active-active.md#backup-and-recovery) when exporting from two writers.
+
+Keep clients off the recovered deployment until verification succeeds. Compare the recovered catalog and application totals to the backup's recorded point. Recreate any node-scoped overrides and account policy. Never reuse old retry responses as evidence of writes on the restored deployment.
 
 ## Failure boundaries
 

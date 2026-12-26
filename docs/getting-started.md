@@ -73,6 +73,8 @@ For an existing installation, keep its original identity and storage settings. R
 
 ## Three nodes
 
+This example runs a majority cluster. For a two-machine deployment, [compare active/passive and active/active](replication-modes.md) before starting either node.
+
 For an interactive cluster, run these two commands. The first creates a new lab. On restart only run the second.
 
 ```powershell

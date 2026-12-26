@@ -1,4 +1,6 @@
-# Two-node redundancy
+# Two-node active/passive redundancy
+
+[Compare replication modes](replication-modes.md) · [Two independent writers](active-active.md) · [Majority cluster](operations.md)
 
 Use a pair for one writable database and one locally readable replica. Choose a three-voter cluster instead when a minority must never acknowledge a write. A disconnected pair cannot distinguish a failed peer from a broken link. It never automatically promotes the passive.
 

@@ -6,11 +6,15 @@ Every node exposes the same GraphQL API at `/graphql` on its management port and
 
 ## Active and passive pairs
 
+[Compare modes and check a running deployment](replication-modes.md#check-a-running-deployment) with one GraphQL query. Read readiness alone cannot tell you where to write.
+
 On [paired nodes](redundancy.md) open Redundancy in either dashboard. The page shows the current writer, local and remote log positions, last successful comparison, contact time, snapshot progress and acknowledgment timeout. The query editor stays available for local reads. To switch, use the active dashboard while both nodes are synchronized. The button requires cluster administration rights.
 
 Read `redundancy` on either node and subscribe to `redundancyChanged` for updates. Standalone and majority deployments return null for the status query. Administrative requests include a unique request ID, the pair ID and the current epoch. Update settings with the expected revision. Poll `redundancyOperation(requestId: ...)` if the response is lost. Each node retains up to 128 recent receipts. The operation examples include explicit confirmations for disaster recovery. Only submit these after the old writer has been fenced externally.
 
 ## Active-active writers
+
+**Writer + catalog** identifies the configured catalog owner. Both writers accept ordinary SQL changes and eligible measurements. [Check which operations need the catalog owner](replication-modes.md#the-catalog-owner) before routing administrative requests.
 
 In the [active-active deployment](active-active.md), open **Active-active** in either console. Check that the two applied positions match the last verified positions. A green local process alone says nothing about the remote disk. Pausing delivery on either node persists across restarts. Allow the queues to drain before reviewing alternatives on the catalog owner.
 
@@ -134,8 +138,8 @@ For live updates, connect to `/graphql` over WebSocket with `graphql-transport-w
 - `localNode` always describes the process receiving the request. `cluster` returns a timestamped overview. Represent missing data as unknown or unreachable. A minority may offer local diagnostics but must never claim a current cluster view.
 - In a pair either peer can read the other's node status and metric history through the private observation endpoint. This endpoint accepts only `localNode` and `metrics` with the original identity and the usual pair and epoch checks. General control requests still require a voting peer. Missing peer samples stay unknown.
 - `latest.cpuCores` and `metrics.cpuCores` measure process CPU in logical cores, sampled once a second. The first reading can be null. Divide by `logicalCpus` to obtain the share of available CPU capacity. `backgroundTasks` lists concurrent work. `tagIndexes.current` reports a live bulk-table index scan and its segment counters. Database and table names are null without read access to that database. See [pair activity](redundancy.md#interpreting-activity-on-both-nodes).
-- Catalog changes and cluster settings go to the leader through the same replicated write path as SQL. Preserve identity and rights during forwarding. When leadership is uncertain, avoid loops and success responses.
-- The explicit node ID determines the target of node-specific settings. The leader replicates desired values with that ID. Only the addressed process activates them. Identity, data path, transport addresses and secrets stay outside this API.
+- In a majority cluster, voters forward catalog changes and cluster settings to the leader through the same replicated write path as SQL. In active/passive, submit them to the active node. In active/active, use the catalog owner.
+- The explicit node ID determines the target of node-specific settings. MonsterDB replicates desired values with that ID. Only the addressed process activates them. Identity, data path, transport addresses and secrets stay outside this API.
 - `QUERY_TIMEOUT_MS` and `MAX_QUERY_ROWS` apply cluster-wide. `COMPACTION_WORKERS` and `FLUSH_BATCH_BYTES` tune a node. Changes may never move acknowledgment ahead of required synchronization. Recheck values, permissions and revisions before committing settings together.
 - On a version conflict return `REVISION_CONFLICT` and reload current state. Keep `requestId` stable for a given request and identity. Reject the same ID with different content. Within the advertised retention period, `operation` checks the result of settings and catalog changes. `PENDING` and unknown outcomes carry no confirmation of a change.
 

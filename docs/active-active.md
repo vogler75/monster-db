@@ -1,5 +1,7 @@
 # Active-active SQL and measurements
 
+[Compare replication modes](replication-modes.md) · [What “Writer + catalog” means](replication-modes.md#the-catalog-owner) · [Active/passive switch](redundancy.md#switch-and-recover)
+
 Use this mode when two sites need to change ordinary SQL rows and record samples during a network outage. Both nodes read and write their own durable data. Each reader can see stale data from its partner. On reconnect the writers exchange missing changes. Ordinary tables keep the newest row or delete per primary key. Measurements merge by field and retain disputed values for review.
 
 | Operation | Catalog owner | Other writer |

@@ -2,7 +2,11 @@
 
 Use one UTF-8 YAML document per node. The server requires a `.yaml` or `.yml` filename and a block mapping at the root. Unknown settings, repeated settings, flat configurations and JSON documents fail validation. JSON Schema is for editor tooling. JSON and JSONB columns, HTTP payloads and backup formats are unaffected.
 
-For [two-node redundancy](redundancy.md), use [pair.yaml](../examples/pair.yaml) with `local-pair` or configure `secure-pair` with TLS and accounts. Specify exactly two ordered endpoints, IDs 1 and 2, and optionally `cluster.pair.ack_timeout_ms` (100–60,000 ms, default 2,000). After initialization use the dashboard to update the persisted timeout.
+[Compare the replication modes](replication-modes.md) and [choose a profile](operations.md#deployment-choices) before initializing storage. Both two-node modes list two endpoints in `cluster.voters`. An active/passive pair has one voter and one learner. Active/active gives each writer its own single-voter log.
+
+## One active and one passive
+
+For [active/passive redundancy](redundancy.md), use [pair.yaml](../examples/pair.yaml) with `local-pair` or configure `secure-pair` with TLS and accounts. Specify exactly two ordered endpoints, IDs 1 and 2, and optionally `cluster.pair.ack_timeout_ms` (100–60,000 ms, default 2,000). After initialization use the dashboard to update the persisted timeout.
 
 ## Two independent writers
 
