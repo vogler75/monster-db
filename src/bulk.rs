@@ -234,6 +234,7 @@ pub async fn import(
     if !auth::authenticate(&app.node.config, &headers)?.cluster_admin() {
         return Err(Error::forbidden());
     }
+    app.node.allow_write().map_err(Error::public_write_gate)?;
     let state = app.node.read().await?;
     let t = state.table(&target.db, &target.table)?;
     let schema = t.schema.clone();
@@ -246,7 +247,11 @@ pub async fn import(
     }
     let cmd = Command::new(&target.db, state.index, vec![Change::Bulk(b)]);
     drop(state);
-    let result = app.node.commit(cmd).await?;
+    let result = app
+        .node
+        .commit(cmd)
+        .await
+        .map_err(Error::public_write_gate)?;
     Ok(Json(
         json!({"hash":hash,"affected":result.affected,"index":result.index}),
     ))

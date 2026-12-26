@@ -257,3 +257,36 @@ export async function testLab(run, options) {
     await lab.close(!success)
   }
 }
+
+export async function subscribeOnce(n, name, query, variables = {}) {
+  const ws = new WebSocket(n.admin.replace("http://", "ws://") + "/graphql", "graphql-transport-ws")
+  try {
+    return await new Promise((ok, fail) => {
+      const timer = setTimeout(() => fail(new Error("subscription timed out " + name)), 12000)
+      ws.addEventListener("open", () => ws.send(JSON.stringify({ type: "connection_init", payload: {} })))
+      ws.addEventListener("error", (event) => {
+        clearTimeout(timer)
+        fail(event.error)
+      })
+      ws.addEventListener("message", (e) => {
+        const msg = JSON.parse(e.data)
+        if (msg.type === "connection_ack") {
+          ws.send(
+            JSON.stringify({
+              id: "test",
+              type: "subscribe",
+              payload: { query, variables, operationName: name },
+            })
+          )
+        }
+        if (msg.type === "next" || msg.type === "error") {
+          clearTimeout(timer)
+          if (msg.type === "error" || msg.payload.errors) fail(new Error(JSON.stringify(msg)))
+          else ok(Object.values(msg.payload.data)[0])
+        }
+      })
+    })
+  } finally {
+    ws.close()
+  }
+}

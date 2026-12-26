@@ -59,6 +59,34 @@ pub async fn authorize(State(node): State<Replica>, req: Request, next: Next) ->
     if node.net.isolated.load(Ordering::Acquire) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if let Some(pair) = &node.pair {
+        if source != Some(3 - node.config.node_id)
+            || h.get("x-monster-pair").and_then(|v| v.to_str().ok())
+                != Some(node.net.contract.as_str())
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let path = req.uri().path();
+        if matches!(
+            path,
+            "/internal/submit" | "/internal/barrier" | "/internal/membership"
+        ) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        // Never advance a learner's match index before a stale replica has
+        // archived its divergent state and opened the new generation.
+        if path != "/internal/pair"
+            && (pair.restarting()
+                || h.get("x-monster-epoch")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    != Some(pair.epoch()))
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+    }
+    // The pair's non-voting peer may inspect status and metric history via
+    // /observe. Keep the general management channel voter-only.
     if matches!(
         req.uri().path(),
         "/internal/submit" | "/internal/barrier" | "/internal/control" | "/internal/membership"
@@ -108,6 +136,7 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
         }
         "barrier" => encode(&n.barrier().await),
         "submit" => encode(&n.submit(decode(body)?).await),
+        "pair" => n.pair_rpc(body),
         "status" => encode(&n.status()),
         "hello" => encode(&super::membership::Hello::own(n)),
         "membership" => {
@@ -251,6 +280,7 @@ async fn finish(n: Replica, body: &[u8]) -> io::Result<Vec<u8>> {
         return Err(err("inactive snapshot"));
     }
     let (vote, manifest) = slot.take().unwrap();
+    let _install = n.store.work.install.start();
     let disk = n.store.disk.clone();
     let meta = manifest.meta.clone();
     let snapshot = tokio::task::spawn_blocking(move || manifest.load(&disk))

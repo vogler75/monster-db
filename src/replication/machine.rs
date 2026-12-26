@@ -113,6 +113,7 @@ struct Header {
     retired: HashMap<PathBuf, Vec<Weak<Block>>>,
 }
 pub struct Store {
+    pub(crate) work: crate::activity::Background,
     pub disk: Arc<Disk>,
     pub state: ArcSwap<State>,
     header: Mutex<Header>,
@@ -174,6 +175,7 @@ impl Store {
             }
         }
         Ok(Arc::new(Self {
+            work: Default::default(),
             disk,
             state: ArcSwap::new(state),
             header: Mutex::new(Header {
@@ -281,6 +283,11 @@ impl Store {
         let dir = self.disk.tables();
         let workers = pinned.setting(self.disk.id, "COMPACTION_WORKERS", 1) as usize;
         let compact = request > self.compaction_published.load(Ordering::Acquire) || force_compact;
+        let _task = if compact {
+            self.work.compaction.start()
+        } else {
+            self.work.checkpoint.start()
+        };
         let flushed = pinned.pending_bytes;
         let cluster = self.disk.cluster.clone();
         let p = tokio::task::spawn_blocking(move || -> io::Result<Package> {

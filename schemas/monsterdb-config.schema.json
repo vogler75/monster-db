@@ -152,6 +152,17 @@
           "format": "uint64",
           "minimum": 1.0
         },
+        "pair": {
+          "description": "Optional two-node replication policy.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PairConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "peers": {
           "description": "Optional complete endpoint overrides, keyed by numeric node ID.",
           "type": "object",
@@ -160,7 +171,7 @@
           }
         },
         "voters": {
-          "description": "Raft addresses ordered by node ID. One standalone voter or 3–31 replicated voters.",
+          "description": "Raft addresses ordered by node ID. One standalone endpoint, two pair endpoints or 3–31 voters.",
           "type": "array",
           "items": {
             "type": "string"
@@ -229,6 +240,20 @@
       },
       "additionalProperties": false
     },
+    "PairConfig": {
+      "type": "object",
+      "properties": {
+        "ack_timeout_ms": {
+          "description": "Wait for durable replication before allowing degraded writes.",
+          "default": 2000,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 100.0
+        }
+      },
+      "additionalProperties": false
+    },
     "Peer": {
       "type": "object",
       "required": [
@@ -258,6 +283,8 @@
       "enum": [
         "standalone",
         "secure-standalone",
+        "local-pair",
+        "secure-pair",
         "local-test",
         "lan-read-test",
         "secure"

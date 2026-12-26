@@ -6,7 +6,7 @@
 
 MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
 
-[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering](#test-a-failover) · [Documentation](#documentation)
+[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Two-node redundancy](docs/redundancy.md) · [Clustering](#test-a-failover) · [Documentation](#documentation)
 
 [Node configuration](docs/configuration.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json)
 
@@ -117,7 +117,7 @@ Ordinary SQL tables support snapshot transactions across multiple tables in one 
 
 ## Test a failover
 
-Standalone mode keeps one copy. In a three-voter cluster, a write needs durable acknowledgment from two voters. Each node stores a full copy, so plan for the whole dataset on every node.
+Standalone mode keeps one copy. An active/passive pair replicates to a readable passive and can acknowledge a single durable copy during an outage. Switch writers explicitly. In a three-voter cluster, a write needs durable acknowledgment from two voters. Each node stores a full copy, so plan for the whole dataset on every node.
 
 After building the release binary, run the [cluster harness](tests/cluster/README.md) from the repository root. This example uses a fresh lab on a separate port range.
 

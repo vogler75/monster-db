@@ -31,6 +31,8 @@ pub struct NodeFile {
 pub enum Profile {
     Standalone,
     SecureStandalone,
+    LocalPair,
+    SecurePair,
     LocalTest,
     LanReadTest,
     Secure,
@@ -39,13 +41,16 @@ pub enum Profile {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Cluster {
+    /// Optional two-node replication policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pair: Option<PairConfig>,
     /// Unique deployment identifier. Keep unchanged across restarts.
     #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._-]+$"))]
     cluster_id: String,
     /// One-based node ID. A standalone node always uses 1.
     #[schemars(range(min = 1))]
     node_id: u64,
-    /// Raft addresses ordered by node ID. One standalone voter or 3–31 replicated voters.
+    /// Raft addresses ordered by node ID. One standalone endpoint, two pair endpoints or 3–31 voters.
     #[schemars(length(min = 1, max = 31))]
     voters: Vec<SocketAddr>,
     /// Optional complete endpoint overrides, keyed by numeric node ID.
@@ -133,6 +138,18 @@ impl Security {
     }
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PairConfig {
+    /// Wait for durable replication before allowing degraded writes.
+    #[serde(default = "ack_timeout")]
+    #[schemars(range(min = 100, max = 60000))]
+    ack_timeout_ms: u64,
+}
+fn ack_timeout() -> u64 {
+    2000
+}
+
 impl NodeFile {
     pub fn standalone(database: &str, port: u16) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -146,6 +163,7 @@ impl NodeFile {
             cluster: Cluster {
                 cluster_id: format!("local-{}", uuid::Uuid::new_v4()),
                 node_id: 1,
+                pair: None,
                 voters: vec![p.raft],
                 peers: BTreeMap::new(),
             },
@@ -233,6 +251,7 @@ impl From<NodeFile> for Config {
             graphql,
         } = file;
         let Cluster {
+            pair,
             cluster_id,
             node_id,
             voters,
@@ -266,11 +285,14 @@ impl From<NodeFile> for Config {
             profile: match profile {
                 Profile::Standalone => "standalone",
                 Profile::SecureStandalone => "secure-standalone",
+                Profile::LocalPair => "local-pair",
+                Profile::SecurePair => "secure-pair",
                 Profile::LocalTest => "local-test",
                 Profile::LanReadTest => "lan-read-test",
                 Profile::Secure => "secure",
             }
             .into(),
+            pair_timeout: pair.map(|p| p.ack_timeout_ms),
             database,
             graphql,
             cluster_id,

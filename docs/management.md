@@ -4,6 +4,12 @@
 
 Every node exposes the same GraphQL API at `/graphql` on its management port and serves the embedded UI at `/ui/`. The UI uses relative URLs. Give a cluster a stable address in front of the reachable nodes. Keep individual node addresses for direct diagnostics. The local [cluster environment](../tests/cluster/README.md) uses management ports 18083, 18093 and 18103. The test harness can call `GET /cluster/status` independently of GraphQL.
 
+## Active and passive pairs
+
+On [paired nodes](redundancy.md) open Redundancy in either dashboard. The page shows the current writer, local and remote log positions, last successful comparison, contact time, snapshot progress and acknowledgment timeout. The query editor stays available for local reads. To switch, use the active dashboard while both nodes are synchronized. The button requires cluster administration rights.
+
+Read `redundancy` on either node and subscribe to `redundancyChanged` for updates. Standalone and majority deployments return null for the status query. Administrative requests include a unique request ID, the pair ID and the current epoch. Update settings with the expected revision. Poll `redundancyOperation(requestId: ...)` if the response is lost. Each node retains up to 128 recent receipts. The operation examples include explicit confirmations for disaster recovery. Only submit these after the old writer has been fenced externally.
+
 ## GraphQL CORS
 
 Set `graphql.allowed_origins` in each node's YAML configuration. Validate the file with `monsterdb validate --config node.yaml` and restart the node. Apply the same settings across nodes behind a load balancer.
@@ -27,7 +33,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 
 | Page | GraphQL operations in the example catalog | Behavior |
 |---|---|---|
-| Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, throughput, latency and storage |
+| Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, CPU history, node activity, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase`, `RemoveDatabase` | Paginated databases and tables, sizes and estimated row counts. [Dropping a database](operations.md#dropping-a-database) is available through the API and SQL. |
 | Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
@@ -118,6 +124,8 @@ For live updates, connect to `/graphql` over WebSocket with `graphql-transport-w
 
 - `POST /graphql` accepts JSON with `operationName`, `query` and `variables`. Send the selected operation and the fragments it uses. The matching entry in the [variables file](../api/examples/variables.json) provides examples. In operation, obtain IDs and revisions from previous responses.
 - `localNode` always describes the process receiving the request. `cluster` returns a timestamped overview. Represent missing data as unknown or unreachable. A minority may offer local diagnostics but must never claim a current cluster view.
+- In a pair either peer can read the other's node status and metric history through the private observation endpoint. This endpoint accepts only `localNode` and `metrics` with the original identity and the usual pair and epoch checks. General control requests still require a voting peer. Missing peer samples stay unknown.
+- `latest.cpuCores` and `metrics.cpuCores` measure process CPU in logical cores, sampled once a second. The first reading can be null. Divide by `logicalCpus` to obtain the share of available CPU capacity. `backgroundTasks` lists concurrent work. `tagIndexes.current` reports a live bulk-table index scan and its segment counters. Database and table names are null without read access to that database. See [pair activity](redundancy.md#interpreting-activity-on-both-nodes).
 - Catalog changes and cluster settings go to the leader through the same replicated write path as SQL. Preserve identity and rights during forwarding. When leadership is uncertain, avoid loops and success responses.
 - The explicit node ID determines the target of node-specific settings. The leader replicates desired values with that ID. Only the addressed process activates them. Identity, data path, transport addresses and secrets stay outside this API.
 - `QUERY_TIMEOUT_MS` and `MAX_QUERY_ROWS` apply cluster-wide. `COMPACTION_WORKERS` and `FLUSH_BATCH_BYTES` tune a node. Changes may never move acknowledgment ahead of required synchronization. Recheck values, permissions and revisions before committing settings together.

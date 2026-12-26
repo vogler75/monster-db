@@ -253,10 +253,10 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
         let kinds = &m.schema.columns;
         let series = match &q.action {
             Action::Measurements => {
-                if !matches!(&q.predicate,Predicate::And(xs) if xs.is_empty()) {
-                    if !fusion::exists(q, m, budget).await? {
-                        continue;
-                    }
+                if !matches!(&q.predicate,Predicate::And(xs) if xs.is_empty())
+                    && !fusion::exists(q, m, budget).await?
+                {
+                    continue;
                 }
                 names.push(vec![Value::Text(name.clone())]);
                 continue;

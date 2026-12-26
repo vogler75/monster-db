@@ -37,8 +37,8 @@ pub(super) fn bounds(q: &Query, now: i64) -> (i64, i64) {
             return;
         }
         let (lo, hi) = b;
-        match p {
-            Predicate::Compare(_, op, Value::Time(n)) => match op.as_str() {
+        if let Predicate::Compare(_, op, Value::Time(n)) = p {
+            match op.as_str() {
                 "=" => {
                     *lo = (*lo).max(*n);
                     *hi = (*hi).min(*n);
@@ -48,8 +48,7 @@ pub(super) fn bounds(q: &Query, now: i64) -> (i64, i64) {
                 "<" => *hi = (*hi).min(n.saturating_sub(1)),
                 "<=" => *hi = (*hi).min(*n),
                 _ => (),
-            },
-            _ => (),
+            }
         }
     }
     let mut b = (i64::MIN, i64::MAX);

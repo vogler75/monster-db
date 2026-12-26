@@ -1,4 +1,45 @@
 {
+  "PairChanged": {},
+  "PairOperation": {
+    "id": "switch-1"
+  },
+  "SwitchActive": {
+    "input": {
+      "pairId": "pair-test",
+      "requestId": "SwitchActive-1",
+      "expectedEpoch": "1",
+      "expectedActiveNodeId": "1",
+      "targetNodeId": "2"
+    }
+  },
+  "ConfirmActive": {
+    "input": {
+      "pairId": "pair-test",
+      "requestId": "ConfirmActive-1",
+      "expectedEpoch": "1",
+      "fencedNodeId": "2",
+      "confirmFenced": true
+    }
+  },
+  "PromotePassive": {
+    "input": {
+      "pairId": "pair-test",
+      "requestId": "PromotePassive-1",
+      "expectedEpoch": "1",
+      "fencedNodeId": "1",
+      "confirmFenced": true,
+      "acceptPossibleDataLoss": true
+    }
+  },
+  "PairSettings": {
+    "input": {
+      "pairId": "pair-test",
+      "requestId": "PairSettings-1",
+      "expectedEpoch": "1",
+      "expectedRevision": "1",
+      "ackTimeoutMs": 2000
+    }
+  },
   "Dashboard": {},
   "NodeHistory": {
     "id": "2",

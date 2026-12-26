@@ -24,7 +24,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +35,8 @@ pub type AppendWire = Result<Option<LogId>, StreamAppendError<Types>>;
 pub struct Transport {
     client: PeerClients,
     pub config: Arc<Config>,
+    pub contract: String,
+    pub pair_epoch: Arc<AtomicU64>,
     pub isolated: Arc<AtomicBool>,
     next_snapshot_chunk: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
 }
@@ -47,7 +49,21 @@ impl Transport {
     pub fn new(cfg: Arc<Config>, client: PeerClients) -> Self {
         Self {
             client,
+            contract: if cfg.pair() {
+                crate::auth::token_hash(
+                    &rmp_serde::to_vec(&(
+                        env!("CARGO_PKG_VERSION"),
+                        &cfg.voters,
+                        &cfg.database,
+                        &cfg.accounts,
+                    ))
+                    .expect("pair protocol settings"),
+                )
+            } else {
+                String::new()
+            },
             config: cfg,
+            pair_epoch: Arc::new(AtomicU64::new(0)),
             isolated: Arc::new(AtomicBool::new(false)),
             next_snapshot_chunk: Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())),
         }
@@ -65,7 +81,9 @@ impl Transport {
             .for_node(id, self.config.local())?
             .post(format!("{scheme}://{}/internal/{path}", p.raft))
             .header("x-monster-cluster", &self.config.cluster_id)
+            .header("x-monster-pair", &self.contract)
             .header("x-monster-source", self.config.node_id)
+            .header("x-monster-epoch", self.pair_epoch.load(Ordering::Acquire))
             .header("x-monster-target", id))
     }
     pub async fn post<T: Serialize + Sync, R: DeserializeOwned>(

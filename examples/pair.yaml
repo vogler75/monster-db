@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Node 2 uses node_id 2, data_dir pair2 and all network ports +10.
+# Keep the ordered list of replication endpoints identical.
+profile: local-pair
+database: lab
+cluster:
+  cluster_id: example-pair
+  node_id: 1
+  voters:
+    - 127.0.0.1:24282
+    - 127.0.0.1:24292
+  pair:
+    ack_timeout_ms: 2000
+network:
+  http: 127.0.0.1:24280
+  postgres: 127.0.0.1:24281
+  raft: 127.0.0.1:24282
+  admin: 127.0.0.1:24283
+storage:
+  data_dir: pair1

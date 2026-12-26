@@ -75,6 +75,8 @@ The [InfluxDB 3 Core write path](https://docs.influxdata.com/influxdb3/core/refe
 
 ### High availability
 
+The optional [two-node mode](../docs/redundancy.md) trades automatic failover for an operator-controlled switch and permits one-copy writes after timeout. The guarantees below concern the standard cluster.
+
 The standard deployment uses three full replicas in separate failure domains. [OpenRaft](https://docs.rs/openraft/latest/openraft/) handles leader election, log replication and membership. A common order for schema changes, SQL commits and measurement batches allows each node to build its own local Parquet files.
 
 | Situation | Expected behavior |

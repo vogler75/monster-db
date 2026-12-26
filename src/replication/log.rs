@@ -115,7 +115,11 @@ impl Disk {
             cfg.database.clone(),
             cfg.single(),
         );
-        let encoded_identity = encode(&identity)?;
+        let encoded_identity = if cfg.pair() {
+            encode(&(identity, "pair"))?
+        } else {
+            encode(&identity)?
+        };
         if initialized
             && (fs::metadata(&marker)?.len() != encoded_identity.len() as u64
                 || fs::read(&marker)? != encoded_identity)
@@ -136,10 +140,9 @@ impl Disk {
             let previous = meta
                 .get("identity")
                 .map_err(err)?
-                .map(|v| decode::<(String, u64, String, bool)>(v.value()))
-                .transpose()?;
+                .map(|v| v.value().to_vec());
             if let Some(record) = previous {
-                if record != identity {
+                if record != encoded_identity {
                     return Err(invalid(
                         "data directory belongs to another cluster, node or database",
                     ));
@@ -467,6 +470,129 @@ impl RaftLogStorage<Types> for Log {
             Ok(())
         })
         .await
+    }
+}
+
+// Apply a persisted emergency operation before constructing Raft. A crash either
+// leaves the intent intact or publishes the new log and role together.
+impl Disk {
+    pub(super) fn take_over(&self, c: &Config, record: &impl Serialize) -> io::Result<()> {
+        let last = self
+            .last()?
+            .last_log_id
+            .ok_or_else(|| invalid("no log to promote"))?;
+        let old_vote = self.read::<Vote>("vote")?.map_or(0, |v| v.leader_id.term);
+        let term = old_vote
+            .max(last.leader_id.term)
+            .checked_add(1)
+            .ok_or_else(|| invalid("term exhausted"))?;
+        let id = LogId::new(
+            openraft::alias::CommittedLeaderIdOf::<Types> {
+                term,
+                node_id: c.node_id,
+            },
+            last.index
+                .checked_add(1)
+                .ok_or_else(|| invalid("index exhausted"))?,
+        );
+        let nodes = c.initial().map_err(err)?;
+        let membership =
+            openraft::Membership::new(vec![std::collections::BTreeSet::from([c.node_id])], nodes)
+                .map_err(err)?;
+        let entry = Entry {
+            log_id: id,
+            payload: openraft::EntryPayload::Membership(membership),
+        };
+        self.update(|t| {
+            t.open_table(LOG)
+                .map_err(err)?
+                .insert(id.index, encode(&entry)?.as_slice())
+                .map_err(err)?;
+            let mut m = t.open_table(META).map_err(err)?;
+            m.insert(
+                "vote",
+                encode(&Vote::new_committed(term, c.node_id))?.as_slice(),
+            )
+            .map_err(err)?;
+            m.insert("committed", encode(&Some(id))?.as_slice())
+                .map_err(err)?;
+            m.insert("pair", encode(record)?.as_slice()).map_err(err)?;
+            m.insert("pair_fresh", encode(&true)?.as_slice())
+                .map_err(err)?;
+            m.remove("pair_promote").map_err(err)?;
+            Ok(())
+        })?;
+        self.durable.store(id.index, Ordering::Release);
+        Ok(())
+    }
+    // Archive a fenced history before accepting the winner's snapshot. Copy
+    // redb records transactionally, never copy an open database file.
+    pub(super) fn rejoin(&self, epoch: u64, record: &impl Serialize) -> io::Result<()> {
+        let root = self.dir.join("diverged");
+        fs::create_dir_all(&root)?;
+        let dest = root.join(epoch.to_string());
+        if !dest.exists() {
+            let tmp = tempfile::Builder::new()
+                .prefix("staging-")
+                .tempdir_in(&root)?;
+            let tables = tmp.path().join("tables");
+            fs::create_dir(&tables)?;
+            for e in fs::read_dir(self.tables())? {
+                let path = e?.path();
+                if crate::storage::is_segment(&path) {
+                    let target = tables.join(path.file_name().unwrap());
+                    fs::hard_link(&path, &target)
+                        .or_else(|_| fs::copy(&path, &target).map(|_| ()))?;
+                }
+            }
+            crate::storage::sync_dir(&tables).map_err(err)?;
+            fs::copy(
+                self.dir.join("storage.identity"),
+                tmp.path().join("storage.identity"),
+            )?;
+            {
+                let db = Database::create(tmp.path().join("raft.redb")).map_err(err)?;
+                let saved = db.begin_write().map_err(err)?;
+                let src = self.db.begin_read().map_err(err)?;
+                {
+                    let mut log = saved.open_table(LOG).map_err(err)?;
+                    for e in src.open_table(LOG).map_err(err)?.iter().map_err(err)? {
+                        let (key, data) = e.map_err(err)?;
+                        log.insert(key.value(), data.value()).map_err(err)?;
+                    }
+                    let mut meta = saved.open_table(META).map_err(err)?;
+                    for e in src.open_table(META).map_err(err)?.iter().map_err(err)? {
+                        let (key, data) = e.map_err(err)?;
+                        if key.value() != "pair_rejoin" {
+                            meta.insert(key.value(), data.value()).map_err(err)?;
+                        }
+                    }
+                }
+                saved.commit().map_err(err)?;
+            }
+            fs::rename(tmp.path(), &dest)?;
+            let _ = tmp.keep();
+            crate::storage::sync_dir(&root).map_err(err)?;
+        }
+        #[cfg(feature = "test-controls")]
+        crate::faults::crash(crate::faults::PAIR_ARCHIVE);
+        let mut history = self.read::<Vec<u64>>("pair_history")?.unwrap_or_default();
+        history.push(epoch);
+        self.update(|t| {
+            t.open_table(LOG)
+                .map_err(err)?
+                .retain(|_, _| false)
+                .map_err(err)?;
+            let mut meta = t.open_table(META).map_err(err)?;
+            meta.retain(|key, _| key == "identity").map_err(err)?;
+            meta.insert("pair", encode(record)?.as_slice())
+                .map_err(err)?;
+            meta.insert("pair_history", encode(&history)?.as_slice())
+                .map_err(err)?;
+            Ok(())
+        })?;
+        self.durable.store(0, Ordering::Release);
+        Ok(())
     }
 }
 

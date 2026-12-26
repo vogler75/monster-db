@@ -566,7 +566,7 @@ export async function editor(root, reload) {
         results.replaceChildren(empty("Query cancelled."))
         return
       }
-      if (job.issue?.code === "25006" && writable) {
+      if (job.issue?.code === "25006" && can("DATA_WRITE")) {
         confirmChange(spec)
         return
       }

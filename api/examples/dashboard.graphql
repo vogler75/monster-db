@@ -1,4 +1,5 @@
 query Dashboard {
+  redundancy { pairId localNodeId activeNodeId role state epoch writable lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } }
   viewer { displayName permissions }
   capabilities {
     apiVersion serverVersion languages subscriptions maxPageSize maxRows
@@ -11,14 +12,19 @@ query Dashboard {
       id role voter health lastSeenAt ready
       durableIndex commitIndex appliedIndex checkpointIndex
       snapshot { lastIncludedIndex transferredBytes totalBytes }
-      latest { time pointsPerSecond queryP95Ms logFlushP95Ms parquetBytes logBytes freeBytes }
+      logicalCpus backgroundTasks
+      tagIndexes {
+        readyTables totalTables skippedTables
+        current { database table startedAt completedSegments totalSegments }
+      }
+      latest { time cpuCores activeQueries pointsPerSecond queryP95Ms logFlushP95Ms parquetBytes logBytes freeBytes }
     }
   }
 }
 
 query NodeHistory($id: ID!, $from: Instant!, $to: Instant!, $step: Int! = 60) {
   metrics(nodeId: $id, from: $from, to: $to, stepSeconds: $step) {
-    time memoryBytes pointsPerSecond queryP95Ms activeQueries
+    time memoryBytes cpuCores pointsPerSecond queryP95Ms activeQueries
   }
 }
 
@@ -202,3 +208,10 @@ subscription WatchCluster {
     nodes { id role health appliedIndex latest { time pointsPerSecond queryP95Ms } }
   }
 }
+
+subscription PairChanged { redundancyChanged { pairId localNodeId activeNodeId role state epoch writable lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } } }
+query PairOperation($id: ID!) { redundancyOperation(requestId: $id) { requestId phase epoch activeNodeId errorCode } }
+mutation SwitchActive($input: SwitchActiveInput!) { switchActive(input: $input) { requestId phase epoch activeNodeId errorCode } }
+mutation PromotePassive($input: PromotePassiveInput!) { promotePassive(input: $input) { requestId phase epoch activeNodeId errorCode } }
+mutation ConfirmActive($input: ConfirmActiveInput!) { confirmActive(input: $input) { requestId phase epoch activeNodeId errorCode } }
+mutation PairSettings($input: RedundancySettingsInput!) { updateRedundancySettings(input: $input) { requestId phase epoch activeNodeId errorCode } }

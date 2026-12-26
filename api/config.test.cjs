@@ -9,7 +9,7 @@ const check = new Ajv({ validateFormats: false }).compile(schema)
 const example = (name) => parse(readFileSync(join(__dirname, "../examples", name + ".yaml"), "utf8"))
 
 test("YAML examples match the generated node schema", () => {
-  for (const name of ["standalone", "standalone-lan", "cluster", "production"]) {
+  for (const name of ["standalone", "standalone-lan", "cluster", "pair", "production"]) {
     const node = example(name)
     if (name === "production") {
       // Supply syntactically valid digests in place of intentionally invalid credentials.

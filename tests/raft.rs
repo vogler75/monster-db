@@ -75,6 +75,7 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
         let id = pos as u64 + 1;
         let p = &peers[&id];
         let cfg = Config {
+            pair_timeout: None,
             graphql: Default::default(),
             cluster_id: "internal-test".into(),
             node_id: id,

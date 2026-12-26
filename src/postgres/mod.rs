@@ -144,7 +144,8 @@ impl StartupHandler for Pg {
         params.server_version = format!("16.0-MonsterDB-{}", env!("CARGO_PKG_VERSION"));
         params.time_zone = "UTC".into();
         params.is_superuser = identity.cluster_admin();
-        params.default_transaction_read_only = !identity.can_write();
+        params.default_transaction_read_only =
+            !identity.can_write() || self.node.allow_write().is_err();
         startup::finish_authentication(client, &params).await
     }
 }

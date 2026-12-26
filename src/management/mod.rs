@@ -144,6 +144,13 @@ async fn change(app: &App, id: &Identity, op: &str, input: &J) -> Result<J> {
 }
 async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     match op {
+        "redundancy"
+        | "redundancyChanged"
+        | "redundancyOperation"
+        | "switchActive"
+        | "updateRedundancySettings"
+        | "promotePassive"
+        | "confirmActive" => return app.node.redundancy(op, id, args).await,
         "viewer" => {
             return Ok(json!({"id":id.id,"displayName":id.id,"permissions":id.permissions()}));
         }
@@ -155,20 +162,24 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
                 "maxTimeoutMs":s.setting(0,"QUERY_TIMEOUT_MS",30_000),"maxMetricSamples":metrics::MAX_SAMPLES,"requestRetentionSeconds":engine::REQUEST_RETENTION
             }));
         }
-        "localNode" => return Ok(metrics::local(&app.node)),
+        "localNode" => return Ok(metrics::local(&app.node, id)),
         "cluster" | "clusterChanged" => return metrics::cluster(&app.node, id).await,
         "metrics" => return metrics::history(&app.node, id, args).await,
         "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
             return jobs::route(app, id, op, args).await;
         }
         "exportJob" | "cancelExport" => return exports::route(app, id, op, args).await,
-        "startExport" => return exports::start(app, id, &args["input"]).await,
+        "startExport" => {
+            app.node.allow_write().map_err(Error::public_write_gate)?;
+            return exports::start(app, id, &args["input"]).await;
+        }
         "rowHistogram" => return files::histogram(app, id, args).await,
         "segment" => return files::describe(app, id, args).await,
         "startQuery" => return jobs::start(app, id, &args["input"]).await,
         "createDatabase" | "createTable" | "addColumn" | "createMeasurement"
         | "dropMeasurement" | "dropTable" | "dropDatabase" | "applySettings"
         | "executeStatement" => {
+            app.node.allow_write().map_err(Error::public_write_gate)?;
             let result = if op == "executeStatement" {
                 statements::execute(app, id, &args["input"]).await
             } else {
@@ -207,18 +218,52 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     }
 }
 pub fn peer_routes(app: App) -> Router {
-    Router::new()
-        .route("/internal/control", post(internal))
+    let mut routes = Router::new().route("/internal/control", post(internal));
+    if app.node.config.pair() {
+        routes = routes.route("/internal/observe", post(observe));
+    }
+    routes
         .layer(middleware::from_fn_with_state(
             app.node.clone(),
             rpc::authorize,
         ))
         .with_state(app)
 }
+#[cfg(test)]
+#[test]
+fn observation_only_allows_status_and_metric_reads() {
+    for name in ["localNode", "metrics"] {
+        assert!(observation(name));
+    }
+    for name in [
+        "cancelQuery",
+        "queryPage",
+        "cancelExport",
+        "switchActive",
+        "applySettings",
+        "executeStatement",
+        "submit",
+        "",
+    ] {
+        assert!(!observation(name));
+    }
+}
+fn observation(op: &str) -> bool {
+    matches!(op, "localNode" | "metrics")
+}
+async fn observe(AxumState(app): AxumState<App>, body: Bytes) -> Response {
+    peer_request(&app, &body, true)
+}
 async fn internal(AxumState(app): AxumState<App>, body: Bytes) -> Response {
-    let Ok((id, op, args)) = decode::<(Identity, String, J)>(&body) else {
+    peer_request(&app, &body, false)
+}
+fn peer_request(app: &App, body: &[u8], observe_only: bool) -> Response {
+    let Ok((id, op, args)) = decode::<(Identity, String, J)>(body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if observe_only && !observation(&op) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let c = &app.node.config;
     // A peer may forward a previously verified principal, never enlarge it.
     if !c.local()
@@ -230,12 +275,12 @@ async fn internal(AxumState(app): AxumState<App>, body: Bytes) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     let r = match op.as_str() {
-        "localNode" => Ok(metrics::local(&app.node)),
+        "localNode" => Ok(metrics::local(&app.node, &id)),
         "metrics" => metrics::local_history(&app.node, &args),
         "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
-            jobs::local(&app, &id, &op, &args)
+            jobs::local(app, &id, &op, &args)
         }
-        "exportJob" | "cancelExport" => exports::local(&app, &id, &op, &args),
+        "exportJob" | "cancelExport" => exports::local(app, &id, &op, &args),
         _ => Err(Error::forbidden()),
     };
     match encode(&r) {
@@ -249,7 +294,11 @@ async fn remote(node: &Replica, target: u64, id: &Identity, op: &str, args: &J) 
         .post(
             target,
             &node.peer(target)?,
-            "control",
+            if node.config.pair() && observation(op) {
+                "observe"
+            } else {
+                "control"
+            },
             &(id, op, args),
             Duration::from_secs(2),
         )

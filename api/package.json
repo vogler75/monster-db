@@ -4,7 +4,12 @@
   "scripts": {
     "format": "prettier --write \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
     "format:check": "prettier --check \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
-    "test": "node --test schema.test.cjs config.test.cjs docs.test.cjs && node report.mjs --check",
+    "test": "node --test schema.test.cjs config.test.cjs pair.test.cjs docs.test.cjs && node report.mjs --check",
+    "test:pair-secure": "node secure.mjs --pair",
+    "test:pair": "node pair.mjs --small",
+    "test:pair-fixture": "node pair.mjs --fixture",
+    "test:pair-recheck": "node pair.mjs --recheck",
+    "test:pair-scada": "node pair.mjs --scada",
     "package:windows": "node package.mjs",
     "test:server": "node suite.mjs server",
     "test:clients": "node clients.mjs",

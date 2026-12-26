@@ -14,6 +14,10 @@ For JSON/JSONB, the string "null" represents JSON null, and a null cell represen
 scalar Cell
 
 type Query {
+  "Null outside pair mode. Return local state even when the partner is unavailable."
+  redundancy: Redundancy
+  redundancyOperation(requestId: ID!): RedundancyOperation
+
   viewer: Viewer!
   capabilities: Capabilities!
   "Status of this process. Available even during a leader election."
@@ -52,6 +56,11 @@ type Query {
 }
 
 type Mutation {
+  updateRedundancySettings(input: RedundancySettingsInput!): RedundancyOperation!
+  switchActive(input: SwitchActiveInput!): RedundancyOperation!
+  promotePassive(input: PromotePassiveInput!): RedundancyOperation!
+  confirmActive(input: ConfirmActiveInput!): RedundancyOperation!
+
   createDatabase(input: CreateDatabase!): Receipt!
   createTable(input: CreateTable!): Receipt!
   addColumn(input: AddColumn!): Receipt!
@@ -79,6 +88,8 @@ type Mutation {
 }
 
 type Subscription {
+  redundancyChanged: Redundancy!
+
   clusterChanged: Cluster!
   queryChanged(id: ID!): QueryJob!
 }
@@ -145,6 +156,28 @@ type Node {
   checkpointIndex: UInt64
   snapshot: SnapshotProgress
   latest: MetricSample
+  logicalCpus: Int
+  backgroundTasks: [BackgroundTask!]
+  tagIndexes: TagIndexProgress
+}
+
+enum BackgroundTask { VERIFY_REPLICA CHECKPOINT COMPACTION INSTALL_SNAPSHOT CHECK_FILE }
+
+"""Local bulk-table tag directories. Skipped tables use normal Parquet scans."""
+type TagIndexProgress {
+  totalTables: Int!
+  readyTables: Int!
+  skippedTables: Int!
+  current: TagIndexBuild
+}
+
+type TagIndexBuild {
+  """Names are visible only with read access to this database."""
+  database: String
+  table: String
+  startedAt: Instant!
+  completedSegments: Int!
+  totalSegments: Int!
 }
 
 type SnapshotProgress {
@@ -155,6 +188,8 @@ type SnapshotProgress {
 
 type MetricSample {
   time: Instant!
+  """Average busy logical CPUs used by the process during the sample. Null until two samples exist."""
+  cpuCores: Float
   pointsPerSecond: Float
   queryP95Ms: Float
   logFlushP95Ms: Float
@@ -510,4 +545,69 @@ type ResultPage {
   "A row contains exactly one nullable cell per column, in column order."
   rows: [[Cell]!]!
   pageInfo: PageInfo!
+}
+
+enum PairRole { ACTIVE PASSIVE }
+enum PairState { STARTING IN_SYNC ALONE CATCHING_UP SWITCHING WAITING_FOR_CONFIRMATION CONFLICT }
+enum PairPhase { ACCEPTED DRAINING SYNCHRONIZING TRANSFERRING VERIFYING SUCCEEDED FAILED }
+type Redundancy {
+  pairId: ID!
+  epoch: UInt64!
+  localNodeId: ID!
+  activeNodeId: ID
+  role: PairRole!
+  state: PairState!
+  writable: Boolean!
+  lastContact: Instant
+  lagEntries: UInt64
+  localDurableIndex: UInt64!
+  localAppliedIndex: UInt64!
+  peerDurableIndex: UInt64
+  peerAppliedIndex: UInt64
+  snapshotBytes: UInt64!
+  snapshotTotal: UInt64!
+  lastVerifiedIndex: UInt64
+  preservedEpochs: [UInt64!]!
+  settings: RedundancySettings!
+  currentOperation: RedundancyOperation
+}
+type RedundancySettings {
+  revision: UInt64!
+  ackTimeoutMs: Int!
+}
+input RedundancySettingsInput {
+  requestId: ID!
+  pairId: ID!
+  expectedEpoch: UInt64!
+  expectedRevision: UInt64!
+  ackTimeoutMs: Int!
+}
+input SwitchActiveInput {
+  requestId: ID!
+  pairId: ID!
+  expectedEpoch: UInt64!
+  expectedActiveNodeId: ID!
+  targetNodeId: ID!
+}
+input PromotePassiveInput {
+  requestId: ID!
+  pairId: ID!
+  expectedEpoch: UInt64!
+  fencedNodeId: ID!
+  confirmFenced: Boolean!
+  acceptPossibleDataLoss: Boolean!
+}
+input ConfirmActiveInput {
+  requestId: ID!
+  pairId: ID!
+  expectedEpoch: UInt64!
+  fencedNodeId: ID!
+  confirmFenced: Boolean!
+}
+type RedundancyOperation {
+  requestId: ID!
+  phase: PairPhase!
+  epoch: UInt64!
+  activeNodeId: ID
+  errorCode: String
 }

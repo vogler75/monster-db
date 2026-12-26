@@ -50,7 +50,7 @@ fn load(path: &Path) -> Option<Index> {
     Some(index)
 }
 impl Table {
-    pub(crate) fn build_tags(&self) -> Result<()> {
+    pub(crate) fn build_tags(&self, mut progress: impl FnMut(usize)) -> Result<()> {
         if self.runs.is_empty() || self.directory.get().is_some() {
             return Ok(());
         }
@@ -88,6 +88,7 @@ impl Table {
         }
         let cached = index.runs.len();
         if cached < self.runs.len() {
+            progress(cached);
             let mut ids: BTreeMap<Series, u32> = index
                 .series
                 .iter()
@@ -159,6 +160,7 @@ impl Table {
                 index
                     .runs
                     .push((run.meta.segment.hash.clone(), unique.into_iter().collect()));
+                progress(index.runs.len());
             }
             let bytes = rmp_serde::to_vec(&index).map_err(Error::internal)?;
             if bytes.len() + 32 <= MAX_BYTES {

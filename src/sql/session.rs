@@ -20,12 +20,16 @@ use std::{
 
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
+    fn pair_role(&self) -> Option<(u64, bool)> {
+        None
+    }
     async fn read(&self) -> Result<Arc<State>>;
     async fn commit(&self, command: Command) -> Result<Applied>;
 }
 
 #[derive(Debug)]
 struct Transaction {
+    epoch: Option<u64>,
     settings: Preferences,
     state: Arc<State>,
     writes: BTreeMap<String, BTreeMap<Key, Mutation>>,
@@ -188,7 +192,7 @@ impl Session {
         let output = if sql.read_only() {
             query::read_as(db, sql, &dummy, 0, true, &self.user).await?
         } else if let Some(stmt) = sql.statement() {
-            if let Some(out) = self.utility(stmt, &state, &mut self.settings().clone())? {
+            if let Some(out) = self.utility(stmt, &state, &mut self.settings().clone(), backend)? {
                 out
             } else {
                 dml::describe(db, stmt).await?
@@ -240,6 +244,12 @@ impl Session {
                     }
                     let settings = tx.settings.clone();
                     if !tx.writes.is_empty() {
+                        if backend
+                            .pair_role()
+                            .is_some_and(|(e, w)| !w || Some(e) != tx.epoch)
+                        {
+                            return Err(Error::new("25006", "writer changed during transaction"));
+                        }
                         out.read_index = backend.commit(tx.finish(&self.db)?).await?.index
                     }
                     self.settings = settings;
@@ -257,8 +267,11 @@ impl Session {
                 }
                 let state = backend.read().await?;
                 state.database(&self.db)?;
-                let readonly = modes.iter().any(|m| m.to_string() == "READ ONLY");
+                let role = backend.pair_role();
+                let readonly = role.is_some_and(|(_, w)| !w)
+                    || modes.iter().any(|m| m.to_string() == "READ ONLY");
                 self.tx = Some(Transaction {
+                    epoch: role.map(|(e, _)| e),
                     settings: self.settings.clone(),
                     state,
                     writes: BTreeMap::new(),
@@ -275,7 +288,7 @@ impl Session {
         let db = state.database(&self.db)?;
         if let Some(s) = sql.statement() {
             let mut settings = self.settings().clone();
-            if let Some(out) = self.utility(s, &state, &mut settings)? {
+            if let Some(out) = self.utility(s, &state, &mut settings, backend)? {
                 if let Some(tx) = &mut self.tx {
                     tx.settings = settings
                 } else {
@@ -294,6 +307,14 @@ impl Session {
             }
             out.read_index = state.index;
             return Ok(out);
+        }
+        if backend.pair_role().is_some_and(|(epoch, write)| {
+            !write || self.tx.as_ref().is_some_and(|tx| tx.epoch != Some(epoch))
+        }) {
+            return Err(Error::new(
+                "25006",
+                "read-only pair member or changed epoch",
+            ));
         }
         if let Some(stmt @ (Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))) =
             sql.statement()
@@ -356,6 +377,7 @@ impl Session {
         stmt: &Statement,
         state: &State,
         settings: &mut Preferences,
+        backend: &dyn Backend,
     ) -> Result<Option<Output>> {
         match stmt {
             Statement::Set(change) => {
@@ -379,11 +401,16 @@ impl Session {
             Statement::ShowVariable { .. } => {
                 let text = stmt.to_string().to_lowercase();
                 let name = text.trim_start_matches("show ");
-                let val = settings.show(
-                    name,
-                    !self.write || self.tx.as_ref().is_some_and(|tx| tx.readonly),
-                    !self.write,
-                )?;
+                let passive = backend.pair_role().is_some_and(|(_, w)| !w);
+                let val = if name == "in_hot_standby" {
+                    if passive { "on" } else { "off" }.to_owned()
+                } else {
+                    settings.show(
+                        name,
+                        passive || !self.write || self.tx.as_ref().is_some_and(|tx| tx.readonly),
+                        passive || !self.write,
+                    )?
+                };
                 Ok(Some(Output::select(
                     vec![Field::new(name, Kind::Text)],
                     vec![vec![Value::Text(val)]],

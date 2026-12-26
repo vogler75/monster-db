@@ -14,7 +14,8 @@ const hash = (v) => createHash("sha256").update(v).digest("hex")
 // Audit events are emitted at INFO. Set the tested server's filter
 // explicitly even if the invoking shell normally suppresses these.
 process.env.RUST_LOG = "monsterdb=info,openraft=warn"
-const lab = await Lab.create({ controls: false })
+const pair = process.argv.includes("--pair")
+const lab = await Lab.create({ size: pair ? 2 : 3, controls: false })
 const file = (name) => join(lab.dir, name)
 const openssl = (...args) =>
   promisify(execFile)("openssl", args, { cwd: lab.dir, windowsHide: true, timeout: 30000 })
@@ -98,7 +99,7 @@ async function pki() {
   const peer_fingerprints = {}
   for (const n of lab.nodes) peer_fingerprints[n.id] = await leaf("node" + n.id, "cluster", n.id)
   for (const n of lab.nodes) {
-    n.config.profile = "secure"
+    n.config.profile = pair ? "secure-pair" : "secure"
     n.config.graphql = { allowed_origins: ["https://console.example.org"] }
     n.config.accounts = accounts
     n.config.tls = {
@@ -192,6 +193,59 @@ try {
       return r.data
     }
   }
+  if (pair) await securePair()
+  else await secureCluster()
+} finally {
+  await lab.close(false)
+}
+
+async function securePair() {
+  const [a, b] = lab.nodes
+  await a.start(true)
+  await b.start()
+  const status = async (n) =>
+    (await gql(n, "root", "{redundancy{pairId epoch state writable}}")).data.redundancy
+  const s = await until(
+    async () => {
+      const p = await status(a)
+      return p.state === "IN_SYNC" && p
+    },
+    30000,
+    "secure pair"
+  )
+  const observed = await gql(b, "observer", "{cluster{nodes{id ready health}}}")
+  assert.deepEqual(
+    observed.data.cluster.nodes.map((n) => [n.id, n.ready, n.health]),
+    [
+      ["1", true, "HEALTHY"],
+      ["2", true, "HEALTHY"],
+    ]
+  )
+  assert.equal((await http(b, "/cluster/status", { user: null })).status, 401)
+  const writer = await connect(a, "root")
+  await writer.query("CREATE TABLE secure_test(id INT PRIMARY KEY)")
+  await writer.query("INSERT INTO secure_test VALUES (42)")
+  const reader = await connect(b, "root")
+  assert.equal((await reader.query("SELECT id FROM secure_test")).rows[0].id, 42)
+  await assert.rejects(reader.query("DELETE FROM secure_test"), { code: "25006" })
+  const change = "mutation Test($input:SwitchActiveInput!){switchActive(input:$input){phase}}"
+  const input = {
+    requestId: "secure-switch",
+    pairId: s.pairId,
+    expectedEpoch: s.epoch,
+    expectedActiveNodeId: "1",
+    targetNodeId: "2",
+  }
+  for (const user of ["reader", "tenant", "ingest", "observer"]) {
+    const reply = await gql(a, user, change, { input })
+    assert(reply.errors?.length, JSON.stringify(reply))
+  }
+  assert((await gql(a, "root", change, { input })).data.switchActive)
+  await until(async () => (await status(b)).writable, 30000, "secure role reversal")
+  await assert.rejects(writer.query("DELETE FROM secure_test"), { code: "25006" })
+  console.info("PASS secure pair, TLS, passive reads, administrator-only switch and old session fencing")
+}
+async function secureCluster() {
   const leader = await lab.start()
   const [a, b] = lab.live().filter((n) => n !== leader)
   assert.equal((await http(a, "/cluster/status", { user: null })).status, 401)
@@ -386,6 +440,4 @@ try {
     assert(!logs.includes(v), "sensitive data in server logs")
   }
   console.info("PASS change audit includes actor, operation and outcome without credentials or values")
-} finally {
-  await lab.close(false)
 }

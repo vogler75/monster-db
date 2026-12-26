@@ -216,7 +216,12 @@ pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
         let disk = Disk::open(&staged)?;
         extract(&h, &mut src, &disk.tables())?;
         let nodes = config.initial()?;
-        let membership = openraft::Membership::new(vec![nodes.keys().copied().collect()], nodes)?;
+        let voters = if config.pair() {
+            std::collections::BTreeSet::from([1])
+        } else {
+            nodes.keys().copied().collect()
+        };
+        let membership = openraft::Membership::new(vec![voters], nodes)?;
         // A new bootstrap snapshot at the source height keeps MVCC version
         // comparisons valid without importing any source votes or log entries.
         let id = LogId::new(
@@ -238,6 +243,9 @@ pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
             image: h.image,
         };
         m.check(&disk)?;
+        if config.pair() {
+            disk.write("pair_fresh", &true)?;
+        }
         disk.write("checkpoint", &m)?;
         disk.write("purged", &id)?;
         disk.write("committed", &Some(id))?;

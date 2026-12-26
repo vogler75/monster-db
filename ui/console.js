@@ -25,6 +25,7 @@ import {
   mono,
   empty,
   wait,
+  requestId,
   authenticate,
   hasToken,
   state,
@@ -42,6 +43,7 @@ const routes = {
   overview: { name: "Overview", icon: "grid", render: overview },
   databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ" },
   query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ" },
+  redundancy: { name: "Redundancy", icon: "network", render: redundancy },
   settings: { name: "Settings", icon: "settings", render: settings, permission: "CONFIG_READ" },
 }
 let inFlight = false,
@@ -49,9 +51,10 @@ let inFlight = false,
   disconnected = false
 let selected = null,
   minutes = 5,
-  metric = "pointsPerSecond",
+  metric = null,
   scope = "CLUSTER"
 const metrics = {
+  cpuCores: ["CPU usage (cores)", "", number],
   pointsPerSecond: ["Ingest rate", " pts/s", number],
   queryP95Ms: ["Query p95", " ms", number],
   activeQueries: ["Active queries", "", number],
@@ -125,16 +128,22 @@ function uninitialized(cluster) {
 function chrome() {
   const { cluster, localNode } = state.status
   const valid = cluster.quorum === "AVAILABLE" && !disconnected
-  const healthy = valid && cluster.nodes.every((n) => n.health === "HEALTHY")
+  const pair = state.status.redundancy
+  const healthy =
+    valid && (!pair || pair.state === "IN_SYNC") && cluster.nodes.every((n) => n.health === "HEALTHY")
   const label = disconnected ? "Disconnected" : healthy ? "Healthy" : valid ? "Degraded" : "No quorum"
   $("#cluster-label").replaceChildren(
-    span("kicker", "Cluster"),
+    span("kicker", pair ? "Redundancy pair" : "Cluster"),
     div("cluster-name", icon("network", 18), el("strong", { title: cluster.id }, cluster.id)),
-    span("health " + (healthy ? "good" : "warn"), span("dot"), label)
+    span(
+      "health " + (healthy ? "good" : "warn"),
+      span("dot"),
+      pair && !disconnected ? words(pair.role) + " · " + words(pair.state) : label
+    )
   )
   $("#navigation").replaceChildren(
     ...Object.entries(routes)
-      .filter(([, r]) => !r.permission || can(r.permission))
+      .filter(([key, r]) => (key !== "redundancy" || pair) && (!r.permission || can(r.permission)))
       .map(([id, r]) =>
         el(
           "a",
@@ -150,24 +159,35 @@ function chrome() {
     icon("server"),
     span("", "Node " + localNode.id),
     icon("next", 14),
-    el("strong", null, page)
+    el("strong", null, page),
+    ...(pair ? [pill(pair.writable ? "Active · writable" : "Read only", pair.writable ? "blue" : "")] : [])
   )
   $("#notice").replaceChildren(
-    ...(valid
-      ? []
-      : [
+    ...(pair && !disconnected && pair.state !== "IN_SYNC"
+      ? [
           div(
             "notice",
             icon("alert"),
-            disconnected
-              ? "Connection lost. Showing the last known state. Reconnecting…"
-              : cluster.quorum === "UNKNOWN" && cluster.term === "0"
-                ? uninitialized(cluster)
-                : "Quorum is " +
-                  words(cluster.quorum).toLowerCase() +
-                  ". Only local diagnostics can be treated as current."
+            pair.writable
+              ? "Redundancy degraded. Writes may have only one durable copy."
+              : "This node is read-only. Its data may be behind the active node."
           ),
-        ])
+        ]
+      : valid
+        ? []
+        : [
+            div(
+              "notice",
+              icon("alert"),
+              disconnected
+                ? "Connection lost. Showing the last known state. Reconnecting…"
+                : cluster.quorum === "UNKNOWN" && cluster.term === "0"
+                  ? uninitialized(cluster)
+                  : "Quorum is " +
+                    words(cluster.quorum).toLowerCase() +
+                    ". Only local diagnostics can be treated as current."
+            ),
+          ])
   )
   $("#tools").replaceChildren(
     el(
@@ -192,6 +212,7 @@ function chrome() {
 }
 function currentRoute() {
   const id = location.hash.slice(1).split("?")[0]
+  if (id === "redundancy" && !state.status.redundancy) return "overview"
   if (!Object.hasOwn(routes, id)) return "overview"
   return routes[id].permission && !can(routes[id].permission) ? "overview" : id
 }
@@ -221,6 +242,7 @@ async function refresh(manual = false) {
     disconnected = false
     chrome()
     if (state.route === "overview") await overview($(".page", content))
+    else if (state.route === "redundancy") redundancy($(".page", content))
     else if (manual && state.route !== "query") await render()
   } catch (e) {
     if (e.code === "AUTH") {
@@ -234,6 +256,154 @@ async function refresh(manual = false) {
     inFlight = false
   }
 }
+function redundancy(root) {
+  const p = state.status.redundancy
+  if (!p) return
+  const other = p.localNodeId === "1" ? "2" : "1"
+  const admin = state.status.viewer.permissions.includes("CONFIG_WRITE")
+  const enabled = admin && p.writable && p.state === "IN_SYNC" && !disconnected
+  const call = async (name, fields) => {
+    const input = { requestId: requestId(), pairId: p.pairId, expectedEpoch: p.epoch, ...fields }
+    const result = Object.values(await api(name, { input }))[0]
+    toast("Operation " + words(result.phase).toLowerCase())
+    await refresh(true)
+  }
+  const edit = () => {
+    const value = input({
+      type: "number",
+      min: 100,
+      max: 60000,
+      required: true,
+      value: p.settings.ackTimeoutMs,
+    })
+    dialog(
+      "Replication settings",
+      [
+        field("Acknowledgment timeout (ms)", value),
+        note("When this wait expires, writes can continue with one durable copy."),
+      ],
+      {
+        submit: () =>
+          call("PairSettings", { expectedRevision: p.settings.revision, ackTimeoutMs: Number(value.value) }),
+      }
+    )
+  }
+  const switchNode = () =>
+    dialog(
+      "Switch active node",
+      [
+        table(
+          ["Current active", "New active", "Epoch"],
+          [["Node " + p.activeNodeId, "Node " + other, p.epoch]]
+        ),
+        note(
+          "Writes pause while the passive catches up. Uncommitted writes may abort. Connections stay here and become read-only. Connect writers to node " +
+            other +
+            " after the switch."
+        ),
+      ],
+      {
+        ok: "Switch active",
+        submit: () => call("SwitchActive", { expectedActiveNodeId: p.activeNodeId, targetNodeId: other }),
+      }
+    )
+  const recover = () => {
+    const promote = p.role === "PASSIVE"
+    const confirm = input({ required: true, pattern: other, placeholder: other })
+    dialog(
+      promote ? "Emergency promotion" : "Confirm isolated active",
+      [
+        note(
+          "Stop node " +
+            other +
+            " or fence it from every writer first. A disconnected peer may still be writing. Continuing can lose unreplicated data."
+        ),
+        field("Enter the fenced node ID to accept this risk", confirm),
+      ],
+      {
+        danger: true,
+        ok: promote ? "Promote with possible data loss" : "Confirm active",
+        submit: () =>
+          call(promote ? "PromotePassive" : "ConfirmActive", {
+            fencedNodeId: other,
+            confirmFenced: true,
+            ...(promote ? { acceptPossibleDataLoss: true } : {}),
+          }),
+      }
+    )
+  }
+  const rows = [
+    ["Node " + p.localNodeId + " · Local", words(p.role), p.localDurableIndex, p.localAppliedIndex],
+    [
+      "Node " + other,
+      p.activeNodeId === other ? "Active" : "Passive",
+      p.peerDurableIndex ?? "Unknown",
+      p.peerAppliedIndex ?? "Unknown",
+    ],
+  ]
+  root.replaceChildren(
+    title(
+      "Redundancy",
+      p.pairId + " · Epoch " + p.epoch,
+      admin && button("Switch active", switchNode, "network", "primary", { disabled: !enabled })
+    ),
+    div(
+      "stats",
+      stat(
+        "Active node",
+        p.activeNodeId ? "Node " + p.activeNodeId : "Unknown",
+        p.writable ? "Writes accepted here" : "Local reads only",
+        "server"
+      ),
+      stat(
+        "Replication",
+        words(p.state),
+        p.lastContact ? "Contact " + time(p.lastContact) + " UTC" : "No peer contact",
+        "network"
+      ),
+      stat("Log lag", p.lagEntries ?? "Unknown", "Entries between nodes", "db"),
+      stat("Verified index", p.lastVerifiedIndex ?? "Pending", "Last matching snapshot", "check")
+    ),
+    activityPanel(state.status.cluster.nodes),
+    section("Replication progress", table(["Member", "Role", "Durable index", "Applied index"], rows)),
+    section(
+      "Pair settings",
+      table(
+        ["Setting", "Value"],
+        [
+          ["Acknowledgment timeout", p.settings.ackTimeoutMs + " ms"],
+          ["Settings revision", p.settings.revision],
+          ["Snapshot transfer", bytes(p.snapshotBytes) + " / " + bytes(p.snapshotTotal)],
+          ["Preserved epochs", p.preservedEpochs.join(", ") || "None"],
+          [
+            "Last operation",
+            p.currentOperation
+              ? words(p.currentOperation.phase) + " · " + p.currentOperation.requestId
+              : "None",
+          ],
+        ]
+      ),
+      admin && button("Edit timeout", edit, "settings", "", { disabled: !enabled })
+    ),
+    ...(admin &&
+    !disconnected &&
+    (p.state === "WAITING_FOR_CONFIRMATION" || (p.state === "ALONE" && p.role === "PASSIVE"))
+      ? [
+          section(
+            "Manual recovery",
+            note("Use only after fencing the other node."),
+            button(
+              p.role === "PASSIVE" ? "Emergency promotion" : "Confirm active",
+              recover,
+              "alert",
+              "danger"
+            )
+          ),
+        ]
+      : [])
+  )
+}
+
 function stat(label, value, info, symbol) {
   return div(
     "card stat",
@@ -242,13 +412,105 @@ function stat(label, value, info, symbol) {
     span("stat-info", info)
   )
 }
+const taskNames = {
+  VERIFY_REPLICA: "Comparing replicas",
+  CHECKPOINT: "Writing checkpoint",
+  COMPACTION: "Compacting Parquet files",
+  INSTALL_SNAPSHOT: "Installing snapshot",
+  CHECK_FILE: "Verifying file integrity",
+}
+function cpuUsage(n) {
+  const cores = n.latest?.cpuCores
+  if (cores == null) return "CPU —"
+  const share = n.logicalCpus ? " · " + number((100 * cores) / n.logicalCpus) + "%" : ""
+  return "CPU " + number(cores) + (number(cores) === "1" ? " core" : " cores") + share
+}
+function progress(label, value, total, format = number) {
+  return div(
+    "work-progress",
+    div("work-line", span("", label), span("muted", format(value) + " / " + format(total))),
+    el("progress", { "aria-label": label, max: Number(total), value: Number(value) })
+  )
+}
+function nodeWork(n) {
+  const local = n.id === state.status.localNode.id
+  const pair = state.status.redundancy
+  const role = pair ? (n.id === pair.activeNodeId ? "Active" : "Passive") : words(n.role)
+  const name = "Node " + n.id
+  const heading = div(
+    "work-line",
+    div(
+      "actions",
+      el("strong", null, name),
+      pill(role, role === "Active" || role === "Leader" ? "blue" : ""),
+      local && span("muted", "Local")
+    ),
+    n.health !== "UNREACHABLE" &&
+      el(
+        "span",
+        { class: "cpu", title: "Process CPU in busy cores and share of available logical CPUs" },
+        cpuUsage(n)
+      )
+  )
+  if (n.health === "UNREACHABLE") return div("node-work", heading, note("Unreachable · activity unknown"))
+  const tags = n.tagIndexes
+  const job = tags?.current
+  const labels = (n.backgroundTasks || []).map((k) => taskNames[k] || words(k))
+  const pending = tags && tags.totalTables - tags.readyTables - tags.skippedTables
+  if (job) labels.unshift("Building tag indexes")
+  else if (pending > 0) labels.push("Tag indexes pending")
+  if (n.snapshot && !n.backgroundTasks?.includes("INSTALL_SNAPSHOT")) labels.push("Receiving snapshot")
+  if (n.latest?.activeQueries)
+    labels.push(
+      number(n.latest.activeQueries) + (n.latest.activeQueries === 1 ? " active query" : " active queries")
+    )
+  const source = job?.table ? job.database + "." + job.table : "Current table"
+  return div(
+    "node-work",
+    heading,
+    div(
+      "work-status",
+      labels.length
+        ? labels.map((label) => pill(label, "green"))
+        : span("muted", "No monitored work in progress")
+    ),
+    tags?.totalTables > 0 &&
+      div(
+        "work-line",
+        span("", "Tag indexes"),
+        span(
+          "muted",
+          number(tags.readyTables) + " / " + number(tags.totalTables) + " ready",
+          tags.skippedTables > 0 && " · " + number(tags.skippedTables) + " skipped"
+        )
+      ),
+    job &&
+      div(
+        "work-details",
+        el("code", { title: source }, source),
+        progress("Segments", job.completedSegments, job.totalSegments),
+        note("Started " + time(job.startedAt) + " UTC · Reads remain available while indexing.")
+      ),
+    n.snapshot && progress("Snapshot", n.snapshot.transferredBytes, n.snapshot.totalBytes, bytes)
+  )
+}
+function activityPanel(nodes) {
+  return section("Node activity", div("work-grid", nodes.map(nodeWork)), null, "work-panel")
+}
 function nodeTable(cluster) {
   const latest = cluster.nodes.find((n) => n.id === cluster.leaderId)?.commitIndex
   const rows = cluster.nodes.map((n) => {
     const lag = latest != null && n.appliedIndex != null ? BigInt(latest) - BigInt(n.appliedIndex) : null
     return [
       button("Node " + n.id, () => nodeInfo(n), "server", "inline"),
-      pill(words(n.role), n.role === "LEADER" ? "blue" : ""),
+      pill(
+        state.status.redundancy
+          ? n.id === state.status.redundancy.activeNodeId
+            ? "Active"
+            : "Passive"
+          : words(n.role),
+        n.role === "LEADER" ? "blue" : ""
+      ),
       span("health " + (n.health === "HEALTHY" ? "good" : "warn"), span("dot"), words(n.health)),
       number(n.durableIndex),
       number(n.appliedIndex),
@@ -290,6 +552,7 @@ function nodeTable(cluster) {
 }
 function nodeInfo(n) {
   const list = [
+    ["Process usage", cpuUsage(n)],
     ["Member", n.voter ? "Voter" : "Learner"],
     ["Readiness", n.ready == null ? "Unknown" : n.ready ? "Ready" : "Not ready"],
     ["Last seen", n.lastSeenAt ?? "Unknown"],
@@ -312,6 +575,7 @@ let overviewRun = 0
 async function overview(root) {
   const revision = ++overviewRun
   const { cluster: c, localNode } = state.status
+  metric ??= state.status.redundancy ? "cpuCores" : "pointsPerSecond"
   if (!c.nodes.some((n) => n.id === selected)) selected = localNode.id
   const node = c.nodes.find((n) => n.id === selected)
   const info = node?.latest
@@ -389,7 +653,7 @@ async function overview(root) {
   const x = $(".scroll", root)?.scrollLeft || 0
   root.replaceChildren(
     title(
-      "Cluster overview",
+      state.status.redundancy ? "Pair overview" : "Cluster overview",
       "Health and activity across " + c.nodes.length + (c.nodes.length === 1 ? " node" : " nodes"),
       choices,
       can("DATA_READ") &&
@@ -407,7 +671,9 @@ async function overview(root) {
       stat(
         "Ready nodes",
         ready + " / " + c.nodes.length,
-        c.leaderId ? "Leader · Node " + c.leaderId : "No confirmed leader",
+        c.leaderId
+          ? (state.status.redundancy ? "Active · Node " : "Leader · Node ") + c.leaderId
+          : "No confirmed leader",
         "network"
       ),
       stat(
@@ -429,7 +695,8 @@ async function overview(root) {
         "db"
       )
     ),
-    section("Node " + selected + " activity", chart, div("actions", picker, period), "activity"),
+    activityPanel(state.status.redundancy ? c.nodes : [node]),
+    section("Node " + selected + " history", chart, div("actions", picker, period), "activity"),
     nodeTable(c)
   )
   $(".scroll", root).scrollLeft = x

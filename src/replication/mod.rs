@@ -10,6 +10,7 @@ pub mod log;
 pub mod machine;
 pub mod membership;
 pub mod network;
+pub mod pair;
 pub mod rpc;
 
 impl std::fmt::Display for Command {

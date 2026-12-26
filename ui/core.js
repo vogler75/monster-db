@@ -269,7 +269,9 @@ export async function download(path, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
 export const state = { status: null, db: null, route: "overview", page: 0 }
-export const can = (permission) => state.status?.viewer?.permissions.includes(permission)
+export const can = (permission) =>
+  state.status?.viewer?.permissions.includes(permission) &&
+  !(state.status?.redundancy && !state.status.redundancy.writable && permission.endsWith("_WRITE"))
 // Plain HTTP on a private LAN can lack randomUUID. Query jobs need a unique request ID.
 export const requestId = () =>
   crypto.randomUUID?.() ??

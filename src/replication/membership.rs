@@ -91,13 +91,17 @@ pub async fn digest(n: &Replica, nonce: &str) -> io::Result<String> {
         .filter(|(k, _, _)| k == nonce)
         .ok_or_else(|| err("missing verification pin"))?
         .2;
-    tokio::task::spawn_blocking(move || s.fingerprint())
-        .await
-        .map_err(err)?
-        .map_err(err)
+    let work = n.store.work.verifying.start();
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        s.fingerprint()
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }
 
-async fn compare(n: &Replica, id: u64, peer: &Peer) -> Result<(u64, String)> {
+pub(super) async fn compare(n: &Replica, id: u64, peer: &Peer) -> Result<(u64, String)> {
     let deadline = Instant::now() + Duration::from_secs(90);
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let state = loop {
@@ -129,7 +133,32 @@ async fn compare(n: &Replica, id: u64, peer: &Peer) -> Result<(u64, String)> {
         }
         sleep(Duration::from_millis(80)).await;
     };
+    compare_pinned(n, id, peer, state, nonce).await
+}
+
+/// Caller holds the proposal gate and has already checked peer progress.
+pub(super) async fn compare_locked(n: &Replica, id: u64, peer: &Peer) -> Result<()> {
+    let state = n.store.state.load_full();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let held: bool = n
+        .net
+        .post(id, peer, "pin", &(&nonce, state.index), QUICK)
+        .await
+        .map_err(|_| Error::unavailable("pair verification unavailable"))?;
+    if !held {
+        return Err(Error::unavailable("peer moved during switch"));
+    }
+    compare_pinned(n, id, peer, state, nonce).await.map(|_| ())
+}
+async fn compare_pinned(
+    n: &Replica,
+    id: u64,
+    peer: &Peer,
+    state: Arc<State>,
+    nonce: String,
+) -> Result<(u64, String)> {
     let index = state.index;
+    let _verification = n.store.work.verifying.start();
     let (here, there) = tokio::join!(
         tokio::task::spawn_blocking(move || state.fingerprint()),
         n.net
@@ -159,9 +188,9 @@ fn check(n: &Replica, id: &Identity, edit: &Edit) -> Result<()> {
     {
         return Err(Error::forbidden());
     }
-    if c.single() {
+    if c.single() || c.pair() {
         return Err(Error::unsupported(
-            "standalone mode does not support cluster changes",
+            "standalone and pair modes do not support cluster changes",
         ));
     }
     if edit.node_id == 0 || (edit.action != Action::Promote && edit.replace_id.is_some()) {

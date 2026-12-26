@@ -246,6 +246,8 @@ Verify file and directory synchronization and atomic replacement separately on W
 
 ## 6. Cluster operation and boundaries
 
+[Pair mode](redundancy.md) uses a single voter and a read-only learner. The pair monitor verifies the peer identity, role epoch and logical fingerprint. A planned switch fences writes before changing membership. Manual recovery requires external fencing. The following majority and election guarantees apply to multi-voter clusters.
+
 **First startup.** The standard lab uses a shared cluster ID and three Raft addresses. The replicated profile accepts 3 to 31 voters and uses strict majorities for larger sets. Only node 1, explicitly marked during initial setup, initializes shared membership with all three votes. The others wait for Raft. No node forms a new cluster automatically on a connection failure. On restart, membership comes from persistent Raft storage. An empty replacement node needs a controlled join.
 
 **Failure.** Losing one node leaves two votes. An isolated former leader fails its read barrier. The majority elects a new leader and rejects foreign cluster IDs. A single node can acknowledge neither SQL changes nor batches. A two-voter configuration would stop accepting writes after its first failure. Two durable copies are the minimum acknowledgment condition. Three votes provide availability during a single failure.

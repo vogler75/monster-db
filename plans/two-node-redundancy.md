@@ -2,11 +2,13 @@
 
 **Goal** — Run MonsterDB on two servers as an active/passive pair. The active accepts writes and ships its write-ahead log to the passive. The passive answers queries. After an outage the returning node synchronizes itself, including Parquet files where needed.
 
-**Status** — Proposed, not implemented. Steps 1 and 4 depend on OpenRaft behavior that needs a prototype first.
+**Status** — Manual active/passive mode implemented and tested locally. See the [operator guide](../docs/redundancy.md) for current behavior and limitations.
+
+**Agreed client behavior** — One writer. All public data interfaces read locally on the passive. Reject writes there, even for administrators. Never proxy, redirect, queue for later delivery or migrate sessions. A client chooses the active endpoint for its next write. See the [local acceptance suite](pair-acceptance.md) and [GraphQL contract](../api/schema.graphql).
 
 ## Starting point
 
-A deployment is either standalone or has [3 to 31 voters](../docs/operations.md#deployment-choices). Two voters would stop accepting writes after the first failure. The replication layer already provides most of the transport.
+Before pair mode a deployment was either standalone or had [3 to 31 voters](../docs/operations.md#deployment-choices). Two voters would stop accepting writes after the first failure. The replication layer already provides most of the transport.
 
 | Need | Today |
 | --- | --- |
@@ -32,7 +34,7 @@ The active is the **only voter**, the passive a **permanent learner**. Both hold
 | Fork point | Last log ID the passive had received when it was promoted. |
 | Diverged | A former active holds log entries after the fork point. |
 
-Each node stores a **pair record** in `raft.redb` with the epoch, the active node ID, the fork point and whether the partner was in sync.
+Each node stores a **pair record** in `raft.redb` with the epoch, active node ID, timeout, revision, single-copy flag, pending switch and operation history.
 
 ### Acknowledging writes
 
@@ -44,7 +46,7 @@ Each node stores a **pair record** in `raft.redb` with the epoch, the active nod
 
 - `Replica::submit` waits after the local commit until the replication metrics show the passive at that log index. After `ack_timeout_ms`, 2,000 by default, the pair changes to `ALONE`.
 - Store the change to `ALONE` durably **before** acknowledging the first write with one copy.
-- Return to `IN_SYNC` once the passive has reached the current index. New writes then wait again.
+- On first join and after recovery, pin a common applied index and compare logical fingerprints across all databases, including normal tables, schema, measurements, tombstones, settings and retry state. Record that verified index. Require a matching log ID and durable catch-up to the current commit barrier before returning to `IN_SYNC`. Never infer durability from bytes sent or an applied row count. Prototype the follower's flush acknowledgment explicitly. New writes then wait again.
 - A write is visible on the active slightly before its acknowledgment. If the active fails in between, the outcome is unknown to the client, as today. An `Idempotency-Key` makes the retry safe.
 
 This deliberately relaxes the [redundancy goal](design-goals.md#requirements) of two copies for every acknowledged write. It applies only to the pair profiles. Clusters with three or more voters keep the strict rule.
@@ -57,11 +59,26 @@ This deliberately relaxes the [redundancy goal](design-goals.md#requirements) of
 - Report `default_transaction_read_only` and `in_hot_standby` over PostgreSQL. Drivers with several hosts can then find the active through `target_session_attrs=read-write`.
 - `/health/leader` succeeds only on the active, so the [HAProxy example](../examples/haproxy.cfg) keeps working for writes. `/health/ready` also succeeds on a usable passive.
 
+### Client sessions and the write fence
+
+Enforce one admission rule in the shared command path, covering all protocol adapters. Check authorization first. A writer must hold the local active role and the current epoch when its command enters the ordered log. Recheck under the same gate used to close admission at switchover. Pair replication traffic and authenticated recovery controls use dedicated paths. The ordinary cluster forwarding path is disabled for pairs.
+
+| Interface | Passive behavior |
+| --- | --- |
+| PostgreSQL | Allow local reads. Reject DML, DDL, COPY FROM, write transactions and prepared writes at execution with `25006`. A client cannot clear read-only mode. Return an active endpoint hint only when known and authorized. |
+| Influx, Prometheus and HTTP | Serve local read queries, including POST queries. Reject Line Protocol, mutating InfluxQL, bulk uploads and any enabled ingestion route with HTTP 409 and code `READ_ONLY` before accepting a payload. No redirects. Unsupported routes remain unsupported. |
+| GraphQL and dashboard | Allow introspection, local status, subscriptions, catalog browsing, read-only query creation, pagination and cancellation of the caller's own jobs. Reject data, schema, settings, export and membership changes with `extensions.code = READ_ONLY`. Classify by actual operation, including SQL inside a resolver. |
+| Internal replication | Only the authenticated partner can install a snapshot or replay the current epoch's entries. This never grants client write privileges. |
+
+Keep sockets, cursors, prepared statements and query jobs on the node that owns them. Existing reads may finish against a pinned snapshot. Reject new reads with an unavailable error until a node has a complete snapshot. A transaction remembers its starting epoch. Abort unfinished write transactions during a switch and require rollback before reuse. An old write must never succeed after demotion, even if the node becomes active again. Idle sessions see their local node's new role on their next statement. A new transaction on the promoted node may write. Do not retry a command with an unknown outcome without its original idempotency key.
+
 ### Changing the active
 
-**Planned switch.** Both nodes are running. Pause writes, wait until the passive has the last entry, then move the single vote through a normal Raft membership change. The former active stays as the learner. No data is lost and nothing needs rebuilding.
+**Planned switch.** Initiate only on the current active while both nodes are healthy and `IN_SYNC`. Require the expected pair ID, active ID, partner ID and epoch. Reject concurrent transitions. Persist the operation ID, close write admission, resolve in-flight commits, abort uncommitted writers and pin the final log ID. The passive must durably store and apply through that ID and verify the same logical state. Never fall back to one-copy acknowledgments during the switch.
 
-**Takeover after a failure.** An operator promotes the passive. In one durable redb transaction the passive:
+Persist a restart-safe fence on the old active **before** enabling the new writer. Transfer the single vote, increment the epoch once and retain the old active as learner. Confirm both roles and verify that the old active rejects writes before reporting success. Before transfer a failed switch can reopen the old writer only after proving the old epoch is still authoritative. After an ambiguous transfer both sides must fail closed until the persisted operation and epoch are reconciled. Never promote on a dashboard timeout. The prototype must prove these crash boundaries.
+
+**Takeover after a failure.** A cluster administrator first fences the former active from all client writes, for example by powering it off. A network split between the partners alone is insufficient. The operator then promotes the passive through the dedicated recovery operation with explicit confirmation of fencing and possible loss. In one durable redb transaction the passive:
 
 1. Keeps its entire received log, including entries it does not yet know to be committed.
 2. Appends a membership entry in a higher term with itself as the only voter and the partner as learner.
@@ -72,6 +89,8 @@ It then restarts Raft, elects itself and commits the log. Before confirming, sho
 ### Starting and rejoining
 
 Two nodes cannot distinguish a failed partner from a broken connection. Every node therefore contacts its partner **before** it starts Raft and accepts writes.
+
+One exception is initial provisioning. A fresh bootstrap or pair restore creates an initial epoch, one voter and a durable one-use authorization for node 1 to start alone. Consume it before the first write. Node 2 always starts empty as the designated learner and never self-bootstraps. An existing node must never recover this privilege by retrying bootstrap or restore.
 
 | Situation at startup | Result |
 | --- | --- |
@@ -123,32 +142,45 @@ Measure leases with monotonic clocks and include a safety margin. Without a witn
 
 The storage identity records whether a directory is standalone. An existing standalone database moves to a pair through [backup and restore](../docs/operations.md#backup-and-restore) with a new cluster ID. Direct conversion is a possible later addition.
 
+## GraphQL and dashboard
+
+The [management schema](../api/schema.graphql) includes the redundancy contract. It is tested against the existing GraphQL schema by [pair.test.cjs](../api/pair.test.cjs). No additional public port is needed.
+
+- Expose `redundancy` locally on both nodes, null outside pair mode. Return the last observed partner state with its timestamp. Unknown lag, partner progress and active identity stay null. Never show an unreachable peer as healthy. Update the dashboard via `redundancyChanged` with a five-second polling fallback.
+- Add a **Redundancy** panel and persistent header badge. Display the connected node, active node, role, epoch, write availability, last contact, replication lag, both durable and applied positions, verification index, snapshot bytes, divergence and visible single-copy warning. Distinguish the role from permission to write. A fenced active is read-only. Link to the partner explicitly without sharing credentials or moving a session.
+- Monitors may inspect status. Only a cluster administrator on the writable active can change the acknowledgment timeout. Show units, current effective value, revision and consequences of single-copy writes. Validate the 100–60,000 ms range, reject stale revisions, replicate the update and verify it after restart and promotion. Identity, ports, credentials and storage paths stay in local YAML. On the passive disable all data and settings edits. Keep the query editor available for reads.
+- **Switch active** is available only on the synchronized active. Show source, destination, pending transactions and expected epoch. Explain that connections stay on their original server. Require explicit confirmation. Submit `switchActive` once, follow the request ID through drain, sync, transfer and verification. Reconnect the status subscription to the same endpoint after interruption and poll `redundancyOperation`. Keep the old console open in read-only mode after success. Never replay a mutation on another host.
+- Keep **Emergency promotion** and **Confirm isolated active** separate from the planned switch. These narrowly scoped administrative controls are the only exceptions to the client write gate. Require a verified administrator, the expected epoch, identification of the fenced partner and explicit safety confirmations. A declaration is an operator assertion, not proof of fencing. Never expose takeover through anonymous LAN or cross-origin read access.
+- Persist operation receipts across restarts and role changes. The same request ID and payload returns the original operation. Reject reuse with different input, stale epochs, incorrect partners and simultaneous changes. Recheck authorization and state server-side. Audit actor, nodes, old/new epochs, request ID, barrier index, confirmations and outcome without credentials or SQL data.
+
 ## Implementation sequence
 
 ### 1. Prototype the risky parts
 
-- [ ] Force a learner to become the only voter by appending a membership entry, then restart and write. Cover a purged log and an uncommitted tail.
-- [ ] Cut a diverged log and rejoin from an earlier checkpoint. Also rejoin through a reset and snapshot. Confirm that OpenRaft accepts the node without `allow_log_reversion`.
-- [ ] Move the single vote between two running nodes with a normal membership change.
-- [ ] Decide from the results whether promotion can run inside the live process or needs a restart. Stop and revise this plan if OpenRaft cannot support one of these cases.
+- [x] Force a learner to become the only voter by appending a membership entry, then restart and write after log purge.
+- [ ] Exercise an explicitly staged uncommitted tail during emergency promotion.
+- [x] Preserve divergent history and rejoin through reset and replay or snapshot without enabling `allow_log_reversion`.
+- [x] Move the single vote between two running nodes with a normal membership change.
+- [x] Decide from the results whether promotion can run inside the live process or needs a restart. Stop and revise this plan if OpenRaft cannot support one of these cases.
 
 ### 2. Pair mode
 
-- [ ] Add the profiles, validation and pair record. Bootstrap node 1 as voter and admit node 2 as learner automatically.
-- [ ] Adapt the voter checks in [cluster.rs](../src/replication/cluster.rs), [membership.rs](../src/replication/membership.rs) and [log.rs](../src/replication/log.rs). Reject the general membership endpoint in pair mode.
-- [ ] Add the acknowledgment states and their durable change.
-- [ ] Regenerate the [configuration schema](../schemas/monsterdb-config.schema.json) and add a pair example.
+- [x] Add the profiles, validation and pair record. Bootstrap node 1 as voter and admit node 2 as learner automatically.
+- [x] Adapt the voter checks in [cluster.rs](../src/replication/cluster.rs), [membership.rs](../src/replication/membership.rs) and [log.rs](../src/replication/log.rs). Reject the general membership endpoint in pair mode.
+- [x] Add the acknowledgment states and their durable change.
+- [x] Regenerate the [configuration schema](../schemas/monsterdb-config.schema.json) and add a pair example.
 
 ### 3. Queries on the passive
 
-- [ ] Split current reads from local reads in `Backend::read`. Apply read-only behavior to SQL, HTTP, GraphQL and bulk imports.
-- [ ] Extend health probes, `/cluster/status`, GraphQL and the dashboard with role, epoch, state and lag.
+- [x] Split current reads from local reads in `Backend::read`. Apply read-only behavior to SQL, HTTP, GraphQL and bulk imports.
+- [x] Extend health probes, `/cluster/status`, GraphQL and the dashboard with role, epoch, state and lag.
 
 ### 4. Takeover and rejoin
 
-- [ ] Add the partner handshake before Raft starts, over the authenticated peer listener.
-- [ ] Add administrator commands for planned switch, promotion and confirming the active role. Each requires the expected epoch and writes an operational log entry.
-- [ ] Implement all three rejoin paths and the preserved writes.
+- [x] Load the durable epoch before starting Raft, check it on peer traffic and require the partner handshake before reopening writes after restart.
+- [x] Add administrator commands for planned switch, promotion and confirming the active role. Each requires the expected epoch and writes an operational log entry.
+- [x] Use incremental catch-up, snapshot transfer or archival and full reset according to history.
+- [x] Implement the GraphQL contract and dashboard controls above, then pass the [local acceptance gates](pair-acceptance.md) in both directions.
 
 **Steps 2 to 4 form the first release.** Do not ship pair mode without the startup handshake.
 
@@ -185,17 +217,21 @@ Run `cargo test --locked --all-features`, `cargo test --locked --manifest-path t
 
 ## Documentation
 
-- [ ] Add a pair guide covering setup, routing, takeover, rejoin and preserved writes. State clearly when only one copy exists.
-- [ ] Update the [design goals](design-goals.md#high-availability), [architecture](../docs/architecture.md#6-cluster-operation-and-boundaries), [operations](../docs/operations.md) and [configuration](../docs/configuration.md) guides.
-- [ ] Describe upgrades. Update the passive first, switch roles, then update the other node. Log entries from a newer version must not reach an older node.
+- [x] Add a pair guide covering setup, routing, takeover, rejoin and preserved writes. State clearly when only one copy exists.
+- [x] Update the [design goals](design-goals.md#high-availability), [architecture](../docs/architecture.md#6-cluster-operation-and-boundaries), [operations](../docs/operations.md) and [configuration](../docs/configuration.md) guides.
+- [x] Document coordinated upgrades and block replication across versions. Rolling upgrades remain deferred.
 
-## Decisions to confirm
+## Implementation notes
+
+The first implementation uses a durable switch intent and resumes it from the monitor. It fences replication before admitting a different epoch. Emergency promotion restarts the local service. A returning older active always archives its old state and rejoins from a reset, avoiding speculative truncation. Routine passive downtime uses normal log replay or a snapshot. Both binaries must have the same version. Upgrade both in a maintenance window. The optimization and witness work remains separate from manual failover.
+
+## First-version decisions
 
 | Question | Proposed default |
 | --- | --- |
 | What if the passive does not answer? | Continue alone after 2 seconds. A strict mode that stops writes could be optional. |
 | Who triggers a takeover? | An operator. Automatic only with a witness. |
-| Writes sent to the passive? | Reject them. Load balancers and drivers find the active. |
+| Writes sent to the passive? | Reject them on every data interface. No forwarding or session transfer. |
 | Active restarts and cannot reach its partner? | Wait for confirmation. This favors consistent data over availability. |
 
 ## Out of scope

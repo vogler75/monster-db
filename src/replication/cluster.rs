@@ -23,6 +23,7 @@ const WRITE_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Replica {
+    pub pair: Option<Arc<super::pair::Pair>>,
     pub monitor: Arc<crate::management::Monitor>,
     pub(crate) proposals: Arc<tokio::sync::RwLock<()>>,
     pub(crate) membership: Arc<tokio::sync::Mutex<()>>,
@@ -68,14 +69,23 @@ impl Replica {
             config.data_dir.display()
         );
         let disk = Disk::open(&config)?;
+        if config.pair() {
+            super::pair::recover(&config, &disk)?;
+        }
         let store = Store::open(disk.clone(), &config.database)?;
         let net = Transport::new(config.clone(), client);
+        if config.pair() {
+            net.pair_epoch.store(
+                super::pair::initial_epoch(&disk)?,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         let options = openraft::Config {
             cluster_name: config.cluster_id.clone(),
             heartbeat_interval: 160,
             election_timeout_min: 650,
             election_timeout_max: 1200,
-            install_snapshot_timeout: 120_000,
+            install_snapshot_timeout: if config.pair() { 3_600_000 } else { 120_000 },
             max_payload_entries: 64,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(config.checkpoint_interval),
             replication_lag_threshold: config.checkpoint_interval.max(64),
@@ -97,9 +107,23 @@ impl Replica {
             if raft.is_initialized().await? {
                 anyhow::bail!("refusing to bootstrap initialized storage")
             }
-            raft.initialize(config.initial()?).await?;
+            let mut initial = config.initial()?;
+            if config.pair() {
+                initial.remove(&2);
+            }
+            raft.initialize(initial).await?;
         }
+        let pair = if config.pair() {
+            Some(Arc::new(super::pair::Pair::open(
+                &config,
+                &store.disk,
+                bootstrap,
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
+            pair,
             monitor: Default::default(),
             proposals: Default::default(),
             membership: Default::default(),
@@ -135,9 +159,10 @@ impl Replica {
         let isolated = self.net.isolated.load(Ordering::Acquire);
         let ready = m.running_state.is_ok()
             && self.store.disk.fault.get().is_none()
-            && m.current_leader.is_some()
-            && voters.contains(&self.config.node_id)
-            && !isolated
+            && (self.config.pair()
+                || (m.current_leader.is_some()
+                    && voters.contains(&self.config.node_id)
+                    && !isolated))
             && m.last_applied.is_some()
             && applied >= commit;
         let s = &self.store;
@@ -175,7 +200,8 @@ impl Replica {
         {
             return Err(Error::unavailable("node is not an active voter"));
         }
-        if !self.config.single()
+        if !self.config.pair()
+            && !self.config.single()
             && (m.committed_membership_config.voter_ids().count() < 2
                 || m.membership_config.voter_ids().count() < 2)
         {
@@ -185,6 +211,7 @@ impl Replica {
             .ok_or_else(|| Error::unavailable("leader election in progress"))
     }
     pub async fn barrier(&self) -> Result<u64> {
+        self.allow_write()?;
         if self.leader()? != self.config.node_id {
             return Err(Error::unavailable("leadership changed"));
         }
@@ -199,6 +226,7 @@ impl Replica {
     }
     pub async fn submit(&self, command: Command) -> Result<Applied> {
         let _proposal = self.proposals.read().await;
+        self.allow_write()?;
         if self.leader()? != self.config.node_id {
             return Err(Error::unavailable("leadership changed"));
         }
@@ -227,6 +255,9 @@ impl Replica {
             .await
             .map_err(|_| Error::unavailable("commit outcome unknown after timeout"))?
             .map_err(|_| Error::unavailable("leadership changed, commit outcome unknown"))?;
+        if self.pair.is_some() {
+            self.ack_pair(response.log_id.index).await?;
+        }
         response.data
     }
     pub async fn checkpoint(&self, compact: bool) -> Result<u64> {
@@ -263,7 +294,22 @@ impl Replica {
 }
 #[async_trait::async_trait]
 impl Backend for Replica {
+    fn pair_role(&self) -> Option<(u64, bool)> {
+        self.pair
+            .as_ref()
+            .map(|p| (p.epoch(), self.allow_write().is_ok()))
+    }
     async fn read(&self) -> Result<Arc<State>> {
+        if self.pair.is_some() && self.allow_write().is_err() {
+            let s = self.store.state.load_full();
+            if s.index == 0
+                || self.store.disk.fault.get().is_some()
+                || self.metrics().running_state.is_err()
+            {
+                return Err(Error::unavailable("pair snapshot unavailable"));
+            }
+            return Ok(s);
+        }
         let id = self.leader()?;
         let height = if id == self.config.node_id {
             self.barrier().await?
@@ -292,9 +338,13 @@ impl Backend for Replica {
         .map_err(|_| Error::unavailable("local replica still catching up"))
     }
     async fn commit(&self, command: Command) -> Result<Applied> {
+        self.allow_write()?;
         let id = self.leader()?;
         if id == self.config.node_id {
             return self.submit(command).await;
+        }
+        if self.config.pair() {
+            return Err(Error::new("25006", "pair writes are never forwarded"));
         }
         command.check_size()?;
         self.net

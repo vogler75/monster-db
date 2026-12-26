@@ -116,7 +116,7 @@ async fn arbitrary_column_order_and_nullable_tags() {
     std::fs::write(m.meta.segment.path(dir.path()).unwrap(), m.data).unwrap();
     let block = Block::open(dir.path(), m.meta.segment.clone()).unwrap();
     t.attach(m.meta, block).unwrap();
-    t.build_tags().unwrap();
+    t.build_tags(|_| {}).unwrap();
     let mut tags = vec![];
     t.visit_tags(&Filter::default(), &[2], |rows| {
         tags.extend(rows);
@@ -253,10 +253,14 @@ async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
         .tables
         .get_mut("readings")
         .unwrap();
-    table.build_tags().unwrap();
+    let mut progress = Vec::new();
+    table.build_tags(|done| progress.push(done)).unwrap();
+    assert_eq!(progress, [0, 1, 2, 3]);
     table.directory = Default::default();
     std::fs::remove_file(&table.runs.values().next().unwrap().block.path).unwrap();
-    table.build_tags().unwrap();
+    table
+        .build_tags(|_| panic!("a cache hit must not report a rebuild"))
+        .unwrap();
     let db = state.database("lab").unwrap();
     let rows = select(db, "select distinct tag from readings", 10)
         .await
@@ -366,7 +370,7 @@ async fn joined_measurement_reads_sealed_files() {
     use crate::sql::{ddl, syntax};
     let (_dir, mut state) = fixture();
     let table = &state.databases["lab"].tables["readings"];
-    table.build_tags().unwrap();
+    table.build_tags(|_| {}).unwrap();
     for sql in [
         "CREATE TABLE sensors(name TEXT PRIMARY KEY, site TEXT)",
         "CREATE MEASUREMENT plant ON readings LEFT JOIN sensors ON name=tag TAGS(site) FIELDS(value)",

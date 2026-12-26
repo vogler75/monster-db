@@ -121,13 +121,20 @@ fn main() -> anyhow::Result<()> {
                 tracing::info!("loading archive {}", dir.display());
                 monsterdb::archive::install(&dir)?;
             }
-            tokio::runtime::Builder::new_multi_thread()
-                .thread_stack_size(8 << 20)
-                .worker_threads(6)
-                .max_blocking_threads(48)
-                .enable_all()
-                .build()?
-                .block_on(server::serve(cfg, bootstrap))?;
+            let mut first = bootstrap;
+            loop {
+                let restart = tokio::runtime::Builder::new_multi_thread()
+                    .thread_stack_size(8 << 20)
+                    .worker_threads(6)
+                    .max_blocking_threads(48)
+                    .enable_all()
+                    .build()?
+                    .block_on(server::serve(cfg.clone(), first))?;
+                if !restart {
+                    break;
+                }
+                first = false;
+            }
         }
         Action::Token => {
             let (token, hash) = monsterdb::auth::generate();

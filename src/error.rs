@@ -47,13 +47,21 @@ impl Error {
     pub fn forbidden() -> Self {
         Self::new("42501", "permission denied")
     }
+    /// Translate the write gate at HTTP and GraphQL write boundaries only. A
+    /// read-only mapped measurement is still a normal validation error.
+    pub fn public_write_gate(mut self) -> Self {
+        if self.code == "25006" {
+            self.code = "READ_ONLY".into();
+        }
+        self
+    }
     pub fn status(&self) -> u16 {
         match self.code.as_str() {
             "57P03" | "08006" | "53300" => 503,
             "57014" => 408,
             "42501" => 403,
             "28000" => 401,
-            "40001" | "23505" | "42P07" => 409,
+            "READ_ONLY" | "40001" | "23505" | "42P07" => 409,
             "54000" => 413,
             "XX000" => 500,
             _ => 400,

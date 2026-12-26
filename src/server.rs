@@ -89,6 +89,7 @@ async fn write(
     if !id.can_write() || !id.visible(&db) {
         return Err(Error::forbidden());
     }
+    app.node.allow_write().map_err(Error::public_write_gate)?;
     if params
         .get("rp")
         .is_some_and(|s| !s.is_empty() && s != "autogen")
@@ -133,7 +134,7 @@ async fn write(
         match app.node.commit(command).await {
             Err(e) if attempt < 2 && token.is_none() && e.code == "40001" => continue,
             result => {
-                result?;
+                result.map_err(Error::public_write_gate)?;
                 #[cfg(feature = "test-controls")]
                 crate::faults::crash(crate::faults::ACK);
                 return Ok(StatusCode::NO_CONTENT);
@@ -235,7 +236,11 @@ fn health(available: bool) -> impl IntoResponse {
 }
 async fn status(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
     auth::authenticate(&app.node.config, &headers)?;
-    Ok(Json(app.node.status()))
+    let mut status = serde_json::json!(app.node.status());
+    if let Some(p) = &app.node.pair {
+        status["redundancy"] = app.node.view_pair(p);
+    }
+    Ok(Json(status))
 }
 #[cfg(feature = "test-controls")]
 async fn test_control(
@@ -511,12 +516,33 @@ async fn tag_indexes(node: Replica) -> std::io::Result<()> {
             .load()
             .databases
             .values()
-            .flat_map(|db| db.tables.values())
-            .filter(|t| !t.runs.is_empty() && t.directory.get().is_none())
-            .cloned()
+            .flat_map(|db| {
+                db.tables
+                    .values()
+                    .filter(|t| !t.runs.is_empty() && t.directory.get().is_none())
+                    .map(|t| (db.name.clone(), t.clone()))
+            })
             .collect::<Vec<_>>();
-        for table in tables {
-            if let Err(e) = tokio::task::spawn_blocking(move || table.build_tags()).await? {
+        for (database, table) in tables {
+            let store = node.store.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                let built = table.build_tags(|done| {
+                    let mut current = store.work.tags.lock();
+                    current
+                        .get_or_insert_with(|| crate::activity::TagBuild {
+                            database: database.clone(),
+                            table: table.schema.name.clone(),
+                            started: value::now(),
+                            segments: table.runs.len(),
+                            done,
+                        })
+                        .done = done;
+                });
+                store.work.tags.lock().take();
+                built
+            })
+            .await?
+            {
                 tracing::warn!("tag index unavailable: {e}");
             }
         }
@@ -552,9 +578,13 @@ async fn integrity(node: Replica) -> std::io::Result<()> {
             let Some(block) = file.upgrade() else {
                 continue;
             };
-            tokio::task::spawn_blocking(move || block.scrub())
-                .await?
-                .map_err(std::io::Error::other)?;
+            let guard = node.store.work.checking_files.start();
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                block.scrub()
+            })
+            .await?
+            .map_err(std::io::Error::other)?;
         }
     }
 }
@@ -614,7 +644,7 @@ async fn stop_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
 }
-pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
+pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     let begun = Instant::now();
     let c = Arc::new(config);
     let channels = Channels::new(&c)?;
@@ -684,6 +714,9 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
         channels.pg,
         app.slots.clone(),
     ));
+    if node.pair.is_some() {
+        services.spawn(crate::replication::pair::monitor(node.clone()));
+    }
     services.spawn(maintenance(app));
     services.spawn(integrity(node.clone()));
     services.spawn(tag_indexes(node.clone()));
@@ -695,5 +728,5 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
     services.shutdown().await;
     node.raft.shutdown().await?;
     result?;
-    Ok(())
+    Ok(node.pair.as_ref().is_some_and(|p| p.restarting()))
 }

@@ -150,6 +150,7 @@ pub struct Config {
     pub export_dir: Option<PathBuf>,
     pub database: String,
     pub profile: String,
+    pub pair_timeout: Option<u64>,
     pub peers: BTreeMap<u64, Peer>,
     pub tls: Option<Tls>,
     pub accounts: Vec<Account>,
@@ -225,8 +226,11 @@ impl Config {
     pub fn local(&self) -> bool {
         matches!(
             self.profile.as_str(),
-            "local-test" | "standalone" | "lan-read-test"
+            "local-test" | "local-pair" | "standalone" | "lan-read-test"
         )
+    }
+    pub fn pair(&self) -> bool {
+        matches!(self.profile.as_str(), "local-pair" | "secure-pair")
     }
     pub fn single(&self) -> bool {
         self.profile == "standalone" || self.profile == "secure-standalone"
@@ -334,7 +338,21 @@ impl Config {
         {
             return Err(Error::invalid("invalid cluster or node identity"));
         }
-        if self.single() {
+        if self
+            .pair_timeout
+            .is_some_and(|t| !self.pair() || !(100..=60000).contains(&t))
+        {
+            return Err(Error::invalid(
+                "cluster.pair needs pair mode and ack_timeout_ms within 100..60000",
+            ));
+        }
+        if self.pair() {
+            if self.voters.len() != 2 || self.node_id > 2 || self.peers.keys().any(|id| *id > 2) {
+                return Err(Error::invalid(
+                    "pair requires exactly two endpoints and IDs 1 and 2",
+                ));
+            }
+        } else if self.single() {
             if self.node_id != 1 || self.voters.len() != 1 {
                 return Err(Error::invalid(
                     "standalone mode requires one local node with ID 1",
@@ -351,8 +369,10 @@ impl Config {
                     "use the secure profile with TLS and accounts",
                 ));
             }
-        } else if !matches!(self.profile.as_str(), "secure" | "secure-standalone")
-            || self.tls.is_none()
+        } else if !matches!(
+            self.profile.as_str(),
+            "secure" | "secure-pair" | "secure-standalone"
+        ) || self.tls.is_none()
             || self.accounts.is_empty()
             || self.test_controls
         {

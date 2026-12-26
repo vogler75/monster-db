@@ -7,6 +7,8 @@
 | Profile | Listeners and credentials | Replication |
 |---|---|---|
 | `standalone` | Loopback, no credentials. Created by `monsterdb init`. | One voter and one copy |
+| [`local-pair`](redundancy.md) | Loopback, no credentials | One active and one passive |
+| [`secure-pair`](redundancy.md) | TLS, accounts and peer fingerprints | One active and one passive |
 | `local-test` | Loopback, no credentials. Created by the cluster launcher. | Three voters in the standard lab |
 | `secure-standalone` | TLS, configured accounts and a private peer identity | One voter and one copy |
 | `secure` | TLS, configured accounts and mutually authenticated Raft RPC | 3 to 31 initial voters |

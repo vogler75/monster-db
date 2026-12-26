@@ -13,7 +13,7 @@ import {
   printSchema,
   lexicographicSortSchema,
 } from "graphql"
-import { fixture, testLab, until } from "./lab.mjs"
+import { fixture, testLab, until, subscribeOnce } from "./lab.mjs"
 
 const load = (path) => readFile(new URL(path, import.meta.url), "utf8")
 const operations = separateOperations(parse(await load("examples/dashboard.graphql")))
@@ -53,39 +53,7 @@ async function result(a, b, sql, options = {}) {
   assert.equal(page.jobId, job.id)
   return page
 }
-async function subscribe(n, name, variables = {}) {
-  const query = operation(name)
-  const ws = new WebSocket(n.admin.replace("http://", "ws://") + "/graphql", "graphql-transport-ws")
-  try {
-    return await new Promise((ok, fail) => {
-      const timer = setTimeout(() => fail(new Error("subscription timed out " + name)), 12000)
-      ws.addEventListener("open", () => ws.send(JSON.stringify({ type: "connection_init", payload: {} })))
-      ws.addEventListener("error", (event) => {
-        clearTimeout(timer)
-        fail(event.error)
-      })
-      ws.addEventListener("message", (e) => {
-        const msg = JSON.parse(e.data)
-        if (msg.type === "connection_ack") {
-          ws.send(
-            JSON.stringify({
-              id: "test",
-              type: "subscribe",
-              payload: { query, variables, operationName: name },
-            })
-          )
-        }
-        if (msg.type === "next" || msg.type === "error") {
-          clearTimeout(timer)
-          if (msg.type === "error" || msg.payload.errors) fail(new Error(JSON.stringify(msg)))
-          else ok(Object.values(msg.payload.data)[0])
-        }
-      })
-    })
-  } finally {
-    ws.close()
-  }
-}
+const subscribe = (n, name, variables) => subscribeOnce(n, name, operation(name), variables)
 async function contract(n) {
   const contract = buildSchema(await load("schema.graphql"))
   const exported = buildClientSchema(await n.data(getIntrospectionQuery()))
@@ -102,6 +70,13 @@ await testLab(async (lab, leader) => {
   await contract(a)
   console.info("GraphQL introspection matches api/schema.graphql")
   const dash = await call(a, "Dashboard")
+  assert.equal(dash.redundancy, null)
+  assert.equal(await call(a, "PairOperation"), null)
+  await assert.rejects(subscribe(a, "PairChanged"), /no longer available/)
+  for (const name of ["SwitchActive", "PromotePassive", "ConfirmActive", "PairSettings"]) {
+    const rejected = await a.graphql(operation(name), variables[name], name)
+    assert.match(rejected.errors[0].message, /pair mode required/)
+  }
   assert.equal(dash.localNode.id, String(a.id))
   assert.equal(dash.cluster.leaderId, String(leader.id))
   assert.equal(dash.cluster.quorum, "AVAILABLE")
