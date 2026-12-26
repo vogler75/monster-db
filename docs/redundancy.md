@@ -25,6 +25,8 @@ Open **Overview** on either endpoint. **Ready nodes** counts the nodes reporting
 
 Tag caches are derived locally. A newly copied replica can be IN_SYNC and serve reads while it builds them. Tag lookups may take longer during this period. Completed caches are reused on restart when their segment hashes still match. An interrupted table may need another scan. Avoid repeatedly restarting the worker while it is making progress. A difference in cache counts alone does not require a reseed or a role switch.
 
+During sustained ingestion the active can commit a batch before it finishes applying the rows. Readiness can briefly fall during this interval. Both dashboards check the writer's role and availability independently of the applied position. If the passive loses contact with the active, the dashboard warns that local results may be stale. After a disconnect each node logs a warning once and reports recovery with the outage duration when contact resumes.
+
 ## Write guarantees
 
 One Raft voter commits locally and streams to a nonvoting learner. A new replica receives missing immutable segments plus the log tail. A logical comparison at a common applied index establishes synchronization. While synchronized the active waits for the passive's durable and applied positions before replying. If the wait expires, the active records single-copy mode and may acknowledge with only its own disk. The initial timeout is 2,000 ms. Change it in Redundancy while synchronized (100–60,000 ms). The persisted revision takes precedence over YAML.

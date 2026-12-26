@@ -125,6 +125,31 @@ function uninitialized(cluster) {
     ? "This data directory is not initialized. If this is a new database, stop the server and start it once with --bootstrap."
     : "This node has not joined a cluster yet. For a new cluster, start only node 1 once with --bootstrap."
 }
+function statusNotice(cluster, pair, localNode) {
+  if (disconnected) return "Connection lost. Showing the last known state. Reconnecting…"
+  if (pair) {
+    if (pair.state === "SWITCHING") return "Switching active nodes. Writes are temporarily paused."
+    if (pair.state === "WAITING_FOR_CONFIRMATION")
+      return "Waiting for the other node to confirm the active role. Writes are paused."
+    if (pair.role === "PASSIVE" && (pair.state === "ALONE" || cluster.quorum !== "AVAILABLE")) {
+      return localNode.ready
+        ? "Waiting for the active node. Local reads remain available, but data may be outdated until replication resumes."
+        : "Waiting for the active node. The local replica is not ready for reads."
+    }
+    if (pair.state !== "IN_SYNC")
+      return pair.writable
+        ? "Redundancy degraded. Writes may have only one durable copy."
+        : "This node is read-only. Its data may be behind the active node."
+    if (cluster.quorum !== "AVAILABLE")
+      return "Checking the active node. The latest replication status could not be confirmed."
+    return null
+  }
+  if (cluster.quorum === "AVAILABLE") return null
+  if (cluster.quorum === "UNKNOWN" && cluster.term === "0") return uninitialized(cluster)
+  return (
+    "Quorum is " + words(cluster.quorum).toLowerCase() + ". Only local diagnostics can be treated as current."
+  )
+}
 function chrome() {
   const { cluster, localNode } = state.status
   const valid = cluster.quorum === "AVAILABLE" && !disconnected
@@ -162,33 +187,8 @@ function chrome() {
     el("strong", null, page),
     ...(pair ? [pill(pair.writable ? "Active · writable" : "Read only", pair.writable ? "blue" : "")] : [])
   )
-  $("#notice").replaceChildren(
-    ...(pair && !disconnected && pair.state !== "IN_SYNC"
-      ? [
-          div(
-            "notice",
-            icon("alert"),
-            pair.writable
-              ? "Redundancy degraded. Writes may have only one durable copy."
-              : "This node is read-only. Its data may be behind the active node."
-          ),
-        ]
-      : valid
-        ? []
-        : [
-            div(
-              "notice",
-              icon("alert"),
-              disconnected
-                ? "Connection lost. Showing the last known state. Reconnecting…"
-                : cluster.quorum === "UNKNOWN" && cluster.term === "0"
-                  ? uninitialized(cluster)
-                  : "Quorum is " +
-                    words(cluster.quorum).toLowerCase() +
-                    ". Only local diagnostics can be treated as current."
-            ),
-          ])
-  )
+  const notice = statusNotice(cluster, pair, localNode)
+  $("#notice").replaceChildren(...(notice ? [div("notice", icon("alert"), notice)] : []))
   $("#tools").replaceChildren(
     el(
       "button",

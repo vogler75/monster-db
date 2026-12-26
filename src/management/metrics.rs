@@ -202,8 +202,16 @@ pub fn local(n: &Replica, id: &Identity) -> J {
         "LEADER" | "FOLLOWER" | "CANDIDATE" | "LEARNER" => s.role.as_str(),
         _ => "UNKNOWN",
     };
+    // Private observation field. A writer can be applying a committed batch
+    // (ready=false) without losing its vote, admission or leadership.
+    let pair_writer = n.config.pair()
+        && role == "LEADER"
+        && s.applied_index > 0
+        && n.allow_write().is_ok()
+        && n.leader().ok() == Some(s.node_id);
     json!({
         "id":s.node_id.to_string(),"role":role,"voter":s.voters.contains(&s.node_id),
+        "pairWriter":pair_writer,
         "health":if s.ready{"HEALTHY"}else{"DEGRADED"},"lastSeenAt":timestamp(value::now()),"version":env!("CARGO_PKG_VERSION"),"ready":s.ready,
         "durableIndex":s.durable_index.to_string(),"commitIndex":s.commit_index.to_string(),"appliedIndex":s.applied_index.to_string(),
         "checkpointIndex":s.checkpoint_index.to_string(),
@@ -253,8 +261,7 @@ pub async fn cluster(n: &Replica, id: &Identity) -> Result<J> {
     // A passive can read its own snapshot even after the active vanishes.
     // Never infer a live writer from that local read alone.
     let leader_seen = nodes.iter().any(|peer| {
-        peer["role"] == "LEADER"
-            && peer["ready"] == true
+        peer["pairWriter"] == true
             && peer["id"].as_str().and_then(|v| v.parse().ok()) == s.leader_id
     });
     let current = barrier.is_ok()

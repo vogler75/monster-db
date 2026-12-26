@@ -20,6 +20,7 @@ npm ci --prefix api
 npm --prefix api test
 npm --prefix api run test:pair-fixture
 npm --prefix api run test:pair
+npm --prefix api run test:pair-ingest
 npm --prefix api run test:pair-secure
 ```
 
@@ -61,6 +62,7 @@ Allow 90 seconds per small convergence check and one hour per large transfer or 
 | P12 | Leave an unreplicated event on the failed active. Crash during promotion and after archival on the returning node. | The promoted node accepts a new event. Both live copies exclude the divergent event and the former writer reports its archived epoch. |
 | P13 | Query the active from the passive and vice versa, before and after a switch. Repeat the status check with a monitor account on a secure pair. Stop the active on a disposable pair. | Both can report remote readiness and metric history when healthy. The remaining readable passive reports an unreachable peer and no available writer. Monitoring grants no access to admin operations. |
 | P14 | Watch a newly restored SCADA node while the other has a warm tag cache. Open both dashboards. | Both report the same indexing node. Its current table and segment progress advance automatically. The pair can be IN_SYNC while indexing. Once finished, the current job clears and CPU drops. Counts and selected readings match on both nodes. A cached restart skips completed scans. |
+| P15 | Poll both dashboards while ingesting 100,000 points in ten batches. Sample the interval between commit and application. Stop the active separately in the browser test. | A confirmed writer remains visible during application. Both SQL counts match. A real outage clears the leader and the passive warns that local data may be stale. |
 
 For each failure keep the request ID, pair ID, logs, epoch, commit and applied indexes and the original archive. Never treat a single-host run as proof of hardware fault isolation.
 

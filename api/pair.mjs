@@ -295,12 +295,15 @@ async function interruptedSwitch(a, b, phase) {
   console.info("PASS restart at switch " + phase)
 }
 
-async function dashboardSwitch(a, b) {
+async function openBrowser() {
   const { chromium } = await import("playwright-core")
-  const browser = await chromium.launch({
+  return chromium.launch({
     executablePath: process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
     headless: true,
   })
+}
+async function dashboardSwitch(a, b) {
+  const browser = await openBrowser()
   const errors = []
   try {
     const [active, passive] = await Promise.all(
@@ -601,6 +604,23 @@ async function run() {
       assert.equal(offline.cluster.quorum, "UNAVAILABLE")
       assert.equal(offline.cluster.nodes[1].health, "UNREACHABLE")
       assert.equal(offline.cluster.nodes[0].ready, true)
+      if (process.env.MDB_PAIR_UI) {
+        const browser = await openBrowser()
+        try {
+          const page = await browser.newPage()
+          await page.goto(a.admin + "/ui/")
+          await page
+            .locator("#notice")
+            .getByText("Waiting for the active node.", { exact: false })
+            .waitFor({ timeout: 15000 })
+          const message = await page.locator("#notice").innerText()
+          assert.match(message, /Local reads remain available/)
+          assert.doesNotMatch(message, /quorum/i)
+          console.info("PASS passive dashboard explains stale reads during an active outage")
+        } finally {
+          await browser.close()
+        }
+      }
       const standby = await connect(a)
       assert.equal((await standby.query("SELECT count(*) n FROM " + prefix + "_events")).rows[0].n, "3")
       await rejectWrites(standby, a)

@@ -7,6 +7,7 @@
     "test": "node --test schema.test.cjs config.test.cjs pair.test.cjs docs.test.cjs && node report.mjs --check",
     "test:pair-secure": "node secure.mjs --pair",
     "test:pair": "node pair.mjs --small",
+    "test:pair-ingest": "node pair-ingest.mjs",
     "test:pair-fixture": "node pair.mjs --fixture",
     "test:pair-recheck": "node pair.mjs --recheck",
     "test:pair-scada": "node pair.mjs --scada",
