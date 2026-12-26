@@ -76,6 +76,8 @@ Update all nodes of a cluster before the first use. Version 0.2.0 and earlier ca
 
 ## Upgrading to 0.4
 
+MonsterDB **0.4.1** lets both local active-active writers accept anonymous LAN reads and writes scoped to a database and allowed network ranges. Access remains disabled by default. Upgrade both writers before enabling LAN grants and validate each configuration.
+
 MonsterDB **0.4.0** adds two ways to replicate data between two machines. [Compare the replication modes](replication-modes.md) to choose which sites can keep writing during a network outage.
 
 - **[Active/passive](redundancy.md)** gives one writer a readable standby. Switch roles while synchronized or recover manually after fencing a failed writer. The passive rejects writes and can serve stale reads. The active can acknowledge a single durable copy during an outage.
@@ -87,7 +89,7 @@ MonsterDB **0.4.0** adds two ways to replicate data between two machines. [Compa
 The [upgrade test](testing.md#upgrade-check) passed from 0.3.1 to 0.4.0 on Windows for both a standalone database and a three-voter cluster. It checked Parquet data, recent log entries, JSON projections and retry history through two restarts.
 
 1. Stop application writes and make a [verified backup](#backup-and-restore) with the old binary. Keep the existing YAML files and data directories.
-2. Stop all nodes. Install 0.4.0 on every node and run `monsterdb validate --config node.yaml` against each existing configuration. Use a coordinated restart for a cluster.
+2. Stop all nodes. Install the same 0.4.x version on every node and run `monsterdb validate --config node.yaml` against each existing configuration. Use a coordinated restart for a cluster.
 3. Start each node with `monsterdb serve --config node.yaml` without `--bootstrap`. Check the version and readiness in the dashboard, verify quorum for a cluster and confirm recent rows and measurements before resuming writes.
 
 ### Move existing data to two nodes
