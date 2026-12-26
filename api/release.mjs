@@ -30,6 +30,8 @@ async function base() {
   throw Error("No free set of four ports")
 }
 
+// The package check must exercise the files users receive, even when run from a source checkout.
+const assets = process.argv[2] ?? root
 const lab = await Lab.create({ size: 1, controls: false })
 const cli = (...args) =>
   promisify(execFile)(binary, args, { cwd: lab.dir, windowsHide: true, timeout: 30000 })
@@ -54,11 +56,11 @@ try {
   }
   await writeFile(defaults, defaultsYaml)
   await cli("validate", "--config", defaults)
-  for (const suffix of [1, 2]) {
-    const example = join(root, "examples", "active-active-" + suffix + ".yaml")
+  for (const name of ["pair", "active-active-1", "active-active-2"]) {
+    const example = join(assets, "examples", name + ".yaml")
     await cli("validate", "--config", example)
   }
-  const schema = await readFile(new URL("../schemas/monsterdb-config.schema.json", import.meta.url), "utf8")
+  const schema = await readFile(join(assets, "schemas", "monsterdb-config.schema.json"), "utf8")
   assert.deepEqual(JSON.parse((await cli("config", "schema")).stdout), JSON.parse(schema))
   await assert.rejects(cli("config", "defaults", "--format", "json"))
   for (const name of ["old.json", "renamed.yaml"]) {
@@ -119,7 +121,10 @@ try {
       .values[0][1],
     22
   )
-  assert.equal((await n.data("{localNode{id}}")).localNode.id, "1")
+  const info = await n.data("{localNode{id version} capabilities{serverVersion}}")
+  assert.equal(info.localNode.id, "1")
+  assert.equal(info.localNode.version, info.capabilities.serverVersion)
+  assert.equal(version.trim(), "monsterdb " + info.capabilities.serverVersion)
   assert.equal(await readFile(configPath, "utf8"), template)
   passed = true
   console.info(

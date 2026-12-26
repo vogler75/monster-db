@@ -192,6 +192,8 @@ function copyProject(stage) {
     "examples/standalone-lan.yaml",
     "examples/cluster.yaml",
     "examples/pair.yaml",
+    "examples/active-active-1.yaml",
+    "examples/active-active-2.yaml",
     "examples/production.yaml",
     "schemas/monsterdb-config.schema.json",
     "examples/parquet_bench.rs",
@@ -228,7 +230,7 @@ async function fingerprint(dir) {
 function probe(dir) {
   const binary = join(dir, "monsterdb" + exe)
   const launcher = join(dir, "mdb-cluster-test" + exe)
-  run(process.execPath, ["api/release.mjs"], { MONSTERDB_BIN: binary })
+  run(process.execPath, ["api/release.mjs", dir], { MONSTERDB_BIN: binary })
   const lab = join(mkdtempSync(join(dist, "smoke-")), "lab with spaces")
   const port = String(randomInt(20000, 45000))
   run(launcher, ["init", lab, port])

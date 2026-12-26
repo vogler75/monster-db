@@ -74,6 +74,28 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.4
+
+MonsterDB **0.4.0** adds two ways to replicate data between two machines. [Compare the replication modes](replication-modes.md) to choose which sites can keep writing during a network outage.
+
+- **[Active/passive](redundancy.md)** gives one writer a readable standby. Switch roles while synchronized or recover manually after fencing a failed writer. The passive rejects writes and can serve stale reads. The active can acknowledge a single durable copy during an outage.
+- **[Active/active](active-active.md)** lets both sites write ordinary SQL rows and eligible time series while disconnected. Tables qualify automatically from their schema. After reconnection, the newest row or delete wins per primary key. Complementary measurements merge, and disputed fields read as `NULL` until reviewed. One writer owns the catalog.
+- **[Dashboard and GraphQL](management.md)** show node activity, replication lag, pending deliveries and conflicts. Operators can switch the active node, pause or resume active/active delivery and resolve disputed values. Peer outages and recoveries are logged once per transition.
+
+### Keep a standalone server or majority cluster
+
+The [upgrade test](testing.md#upgrade-check) passed from 0.3.1 to 0.4.0 on Windows for both a standalone database and a three-voter cluster. It checked Parquet data, recent log entries, JSON projections and retry history through two restarts.
+
+1. Stop application writes and make a [verified backup](#backup-and-restore) with the old binary. Keep the existing YAML files and data directories.
+2. Stop all nodes. Install 0.4.0 on every node and run `monsterdb validate --config node.yaml` against each existing configuration. Use a coordinated restart for a cluster.
+3. Start each node with `monsterdb serve --config node.yaml` without `--bootstrap`. Check the version and readiness in the dashboard, verify quorum for a cluster and confirm recent rows and measurements before resuming writes.
+
+### Move existing data to two nodes
+
+Restore the verified backup under a new cluster ID into fresh directories. For active/passive, restore only node 1 and let the empty passive catch up. For active/active, restore the **same archive on both nodes**. Start restored nodes without `--bootstrap`. Wait for `IN_SYNC` or `VERIFIED` before routing clients. Keep the old installation offline to avoid independent writes to the original dataset.
+
+The archives include [pair.yaml](../examples/pair.yaml) and both active/active examples for [writer 1](../examples/active-active-1.yaml) and [writer 2](../examples/active-active-2.yaml). These are loopback examples. Use the [secure profiles](#deployment-choices) on separate hosts.
+
 ## Upgrading to 0.3
 
 Version 0.3.0 reads existing 0.2 data files and configurations without changes. Stop all nodes and restart them together with the new executable, following the [steps for 0.2](#upgrading-to-02). Take a [verified backup](#backup-and-restore) first if you may need to go back.
