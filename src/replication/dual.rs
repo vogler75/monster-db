@@ -30,6 +30,12 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
 // Only the catalog owner initiates comparisons. Let both proofs complete
 // before scheduling another cut and bound the time spent on admission.
 const PIN_INTERVAL: Duration = Duration::from_secs(1);
+/// Confirm partial progress well before the sender's connection timeout.
+const RECEIVE_TIME: Duration = Duration::from_secs(5);
+/// An idle writer advances its clock once this many SQL commits need a stamp.
+const HISTORY: usize = 256;
+const HISTORY_INTERVAL: Duration = Duration::from_secs(1);
+const MILLI: i64 = 1_000_000;
 const PIN_TIMEOUT: Duration = Duration::from_millis(450);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +78,9 @@ struct Hello {
     ack: Position,
     proof: Option<Proof>,
     hashing: bool,
+    /// UTC time of the reply and the newest commit time this node accepts.
+    now: i64,
+    limit: i64,
     pinned: bool,
     fenced: Option<Uuid>,
     release: Option<Uuid>,
@@ -96,6 +105,13 @@ struct Health {
     alarm: Option<String>,
     free: Option<u64>,
     last_copies: Option<u8>,
+    /// This node's clock minus the peer's, never more than provable.
+    skew: i64,
+    peer_limit: i64,
+    /// Commit time of the first local change that the peer refuses.
+    held: Option<i64>,
+    clock_alert: u8,
+    last_tick: Option<Instant>,
     sent: u64,
     received: u64,
     last_rate: Option<(Instant, u64, u64, u64)>,
@@ -112,8 +128,72 @@ pub struct Coordinator {
     delivered: Notify,
     /// Permanent once an operator has written off the other writer.
     lost: AtomicBool,
+    skew_warning: i64,
+    drift: i64,
 }
 impl Coordinator {
+    /// A pair whose clocks have already jumped keeps working. Only a further
+    /// jump of the shared clock is refused.
+    fn clock_limit(&self, j: &Journal) -> i64 {
+        value::now()
+            .saturating_add(self.drift)
+            .max(j.heads[0].clock.physical)
+            .max(j.heads[1].clock.physical)
+    }
+    fn clock_ahead(&self, h: &Health) -> bool {
+        h.connected && h.skew > self.drift
+    }
+    fn clock_warning(&self, h: &Health, j: &Journal) -> Option<(u8, String)> {
+        let seconds = |ns: i64| format!("{:.1} s", ns as f64 / 1e9);
+        let now = value::now();
+        let sender = (2 - j.policy.writer) as usize;
+        if let Some(stamp) = h.held.filter(|_| h.connected) {
+            return Some((
+                1,
+                format!(
+                    "The other writer refuses changes stamped {} ahead of this node's clock. They stay queued here.",
+                    seconds(stamp.saturating_sub(now))
+                ),
+            ));
+        }
+        if let Some(p) = h.observed.as_ref().map(|cut| &cut[sender])
+            && h.connected
+            && p.sequence > j.heads[sender].sequence
+            && p.clock.physical > self.clock_limit(j)
+        {
+            return Some((
+                2,
+                format!(
+                    "Changes from the other writer are held back. They are stamped {} ahead of this node's clock.",
+                    seconds(p.clock.physical.saturating_sub(now))
+                ),
+            ));
+        }
+        if h.connected && h.skew.saturating_abs() > self.skew_warning {
+            return Some((
+                if self.clock_ahead(h) { 3 } else { 4 },
+                format!(
+                    "This node's clock is {} {} the other writer. Synchronize both hosts.",
+                    seconds(h.skew.saturating_abs()),
+                    if h.skew > 0 { "ahead of" } else { "behind" }
+                ),
+            ));
+        }
+        let ahead = j.heads[0]
+            .clock
+            .physical
+            .max(j.heads[1].clock.physical)
+            .saturating_sub(now);
+        (ahead > self.drift).then(|| {
+            (
+                5,
+                format!(
+                    "The last commit is stamped {} ahead of this node's clock. Independent changes may be ordered by commit count instead of time.",
+                    seconds(ahead)
+                ),
+            )
+        })
+    }
     pub(crate) fn peer_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
     }
@@ -144,7 +224,7 @@ impl Coordinator {
             })
     }
 
-    pub(super) fn open(disk: &Disk) -> io::Result<Self> {
+    pub(super) fn open(disk: &Disk, cfg: &crate::config::ActiveActive) -> io::Result<Self> {
         let identity: Identity = disk
             .read("active_identity")?
             .ok_or_else(|| err("missing active-active writer identity"))?;
@@ -163,6 +243,8 @@ impl Coordinator {
             wake: Notify::new(),
             delivered: Notify::new(),
             lost: AtomicBool::new(disk.read("active_peer_lost")?.unwrap_or(false)),
+            skew_warning: cfg.clock_skew_warning_ms as i64 * MILLI,
+            drift: cfg.max_clock_drift_ms as i64 * MILLI,
         })
     }
     fn hello(&self, j: &Journal) -> Hello {
@@ -177,6 +259,8 @@ impl Coordinator {
             ack: j.ack.clone(),
             proof: h.proof.clone(),
             hashing: h.hashing,
+            now: value::now(),
+            limit: self.clock_limit(j),
             pinned: false,
             fenced: id.fence.map(|f| f.nonce),
             release: None,
@@ -423,6 +507,28 @@ impl Replica {
                 "active-active integrity alarm, writes fenced",
             ));
         }
+        if d.clock_ahead(&h) {
+            return Err(Error::new(
+                "53300",
+                format!(
+                    "nothing was committed, this node's clock is {} ms ahead of the other writer",
+                    h.skew / MILLI
+                ),
+            ));
+        }
+        // A retry of a locally committed request must report that commit.
+        if cfg.require_two_copies
+            && (!h.connected || h.held.is_some())
+            && !cmd
+                .token
+                .as_ref()
+                .is_some_and(|t| snapshot.receipt(t, cmd.issued).is_some())
+        {
+            return Err(Error::new(
+                "53300",
+                "nothing was committed, two copies are required and the other writer is unavailable",
+            ));
+        }
         if h.free
             .is_some_and(|b| b < cfg.reserve_bytes.saturating_add(size as u64))
         {
@@ -473,7 +579,11 @@ impl Replica {
                 b.copies = 2;
                 break;
             }
-            if (!policy.require_two_copies && !d.health.lock().connected)
+            let reachable = {
+                let h = d.health.lock();
+                h.connected && h.held.is_none()
+            };
+            if (!policy.require_two_copies && !reachable)
                 || tokio::time::timeout_at(deadline, notified).await.is_err()
             {
                 b.copies = 1;
@@ -577,6 +687,8 @@ impl Replica {
             "ENROLLING"
         } else if !h.connected {
             "DISCONNECTED"
+        } else if h.held.is_some() {
+            "CLOCK_SKEW"
         } else if j.queued() > 0 || h.observed.as_ref() != Some(&j.heads) {
             "CATCHING_UP"
         } else if current {
@@ -599,6 +711,12 @@ impl Replica {
             "oldestQueuedAt":j.oldest.map(timestamp),"conflictCount":j.conflicts.to_string(),
             "requestIncidents":j.incidents.len().to_string(),
         });
+        let ahead = j.heads[0].clock.physical.max(j.heads[1].clock.physical) - value::now();
+        result["clockSkewMs"] = json!(h.connected.then_some(h.skew as f64 / MILLI as f64));
+        result["clockAheadMs"] = json!(ahead.max(0) as f64 / MILLI as f64);
+        result["clockWarning"] = json!(d.clock_warning(&h, j).map(|(_, text)| text));
+        result["maxClockDriftMs"] = json!(cfg.max_clock_drift_ms as f64);
+        result["sqlHistoryEntries"] = json!(j.sql.len().to_string());
         result["peerLost"] = json!(d.peer_lost());
         result["verifiedPositions"] = json!(h.verified.as_ref().map(|p| positions(&p.cut)));
         result["verifiedDigest"] = json!(h.verified.as_ref().map(|p| &p.digest));
@@ -611,7 +729,8 @@ impl Replica {
         result["acceptingWrites"] = json!(
             id.enrolled
                 && h.alarm.is_none()
-                && !(d.peer_lost() && cfg.require_two_copies)
+                && !(cfg.require_two_copies && (!h.connected || h.held.is_some()))
+                && !d.clock_ahead(&h)
                 && j.queued() < cfg.max_queue_bytes
                 && h.free.is_none_or(|b| b >= cfg.reserve_bytes)
                 && self.leader().ok() == Some(j.policy.writer)
@@ -651,6 +770,10 @@ impl Replica {
         let j = state.dual.as_ref().unwrap();
         d.bind(self, &peer, j)?;
         d.verify(&peer)?;
+        // Never hold up local writers for a cut that cannot be reached.
+        if offer.pin && d.health.lock().held.is_some() {
+            return Ok(d.hello(j));
+        }
         if offer.pin {
             if sender != j.policy.owner || !offer.frames.is_empty() || offer.reserve.is_some() {
                 return Err(Error::invalid("invalid verification barrier"));
@@ -727,13 +850,29 @@ impl Replica {
             }
             previous = f.end.clone();
         }
-        for f in offer.frames {
+        let limit = d.clock_limit(j);
+        let started = Instant::now();
+        'frames: for f in offer.frames {
             if f.end.sequence <= head.sequence {
                 continue;
             }
+            // The reply tells the sender which prefix was applied and the
+            // newest commit time allowed. It keeps the rest in its queue.
+            if f.end.clock.physical > limit || started.elapsed() > RECEIVE_TIME {
+                break;
+            }
             let bytes = f.payload.len() as u64;
             let command = Action::Receive(f).command(&self.config.database);
-            self.local_commit(command).await?;
+            // A checkpoint backlog delays the peer, it does not disconnect it.
+            while let Err(e) = self.local_commit(command.clone()).await {
+                if e.code != "53300" {
+                    return Err(e);
+                }
+                if started.elapsed() > RECEIVE_TIME {
+                    break 'frames;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
             #[cfg(feature = "test-controls")]
             crate::faults::crash(crate::faults::ACTIVE_RECEIVE);
             d.health.lock().received += bytes;
@@ -794,9 +933,15 @@ impl Replica {
         let state = self.store.state.load_full();
         let j = state.dual.as_ref().unwrap();
         let hello = d.hello(j);
-        let connected = d.health.lock().connected;
+        let (connected, allowed, held) = {
+            let h = d.health.lock();
+            (h.connected, h.peer_limit, h.held)
+        };
         let mut frames = vec![];
-        if j.queued() > 0 && connected {
+        let blocked = j.queued() > 0 && held.is_some_and(|stamp| stamp > allowed);
+        if j.queued() == 0 {
+            d.health.lock().held = None;
+        } else if connected && !blocked {
             let pinned = state.clone();
             frames = tokio::task::spawn_blocking(move || {
                 let j = pinned.dual.as_ref().unwrap();
@@ -809,10 +954,18 @@ impl Replica {
                 f.verify(source, last)?;
                 last = &f.end;
             }
+            let first = frames.first().map(|f| f.end.clock.physical);
+            frames.truncate(frames.partition_point(|f| f.end.clock.physical <= allowed));
+            let held = first.filter(|_| frames.is_empty());
+            d.health.lock().held = held;
+            if held.is_some() {
+                d.delivered.notify_waiters();
+            }
         }
         let bytes = frames.iter().map(|f| f.payload.len() as u64).sum::<u64>();
         d.health.lock().sent += bytes;
         let start = Instant::now();
+        let sent_at = value::now();
         let answer = self
             .net
             .post::<_, Result<Hello>>(
@@ -835,6 +988,7 @@ impl Replica {
             answer.as_ref().err().map(|e| e as &dyn std::fmt::Display),
         );
         let reply = answer.map_err(|e| Error::unavailable(e.to_string()))??;
+        let received_at = value::now();
         d.bind(self, &reply, j)?;
         d.verify(&reply)?;
         if let Some(release) = reply.release {
@@ -860,21 +1014,58 @@ impl Replica {
         }
         let current = self.store.state.load_full();
         let latest = current.dual.as_ref().unwrap();
-        let behind = latest.queued() > 0;
+        let queued = latest.queued() > 0;
+        let behind;
         {
             let mut h = d.health.lock();
+            // The peer sampled its clock between these two instants. Only the
+            // part outside the round trip proves a difference.
+            h.skew = if reply.now < sent_at {
+                sent_at.saturating_sub(reply.now)
+            } else {
+                received_at.saturating_sub(reply.now).min(0)
+            };
+            h.peer_limit = reply.limit;
+            behind = queued && h.held.is_none_or(|stamp| stamp <= reply.limit);
             h.connected = true;
             h.last_contact = Some(value::now());
             h.observed = Some(reply.heads.clone());
             h.last_error = None;
         }
-        if !behind
+        if !queued
             && d.needs_pin(latest, &reply)
             && let Ok(result) = tokio::time::timeout(PIN_TIMEOUT, self.pin_cut(d)).await
         {
             result?;
         }
         Ok(behind)
+    }
+}
+
+impl Replica {
+    /// SQL stamps retire below the lower writer clock. Without writes of its
+    /// own, a connected writer would hold back that floor forever.
+    async fn advance_clock(&self, d: &Coordinator) -> Result<()> {
+        {
+            let state = self.store.state.load();
+            let j = state.dual.as_ref().unwrap();
+            let h = d.health.lock();
+            if !h.connected
+                || h.held.is_some()
+                || d.clock_ahead(&h)
+                || j.sql.len() < HISTORY
+                || j.local().clock >= j.head(3 - self.config.node_id).clock
+                || h.last_tick.is_some_and(|t| t.elapsed() < HISTORY_INTERVAL)
+            {
+                return Ok(());
+            }
+        }
+        let limit = self.config.active_active.as_ref().unwrap().max_queue_bytes;
+        let _proposal = self.proposals.read().await;
+        d.health.lock().last_tick = Some(Instant::now());
+        self.local_commit(Action::tick(&self.config.database, limit)?)
+            .await?;
+        Ok(())
     }
 }
 
@@ -895,6 +1086,15 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             let state = n.store.state.load();
             let j = state.dual.as_ref().unwrap();
             let mut h = d.health.lock();
+            let warning = d.clock_warning(&h, j);
+            let code = warning.as_ref().map_or(0, |(code, _)| *code);
+            if code != h.clock_alert {
+                match &warning {
+                    Some((_, text)) => tracing::warn!("active-active clock: {text}"),
+                    None => tracing::info!("active-active clocks are within limits again"),
+                }
+                h.clock_alert = code;
+            }
             let now = Instant::now();
             let queued = j.queued();
             if h.last_rate
@@ -917,6 +1117,9 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             d.health.lock().connected = false;
             HEARTBEAT
         } else {
+            if let Err(e) = n.advance_clock(d).await {
+                tracing::debug!("could not advance the idle writer clock: {e}");
+            }
             match n.exchange(d).await {
                 Ok(true) => Duration::from_millis(1),
                 Ok(false) => HEARTBEAT,

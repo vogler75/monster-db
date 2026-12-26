@@ -417,6 +417,50 @@ fn overflow_is_atomic_and_receipt_expiry_does_not_drop_delivery_obligations() {
 }
 
 #[test]
+fn idle_writer_retires_history_with_empty_frames() {
+    let (mut a, mut b) = sql_pair();
+    let commit = |a: &mut State, b: &mut State, i: i64| {
+        let c = sql_write(a, 1000 + i, &[(i, Some(i))]);
+        publish(a, c).unwrap();
+        exchange(a, b);
+    };
+    for i in 0..300 {
+        commit(&mut a, &mut b, i);
+    }
+    assert_eq!(j(&a).sql.len(), 300);
+    assert_eq!(j(&b).sql.len(), 300);
+    let mut largest = 0;
+    let dir = tempfile::tempdir().unwrap();
+    for i in 300..2000 {
+        commit(&mut a, &mut b, i);
+        if i % 200 == 0 {
+            let mut tick = Action::tick("plant", u64::MAX).unwrap();
+            tick.issued = 5;
+            let index = b.index + 1;
+            let done = b.apply(&tick, index).unwrap();
+            assert_eq!((done.affected, done.batch.unwrap().writer), (0, 2));
+            exchange(&mut b, &mut a);
+            assert!(j(&a).sql.is_empty() && j(&b).sql.is_empty());
+        }
+        largest = largest.max(j(&a).sql.len());
+    }
+    assert!(largest <= 401, "{largest}");
+    // An empty frame survives a checkpoint, and clients still cannot send one.
+    let index = b.index + 1;
+    b.apply(&Action::tick("plant", u64::MAX).unwrap(), index)
+        .unwrap();
+    let (_, image) = b.checkpoint(dir.path(), true).unwrap();
+    let mut b = image.load(dir.path()).unwrap();
+    exchange(&mut b, &mut a);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    assert!(
+        j(&a)
+            .validate(&a, &Command::new("plant", a.index, vec![]), 1)
+            .is_err()
+    );
+}
+
+#[test]
 fn survivor_exports_undelivered_changes_without_the_lost_peer() {
     let (mut a, mut b) = sql_pair();
     put(&mut a, "sensor,tag=x value=1.0 1");

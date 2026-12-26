@@ -15,10 +15,12 @@ Use the [active-active guide](active-active.md) and the [first](../examples/acti
 | Key under `cluster.active_active` | Required or default | Meaning |
 | --- | --- | --- |
 | `catalog_owner` | Required, 1 or 2 | This node creates databases and tables, applies settings and resolves measurement conflicts. Both nodes can commit ordinary SQL transactions. |
-| `require_two_copies` | `false` | With `true`, local commits may return an uncertain result until their second copy is confirmed. Both nodes must agree. |
+| `require_two_copies` | `false` | With `true`, writes are rejected before committing while the other writer is known to be unavailable. If it fails during a commit, the result is uncertain until the second copy is confirmed. Both nodes must agree. |
 | `ack_timeout_ms` | 1,000 | Maximum wait for the other writer, 100 through 60,000 milliseconds. |
 | `max_queue_bytes` | 68,719,476,736 | Local admission limit on unacknowledged encoded payload, minimum 1,024. Includes changes still in the WAL. |
 | `reserve_bytes` | 1,073,741,824 | Free disk space to reserve before admitting writes, minimum 1,048,576. Allow additional room for checkpoints and incoming changes. |
+| `clock_skew_warning_ms` | 1,000 | Report a clock difference between the hosts above this value, 10 through 60,000 milliseconds. |
+| `max_clock_drift_ms` | 60,000 | Refuse changes stamped further ahead of this node's clock, at least 1,000 milliseconds and not below the warning threshold. See [clock differences](active-active.md#clock-differences). |
 
 Writer ID and catalog ownership are bound to the storage identity. To change them, first converge and follow the [backup and recovery procedure](active-active.md#backup-and-recovery). [Table eligibility is automatic](active-active.md#automatic-table-selection) across databases. A `tables` key under `cluster.active_active` fails validation. For two writers on one test host, see [LAN client access](#two-node-test-pairs). Use the secure profile for separate hosts.
 

@@ -84,7 +84,7 @@ Suppose both sites start with machine M7 in Hall A. Both record data while disco
 | At the same timestamp and tags, A supplies 20 watts and B supplies 230 volts. | One point contains both fields. Equal observations count once. |
 | At another timestamp, A reports 16 watts and B reports 18 watts for the same point. | Both alternatives are retained. The watts field reads as `NULL` until reviewed. Other fields remain available. |
 
-For **ordinary SQL**, the newest row or delete wins per primary key. MonsterDB compares the server's UTC time, then a logical counter. Writer 2 wins an exact tie. Keep clocks synchronized because clock skew can change the winner during a split. The order of delivery and timestamps supplied in SQL columns have no effect.
+For **ordinary SQL**, the newest row or delete wins per primary key. MonsterDB compares the server's UTC time, then a logical counter. Writer 2 wins an exact tie. Keep clocks synchronized because [clock skew](active-active.md#clock-differences) can change the winner during a split. The order of delivery and timestamps supplied in SQL columns have no effect.
 
 Transactions are atomic locally, but concurrent changes can supersede individual keys. If two disconnected sites both increment a counter from 10 to 11, the merged value is **11**. Use a majority cluster for a shared counter that must record both increments.
 
@@ -92,7 +92,7 @@ For **time series**, the database, table, full tag set and timestamp identify th
 
 ### What an acknowledgment means
 
-By default a connected writer waits briefly for the other copy. A disconnected writer can acknowledge a local commit. Losing that disk before delivery can lose the change. With `require_two_copies` enabled, a timeout can still leave a committed local change. **Requiring two copies changes when the client receives success. It does not create a shared order for writes.**
+By default a connected writer waits briefly for the other copy. A disconnected writer can acknowledge a local commit. Losing that disk before delivery can lose the change. With `require_two_copies` enabled, writes are rejected before committing while the peer is known to be unavailable. A connection that fails during a commit can still leave a committed local change. **Requiring two copies changes when the client receives success. It does not create a shared order for writes.**
 
 Keep reads on the originating writer for immediate visibility. For Line Protocol, check `X-MonsterDB-Copies` and use the `X-MonsterDB-Batch` token to [check delivery on the other writer](active-active.md#acknowledgments-and-retries).
 

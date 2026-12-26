@@ -1,8 +1,13 @@
 //! Test-only failure boundaries. The production binary excludes this module.
 //! The HTTP controls are additionally gated by a loopback-only configuration.
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
+/// Shift this process's UTC clock without touching the host.
+static CLOCK: AtomicI64 = AtomicI64::new(0);
+pub fn clock_offset() -> i64 {
+    CLOCK.load(Ordering::Acquire)
+}
 pub const FOOTER: u8 = 1;
 pub const MANIFEST: u8 = 2;
 pub const PUBLISHED: u8 = 3;
@@ -17,6 +22,15 @@ pub const PAIR_ARCHIVE: u8 = 11;
 pub const ACTIVE_RECEIVE: u8 = 12;
 pub const ACTIVE_RESERVE: u8 = 13;
 pub fn arm(action: &str) -> bool {
+    let offset = match action {
+        "clock-forward" => Some(3_600_000_000_000),
+        "clock-reset" => Some(0),
+        _ => None,
+    };
+    if let Some(offset) = offset {
+        CLOCK.store(offset, Ordering::Release);
+        return true;
+    }
     let code = match action {
         "crash-before-footer" => FOOTER,
         "crash-before-manifest" => MANIFEST,

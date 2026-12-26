@@ -18,6 +18,10 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+/// Uncheckpointed changes to keep in memory before clients have to wait.
+const CLIENT_BYTES: u64 = 256 << 20;
+/// Extra room for changes that the other active-active writer has committed.
+const PEER_BYTES: u64 = 64 << 20;
 const READ_TIME: Duration = Duration::from_secs(2);
 const WRITE_TIME: Duration = Duration::from_secs(5);
 
@@ -127,7 +131,10 @@ impl Replica {
             None
         };
         let dual = if config.dual() {
-            Some(Arc::new(super::dual::Coordinator::open(&store.disk)?))
+            Some(Arc::new(super::dual::Coordinator::open(
+                &store.disk,
+                config.active_active.as_ref().unwrap(),
+            )?))
         } else {
             None
         };
@@ -262,12 +269,28 @@ impl Replica {
                 "the default database of the node configuration cannot be dropped",
             ));
         }
-        let _permit = self
-            .writes
-            .try_acquire()
-            .map_err(|_| Error::new("53300", "write queue is full"))?;
-        let size = if let [Change::Journal(action)] = command.changes.as_slice() {
-            match action.as_ref() {
+        // The peer's changes and acknowledgments are already serialized. Client
+        // load must not exhaust their capacity and look like a broken link.
+        let action = match command.changes.as_slice() {
+            [Change::Journal(action)] => Some(action.as_ref()),
+            _ => None,
+        };
+        let (reserved, limit) = match action {
+            Some(crate::active::Action::Acknowledge(_)) => (true, u64::MAX),
+            Some(crate::active::Action::Receive(_)) => (true, CLIENT_BYTES + PEER_BYTES),
+            _ => (false, CLIENT_BYTES),
+        };
+        let _permit = if reserved {
+            None
+        } else {
+            Some(
+                self.writes
+                    .try_acquire()
+                    .map_err(|_| Error::new("53300", "write queue is full"))?,
+            )
+        };
+        let size = if let Some(action) = action {
+            match action {
                 crate::active::Action::Publish { payload, .. } => payload.len(),
                 crate::active::Action::Receive(f) => f.payload.len(),
                 crate::active::Action::Acknowledge(_) => 0,
@@ -275,7 +298,7 @@ impl Replica {
         } else {
             command.check_size()?
         };
-        if self.store.state.load().pending_bytes + size as u64 > 256 << 20 {
+        if self.store.state.load().pending_bytes + size as u64 > limit {
             let _ = self.raft.trigger().snapshot().await;
             return Err(Error::new("53300", "checkpoint required, retry later"));
         }

@@ -57,6 +57,9 @@ impl SqlHistory {
     pub(crate) fn stamp(&self, index: u64) -> Option<Stamp> {
         self.versions.get(&index).map(|v| v.stamp)
     }
+    pub(crate) fn len(&self) -> usize {
+        self.versions.len()
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.versions.is_empty()
     }

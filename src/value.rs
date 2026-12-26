@@ -39,7 +39,10 @@ pub enum Value {
 }
 
 pub fn now() -> i64 {
-    Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX)
+    let now = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+    #[cfg(feature = "test-controls")]
+    let now = now.saturating_add(crate::faults::clock_offset());
+    now
 }
 pub fn timestamp(ns: i64) -> String {
     DateTime::from_timestamp_nanos(ns).to_rfc3339_opts(SecondsFormat::AutoSi, true)

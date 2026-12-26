@@ -38,15 +38,21 @@ export function writerNotice(p) {
       "Restore a backup of this node into two fresh writers."
     )
   if (p.state === "ENROLLING") return "Start both writers from the same baseline to enable ingestion."
+  if (p.requireTwoCopies && (p.paused || !p.connected))
+    return (
+      (p.paused ? "Delivery paused. " : "Partner unavailable. ") +
+      "New writes are rejected because two copies are required."
+    )
   if (!p.acceptingWrites)
-    return p.lastError || "Writes paused. Check queue capacity, disk space and writer status."
+    return (
+      p.clockWarning || p.lastError || "Writes paused. Check queue capacity, disk space and writer status."
+    )
   if (p.paused || !p.connected)
     return (
       (p.paused ? "Delivery paused. " : "Partner unavailable. ") +
-      (p.requireTwoCopies
-        ? "New writes may commit locally and time out while waiting for a second copy."
-        : "New writes may have only one durable copy. Local reads can be incomplete.")
+      "New writes may have only one durable copy. Local reads can be incomplete."
     )
+  if (p.clockWarning) return p.clockWarning
   if (p.requestIncidents !== "0")
     return "A request ID was reused for different content. Review both producers before retrying."
   if (p.conflictCount !== "0")
@@ -107,7 +113,7 @@ function pause(p, refresh) {
       !p.paused &&
         note(
           p.requireTwoCopies
-            ? "Writes can time out while waiting for the second copy."
+            ? "New writes are rejected until delivery resumes."
             : "A disk failure can lose SQL changes and measurements that have only one copy."
         ),
     ],
@@ -278,6 +284,18 @@ export async function activeActive(root, stat, activityPanel, refresh) {
           ["Queue drain", p.drainBytesPerSecond > 0 ? bytes(p.drainBytesPerSecond) + "/s" : "—"],
           ["Bytes sent · received since start", bytes(p.sentBytes) + " · " + bytes(p.receivedBytes)],
           ["Last matching digest", p.verifiedDigest ? mono(p.verifiedDigest) : "Pending"],
+          [
+            "Clock difference to peer",
+            p.clockSkewMs == null
+              ? "Unknown"
+              : p.clockSkewMs === 0
+                ? "None measured"
+                : number(Math.abs(Math.round(p.clockSkewMs))) +
+                  " ms " +
+                  (p.clockSkewMs > 0 ? "ahead" : "behind"),
+          ],
+          ["Newest commit ahead of this clock", number(Math.round(p.clockAheadMs)) + " ms"],
+          ["SQL commit timestamps kept", number(p.sqlHistoryEntries)],
           ["Last transport error", p.lastError || "None"],
         ]
       )
@@ -369,6 +387,7 @@ export async function activeActive(root, stat, activityPanel, refresh) {
           ["Ordinary SQL", "Newest row or delete wins per primary key"],
           ["Catalog owner", "Node " + p.catalogOwnerId],
           ["Acknowledgment timeout", number(p.ackTimeoutMs) + " ms"],
+          ["Clock drift limit", number(p.maxClockDriftMs) + " ms"],
           ["Queue limit", bytes(p.queueLimitBytes)],
           ["Free space · reserve", bytes(p.freeBytes) + " · " + bytes(p.reserveBytes)],
         ]

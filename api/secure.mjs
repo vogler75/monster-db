@@ -278,19 +278,16 @@ async function secureWriters() {
   const query = 'query A {activeActiveConflicts(databaseId:"db-lab"){id field candidates}}'
   assert((await gql(a, "observer", query)).errors)
   assert((await gql(a, "root", pause, { paused: true })).data.setActiveActivePaused.paused)
-  await assert.rejects(
-    writer.query("UPDATE equipment SET value=2 WHERE id=1"),
-    /locally committed.*second copy unconfirmed/
-  )
-  assert.equal((await reader.query("SELECT value FROM equipment")).rows[0].value, 2)
+  await assert.rejects(writer.query("UPDATE equipment SET value=2 WHERE id=1"), /nothing was committed/)
+  assert.equal((await reader.query("SELECT value FROM equipment")).rows[0].value, 1)
   assert.equal((await owner.query("SELECT value FROM equipment")).rows[0].value, 1)
   const requestId = "strict-graph-sql"
   const stmt = { requestId, databaseId: "db-lab", statement: "INSERT INTO equipment VALUES(2,7)" }
   const mutate = "mutation Write($input:ExecuteStatement!){executeStatement(input:$input){state}}"
   const check = "query Poll($requestId:ID!){operation(requestId:$requestId){state}}"
   const poll = async (n) => (await gql(n, "ingest", check, { requestId })).data.operation?.state
-  assert.equal((await gql(a, "ingest", mutate, { input: stmt })).data.executeStatement.state, "PENDING")
-  assert.equal(await poll(a), "PENDING")
+  assert.equal((await gql(a, "ingest", mutate, { input: stmt })).data.executeStatement.state, "REJECTED")
+  assert.equal(await poll(a), undefined)
   assert.equal(await poll(b), undefined)
   const write = (node, user, key, value) =>
     http(node, "/write?db=lab&precision=s", {
@@ -301,21 +298,27 @@ async function secureWriters() {
       body: "power,unit=H1 watts=" + value + ".0 1735689600",
     })
   assert.equal((await write(a, "reader", "read", 10)).status, 403)
+  await until(
+    async () => !(await gql(b, "observer", "{activeActive{connected}}")).data.activeActive.connected
+  )
   for (const r of await Promise.all([write(a, "ingest", "left", 10), write(b, "ingest", "right", 20)])) {
     assert.equal(r.status, 503, JSON.stringify(r))
-    assert.match(r.data.error, /locally committed.*second copy unconfirmed/)
+    assert.match(r.data.error, /nothing was committed/)
   }
-  assert.equal((await write(a, "ingest", "left", 10)).status, 503)
   assert.equal((await gql(a, "root", pause, { paused: false })).data.setActiveActivePaused.paused, false)
   await converged()
+  assert.equal((await owner.query("SELECT count(*) AS n FROM power")).rows[0].n, "0")
   assert.equal((await write(a, "ingest", "left", 10)).status, 204)
+  assert.equal((await write(b, "ingest", "right", 20)).status, 204)
+  await writer.query("UPDATE equipment SET value=2 WHERE id=1")
+  assert.equal((await gql(a, "ingest", mutate, { input: stmt })).data.executeStatement.state, "APPLIED")
   assert.equal(await poll(a), "APPLIED")
   assert.equal(await poll(b), "APPLIED")
-  assert.equal((await gql(a, "ingest", mutate, { input: stmt })).data.executeStatement.state, "APPLIED")
   assert.deepEqual((await owner.query("SELECT value FROM equipment ORDER BY id")).rows, [
     { value: 2 },
     { value: 7 },
   ])
+  await converged()
   const [row] = (await gql(b, "reader", query)).data.activeActiveConflicts
   assert.deepEqual(row.candidates, [10, 20])
   const mutation =
@@ -332,7 +335,7 @@ async function secureWriters() {
   })
   assert.equal(response.status, 409)
   console.info(
-    "PASS secure-active-active, second catalog owner, mTLS, database grants, strict timeouts and retry confirmation"
+    "PASS secure-active-active, second catalog owner, mTLS, database grants, early strict rejection and later retry"
   )
 }
 

@@ -144,6 +144,7 @@ cargo build --locked --features test-controls --bin monsterdb
 $env:MONSTERDB_BIN = (Resolve-Path .\target\debug\monsterdb.exe).Path
 npm --prefix api run test:active-active
 npm --prefix api run test:active-active-faults
+# One part: npm --prefix api run test:active-active-faults -- --clocks (or --strict, --pressure, --loss, --journal)
 npm --prefix api run test:active-active-secure
 npm --prefix api run test:active-active-ui
 ```
@@ -152,6 +153,7 @@ npm --prefix api run test:active-active-ui
 | --- | --- |
 | [Merge and storage](../src/active/tests.rs) | Delivery permutations, late and repeated observations, omitted and explicit nulls, JSON and JSONB, bounded alternatives, wide complementary documents, cache invalidation, damaged partial packs, invalid ACKs and receipt expiry. |
 | [Two live writers](../api/active-active.mjs) | Both endpoints accept observations and SQL transactions during isolation. Verify same-key winners, deletes, rollback, automatic discovery and database isolation. Checkpoint, restart, merge, compare SQL, InfluxQL, PromQL and GraphQL, then reject stale corrections and preserve prior decisions. |
+| [Clocks, strict mode and load](../api/active-faults.mjs) | Shift one writer's clock by an hour while connected and during a split, hold and then accept its changes, reset clocks with a restore, reject strict writes before commit, block every client write permit, run 400 producers and keep one writer idle. |
 | [Failures](../api/active-faults.mjs) | Crash on both sides of manifest publication, lose a reply, fill the queue, interrupt incoming replay, interrupt a correction, inspect a producer incident, restore a new pair and reject incompatible seeds. |
 | [Permissions](../api/secure.mjs) | Authenticated peers, catalog owner 2, strict two-copy policy, correct role checks, timeout retry, no foreign log append. |
 | [Browser](../api/active-ui.mjs) | Dashboard pause and reconnect, conflict review, corrected SQL value and history on the other writer at mobile width. |

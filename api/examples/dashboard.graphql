@@ -1,6 +1,7 @@
 query Dashboard {
   activeActive {
     nodeId peerId catalogOwnerId state connected paused enrolled peerLost acceptingWrites
+    clockSkewMs clockAheadMs maxClockDriftMs clockWarning sqlHistoryEntries
     sharedTables databaseId requireTwoCopies ackTimeoutMs queueLimitBytes reserveBytes freeBytes
     lastContact lastError lastWriteCopies acknowledged queuedBytes queuedBatches oldestQueuedAt
     conflictCount olderSqlRowsSkipped requestIncidents sentBytes receivedBytes sendBytesPerSecond applyBytesPerSecond drainBytesPerSecond

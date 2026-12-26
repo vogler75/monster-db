@@ -130,6 +130,22 @@
           "maximum": 2.0,
           "minimum": 1.0
         },
+        "clock_skew_warning_ms": {
+          "description": "Report a clock difference between the two hosts above this value, in milliseconds.",
+          "default": 1000,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 10.0
+        },
+        "max_clock_drift_ms": {
+          "description": "Never apply changes stamped further ahead of this node's clock, in milliseconds. A connected writer whose clock is further ahead of its peer rejects writes.",
+          "default": 60000,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 3155760000000.0,
+          "minimum": 1000.0
+        },
         "max_queue_bytes": {
           "description": "Maximum unacknowledged encoded payload per node. Full queues reject writes.",
           "default": 68719476736,

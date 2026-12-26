@@ -300,6 +300,10 @@ async fn test_control(
         }
         "pause-flush" => n.store.disk.gate.hold(true),
         "resume-flush" => n.store.disk.gate.hold(false),
+        "hold-writes" => {
+            n.writes.forget_permits(64);
+        }
+        "release-writes" => n.writes.add_permits(64),
         "expire-jobs" => app.jobs.clean(value::now() + 601_000_000_000),
         "isolate" => n.net.isolated.store(true, Ordering::Release),
         "connect" => n.net.isolated.store(false, Ordering::Release),

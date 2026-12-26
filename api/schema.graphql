@@ -129,6 +129,15 @@ type ActiveActive {
   "The other writer was permanently written off on this node."
   peerLost: Boolean!
   acceptingWrites: Boolean!
+  "This node's clock minus the peer's, only the part that network delay cannot explain."
+  clockSkewMs: Float
+  "How far the newest commit timestamp is ahead of this node's clock."
+  clockAheadMs: Float!
+  maxClockDriftMs: Float!
+  "Set while a clock difference or a held change needs attention."
+  clockWarning: String
+  "Local SQL commits whose timestamps are kept until both writers have passed them."
+  sqlHistoryEntries: UInt64!
   "Tables that accept writes on both nodes, discovered in the default database."
   sharedTables: [String!]!
   databaseId: ID

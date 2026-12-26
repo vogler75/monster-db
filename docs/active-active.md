@@ -73,9 +73,31 @@ INSERT INTO assets VALUES (9, 'motor', 'east');
 
 Resume delivery and wait for **Verified**. With the example servers on the same host, `SELECT * FROM assets ORDER BY id` now returns keys 7, 8 and 9 on both. Row 7 reads `pump, east`. Writer 2 saved the newer **whole row**, including the label it saw during the split. The same rule applies to a delete. An older update cannot resurrect a deleted key. A newer write can recreate it.
 
-Each committed transaction gets one timestamp. The server combines UTC time with a logical counter so a write made after seeing another write always sorts later, even after a clock rollback. If two independent commits have identical timestamps and counters, node 2 wins. Keep both host clocks synchronized. During a split, clock skew can put an earlier real-world change last. Client-supplied dates, replay order, Parquet timestamps and local Raft indexes have no influence on the winner.
+Each committed transaction gets one timestamp. The server combines UTC time with a logical counter so a write made after seeing another write always sorts later, even after a clock rollback. If two independent commits have identical timestamps and counters, node 2 wins. During a split, clock skew can put an earlier real-world change last. Keep [both host clocks synchronized](#clock-differences). Client-supplied dates, replay order, Parquet timestamps and local Raft indexes have no influence on the winner.
 
 **Transaction boundary.** A transaction is atomic locally. The receiver publishes its winning keys in one step. A concurrent change can supersede individual keys in that transaction. Both nodes may accept an insert for the same previously absent key. Concurrent increments can lose an increment. Use distinct IDs per site for events and a majority cluster for globally ordered updates, unique reservations or cross-row invariants.
+
+### Clock differences
+
+Synchronize both hosts, for example with NTP. The writers compare their clocks on every exchange. **Active-active** and the log report a difference above `clock_skew_warning_ms`. The measured value excludes anything the network delay could explain.
+
+`max_clock_drift_ms` limits how far one wrong clock can affect the pair:
+
+- A connected writer that is further ahead of its peer rejects new writes before committing. Correct its clock. Writes resume by themselves.
+- Changes committed with a wrong clock during a split are not applied to the other writer. They stay queued at their origin, which shows `CLOCK_SKEW`. The other writer's changes still arrive.
+
+If the held changes are only slightly early, correct the clock and wait. Delivery resumes when the receiver's clock comes within the limit. Otherwise accept the changes and then reset the clocks:
+
+1. Correct the host clock and stop producers.
+2. On the **receiving** node raise `max_clock_drift_ms` above the difference shown in the warning and restart it. The held changes now apply. They win over any change with an earlier timestamp, so compare important rows first.
+3. Wait for **Verified** and export a [backup](#backup-and-recovery).
+4. Restore that archive into two fresh writers under a new `cluster_id` with the original limit. Restored writers start without the old timestamps.
+
+A pair can continue without steps 3 and 4. Until real time reaches the last commit's timestamp, independent changes made during a split are then ordered by the number of commits instead of the time. The dashboard shows how far the newest commit is ahead.
+
+### Timestamp history
+
+Each writer keeps the timestamp of recent SQL commits until both writers have moved past it. A connected writer without its own changes sends an empty batch after 256 such commits, at most once per second. During a disconnect this history grows with the number of commits. Check **SQL commit timestamps kept** on the dashboard or `sqlHistoryEntries` in the API.
 
 ## Try a split
 
@@ -126,7 +148,7 @@ On the catalog owner's dashboard choose **Review** and select 16 or 18. The choi
 
 `POST /write` returns HTTP 204 with `X-MonsterDB-Copies` and `X-MonsterDB-Batch`. With the default policy, a disconnected writer can return success with one durable copy. When connected, it waits up to the configured timeout for the other node. A one-copy success is at risk if that disk is destroyed. The dashboard lists the latest acknowledgment and current queue separately.
 
-With `require_two_copies: true`, a timeout can return HTTP 503 after the local commit. The error includes the token of the locally committed batch. Retry the identical body, parameters and producer-scoped `Idempotency-Key` on the same endpoint. A two-copy success confirms the remote WAL and application. The retry window is 24 hours. Replication and correction history survive expiration of the retry receipt. Reuse of a live request ID with different content on one node fails. Conflicting reuse at disconnected endpoints raises an incident when detected on exchange.
+With `require_two_copies: true`, a writer that knows its peer is unavailable rejects new writes with HTTP 503 and `nothing was committed`. If the connection fails during a commit, a timeout can still return HTTP 503 after the local commit. That error includes the token of the locally committed batch. Retry the identical body, parameters and producer-scoped `Idempotency-Key` on the same endpoint. A two-copy success confirms the remote WAL and application. The retry window is 24 hours. Replication and correction history survive expiration of the retry receipt. Reuse of a live request ID with different content on one node fails. Conflicting reuse at disconnected endpoints raises an incident when detected on exchange.
 
 Cluster administrators can inspect `activeActiveIncidents` for the producer, original request ID, payload fingerprints and sequence numbers on both writers. Keep original request bodies at the producer if you need to reconstruct requests after the retry window.
 

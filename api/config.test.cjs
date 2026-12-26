@@ -43,6 +43,8 @@ test("active-active examples use separate storage and the same peer contract", (
     ["ack_timeout_ms", 99],
     ["max_queue_bytes", 0],
     ["reserve_bytes", 0],
+    ["clock_skew_warning_ms", 0],
+    ["max_clock_drift_ms", 999],
   ]) {
     const node = example("active-active-1")
     node.cluster.active_active[key] = value

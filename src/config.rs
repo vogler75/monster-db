@@ -150,6 +150,21 @@ pub struct ActiveActive {
     #[serde(default = "reserve_bytes")]
     #[schemars(range(min = 1048576))]
     pub reserve_bytes: u64,
+    /// Report a clock difference between the two hosts above this value, in milliseconds.
+    #[serde(default = "clock_skew")]
+    #[schemars(range(min = 10, max = 60000))]
+    pub clock_skew_warning_ms: u64,
+    /// Never apply changes stamped further ahead of this node's clock, in milliseconds.
+    /// A connected writer whose clock is further ahead of its peer rejects writes.
+    #[serde(default = "clock_drift")]
+    #[schemars(range(min = 1000, max = 3155760000000u64))]
+    pub max_clock_drift_ms: u64,
+}
+fn clock_skew() -> u64 {
+    1000
+}
+fn clock_drift() -> u64 {
+    60_000
 }
 fn active_timeout() -> u64 {
     1000
@@ -402,10 +417,13 @@ impl Config {
             && (!(1..=2).contains(&policy.catalog_owner)
                 || !(100..=60_000).contains(&policy.ack_timeout_ms)
                 || policy.max_queue_bytes < 1024
-                || policy.reserve_bytes < 1 << 20)
+                || policy.reserve_bytes < 1 << 20
+                || !(10..=60_000).contains(&policy.clock_skew_warning_ms)
+                || !(1000..=3_155_760_000_000).contains(&policy.max_clock_drift_ms)
+                || policy.max_clock_drift_ms < policy.clock_skew_warning_ms)
         {
             return Err(Error::invalid(
-                "invalid active-active policy, owner or capacity",
+                "invalid active-active policy, owner, capacity or clock limits",
             ));
         }
         if self.pair() || self.dual() {

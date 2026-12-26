@@ -165,6 +165,11 @@ impl Action {
     pub fn command(self, db: &str) -> Command {
         Command::new(db, 0, vec![Change::Journal(Box::new(self))])
     }
+    /// An empty frame advances only the origin's clock. An idle writer uses
+    /// it to let both nodes retire SQL stamps that no message can precede.
+    pub fn tick(db: &str, limit: u64) -> Result<Command> {
+        Self::publish(Command::new(db, 0, vec![]), limit)
+    }
     pub fn publish(cmd: Command, limit: u64) -> Result<Command> {
         let payload = Bytes::from(encode(&cmd).map_err(Error::internal)?);
         let mut outer = Self::Publish {
@@ -395,7 +400,11 @@ impl State {
             }
         };
         let mut cmd: Command = decode(&frame.payload).map_err(|e| Error::invalid(e.to_string()))?;
-        j.validate(self, &cmd, frame.writer)?;
+        // Client commands never get here without changes, see validate().
+        let tick = cmd.changes.is_empty();
+        if !tick {
+            j.validate(self, &cmd, frame.writer)?;
+        }
         let size = cmd.check_size()?;
         // The origin already performed local snapshot checks. Its MVCC
         // indexes have no meaning here. Compare only portable row clocks.
@@ -408,7 +417,9 @@ impl State {
             cmd.base = self.index - 1;
             cmd.catalog = None;
         }
-        let mut applied = if matches!(cmd.changes.first(), Some(Change::Observe(_))) {
+        let mut applied = if tick {
+            done
+        } else if matches!(cmd.changes.first(), Some(Change::Observe(_))) {
             let db = self
                 .databases
                 .get_mut(&cmd.db)
