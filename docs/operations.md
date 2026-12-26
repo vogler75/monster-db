@@ -29,6 +29,8 @@ monsterdb serve --config lab-one/node.yaml --bootstrap
 
 After the first successful startup stop the process with Ctrl+C. Unix builds also handle SIGTERM. Restart with the same configuration.
 
+Each start immediately logs the version to standard output, then every startup step. While Parquet files are loaded and verified, a progress message appears about every five seconds. The last startup message gives the total time. Every referenced file is checksummed on up to eight threads, so this grows with the stored data.
+
 ```powershell
 monsterdb serve --config lab-one/node.yaml
 ```

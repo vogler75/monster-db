@@ -68,6 +68,10 @@ tokio-postgres = { version = "0.7", features = ["with-chrono-0_4","with-serde_js
 [profile.dev]
 debug = 0
 
+# Every start checksums all data files. Without optimization that takes minutes.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.test]
 debug = 0
 

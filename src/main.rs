@@ -107,8 +107,18 @@ fn main() -> anyhow::Result<()> {
             bootstrap,
             archive,
         } => {
+            tracing::info!(
+                "MonsterDB {} starting{}",
+                env!("CARGO_PKG_VERSION"),
+                if cfg!(debug_assertions) {
+                    " (debug build, slower than a release build)"
+                } else {
+                    ""
+                }
+            );
             let cfg = Config::load(&config)?;
             if let Some(dir) = archive {
+                tracing::info!("loading archive {}", dir.display());
                 monsterdb::archive::install(&dir)?;
             }
             tokio::runtime::Builder::new_multi_thread()

@@ -24,7 +24,12 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1 << 20) as f64
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -45,8 +50,43 @@ impl Manifest {
         Ok(())
     }
     pub fn load(self, disk: &Disk) -> io::Result<Package> {
+        self.load_with(disk, &|_| {})
+    }
+    /// Load at server start. This checksums every file and can take minutes,
+    /// so report progress at regular intervals.
+    fn load_reporting(self, disk: &Disk) -> io::Result<Package> {
+        let (total, size) = self
+            .image
+            .files()
+            .fold((0u64, 0u64), |(n, sum), f| (n + 1, sum + f.size));
+        tracing::info!(
+            "loading and verifying {total} Parquet files ({:.1} MiB)",
+            mib(size)
+        );
+        let progress = Mutex::new((0u64, 0u64, Instant::now()));
+        self.load_with(disk, &|f| {
+            let mut progress = progress.lock();
+            let (files, bytes, last) = &mut *progress;
+            *files += 1;
+            *bytes += f.size;
+            if last.elapsed() >= Duration::from_secs(5) {
+                *last = Instant::now();
+                tracing::info!(
+                    "verified {files} of {total} Parquet files ({:.1} of {:.1} MiB, {:.0}%)",
+                    mib(*bytes),
+                    mib(size),
+                    *bytes as f64 * 100. / size.max(1) as f64
+                );
+            }
+        })
+    }
+    fn load_with(
+        self,
+        disk: &Disk,
+        loaded: &(dyn Fn(&crate::storage::Segment) + Sync),
+    ) -> io::Result<Package> {
         self.check(disk)?;
-        let state = self.image.load(&disk.tables()).map_err(err)?;
+        let state = self.image.load_with(&disk.tables(), loaded).map_err(err)?;
         Ok(Package {
             manifest: Arc::new(self),
             state: Arc::new(state),
@@ -90,9 +130,10 @@ pub struct Store {
 }
 impl Store {
     pub fn open(disk: Arc<Disk>, db: &str) -> io::Result<Arc<Self>> {
+        let begun = Instant::now();
         let current = disk
             .read::<Manifest>("checkpoint")?
-            .map(|m| m.load(&disk))
+            .map(|m| m.load_reporting(&disk))
             .transpose()?;
         let (meta, state) = current
             .as_ref()
@@ -102,9 +143,18 @@ impl Store {
         for file in state.files() {
             file.protect(&disk.fault);
         }
+        let (files, bytes) = state
+            .files()
+            .fold((0u64, 0u64), |(n, sum), b| (n + 1, sum + b.meta.size));
+        tracing::info!(
+            "loaded and verified {files} Parquet files ({:.1} MiB) in {:.2} s",
+            mib(bytes),
+            begun.elapsed().as_secs_f64()
+        );
         // Never install files by directory listing. An interrupted manifest
         // switch can leave a verified, unreachable segment behind. Defer its
         // reclamation until publication, so a resuming peer may still reuse it.
+        tracing::info!("checking for leftover files");
         let live = state.files().map(|b| &b.path).collect::<HashSet<_>>();
         let mut retired = HashMap::new();
         for item in std::fs::read_dir(disk.tables())? {

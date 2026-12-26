@@ -635,7 +635,13 @@ impl Table {
                 .collect(),
         }
     }
-    pub fn load(dir: &Path, image: &TableImage, height: u64) -> Result<Self> {
+    pub fn load(
+        dir: &Path,
+        image: &TableImage,
+        height: u64,
+        loaded: &(dyn Fn(&Segment) + Sync),
+    ) -> Result<Self> {
+        use rayon::prelude::*;
         let mut s = (*image.schema).clone();
         s.validate()?;
         let mut table = Self::new(s);
@@ -661,7 +667,9 @@ impl Table {
                     .collect(),
             );
         }
-        for (&part, segments) in &image.parts {
+        // Partitions are independent. Within one, later segments supersede
+        // earlier ones, so index its segments in order.
+        let load_part = |part: i64, segments: &[Segment]| -> Result<(Partition, u64)> {
             let mut p = Partition::default();
             for meta in segments {
                 let b = Block::open(dir, meta.clone())?;
@@ -693,20 +701,41 @@ impl Table {
                     p.index.insert(key, Entry { version, location });
                     Ok(())
                 })?;
+                loaded(meta);
                 p.blocks.push(b);
             }
-            table.rows += p
+            let rows = p
                 .index
                 .values()
                 .filter(|v| !matches!(v.location, Location::Deleted))
                 .count() as u64;
+            Ok((p, rows))
+        };
+        let parts = image
+            .parts
+            .iter()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(&part, segments)| Ok((part, load_part(part, segments)?)))
+            .collect::<Result<Vec<_>>>()?;
+        for (part, (p, rows)) in parts {
+            table.rows += rows;
             table.parts.insert(part, Arc::new(p));
         }
-        for r in &image.runs {
-            if r.version == 0 || r.version > image.last_write || r.version > height {
-                return Err(Error::internal("bad segment version"));
-            }
-            table.attach(r.clone(), Block::open(dir, r.segment.clone())?)?;
+        let blocks = image
+            .runs
+            .par_iter()
+            .map(|r| {
+                if r.version == 0 || r.version > image.last_write || r.version > height {
+                    return Err(Error::internal("bad segment version"));
+                }
+                let block = Block::open(dir, r.segment.clone())?;
+                loaded(&r.segment);
+                Ok(block)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (r, block) in image.runs.iter().zip(blocks) {
+            table.attach(r.clone(), block)?;
         }
         table.last_write = image.last_write;
         Ok(table)

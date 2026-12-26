@@ -615,6 +615,7 @@ async fn stop_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
+    let begun = Instant::now();
     let c = Arc::new(config);
     let channels = Channels::new(&c)?;
     let bind = c.listeners();
@@ -635,6 +636,7 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<()> {
         bind.raft,
         bind.admin
     );
+    tracing::info!("startup took {:.2} s", begun.elapsed().as_secs_f64());
     if !node.raft.is_initialized().await? {
         if c.single() {
             tracing::warn!(

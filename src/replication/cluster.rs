@@ -63,6 +63,10 @@ impl Replica {
         if bootstrap && config.node_id != 1 {
             anyhow::bail!("only node 1 may bootstrap a new cluster")
         }
+        tracing::info!(
+            "opening data directory {} and checking the Raft log",
+            config.data_dir.display()
+        );
         let disk = Disk::open(&config)?;
         let store = Store::open(disk.clone(), &config.database)?;
         let net = Transport::new(config.clone(), client);
@@ -80,6 +84,7 @@ impl Replica {
             ..Default::default()
         }
         .validate()?;
+        tracing::info!("starting Raft and applying remaining log entries");
         let raft = Raft::new(
             config.node_id,
             Arc::new(options),

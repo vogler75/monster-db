@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+const LOAD_THREADS: usize = 8;
 pub const REQUEST_RETENTION: i64 = 86_400;
 pub const MAX_COMMAND: usize = 16 << 20;
 pub const MAX_MUTATIONS: usize = 100_000;
@@ -282,6 +283,15 @@ impl Image {
             .chain(&self.retry_pages.blocks)
     }
     pub fn load(&self, dir: &Path) -> Result<State> {
+        self.load_with(dir, &|_| {})
+    }
+    /// Report each verified table segment, so that a caller can show progress.
+    pub(crate) fn load_with(
+        &self,
+        dir: &Path,
+        loaded: &(dyn Fn(&Segment) + Sync),
+    ) -> Result<State> {
+        use rayon::prelude::*;
         let mut state = State {
             index: self.index,
             receipts: crate::receipts::Ledger::load(
@@ -293,14 +303,26 @@ impl Image {
             settings: self.settings.clone(),
             ..State::default()
         };
+        // Checksums dominate loading. Share one bounded pool between tables,
+        // partitions and segments, so that a single large table also benefits.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(LOAD_THREADS));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(Error::internal)?;
         for db in &self.databases {
             let mut d = Database::new(&db.name);
             d.views = db.views.clone();
             d.revision = db.revision;
-            for t in &db.tables {
-                d.tables
-                    .insert(t.schema.name.clone(), Table::load(dir, t, self.index)?);
-            }
+            d.tables = pool.install(|| {
+                db.tables
+                    .par_iter()
+                    .map(|t| {
+                        let table = Table::load(dir, t, self.index, loaded)?;
+                        Ok((t.schema.name.clone(), table))
+                    })
+                    .collect::<Result<_>>()
+            })?;
             state.databases.insert(db.name.clone(), d);
         }
         Ok(state)
