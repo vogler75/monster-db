@@ -21,16 +21,24 @@ use openraft::{
 use reqwest::RequestBuilder;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     io,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::io::ReaderStream;
 
 pub type AppendWire = Result<Option<LogId>, StreamAppendError<Types>>;
+
+#[derive(Default)]
+struct Reachability {
+    last_success: Option<Instant>,
+    down_since: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct Transport {
     client: PeerClients,
@@ -38,6 +46,8 @@ pub struct Transport {
     pub contract: String,
     pub pair_epoch: Arc<AtomicU64>,
     pub isolated: Arc<AtomicBool>,
+    // Heartbeats and replication use distinct Links, which Raft may recreate.
+    reachability: Arc<parking_lot::Mutex<BTreeMap<u64, Reachability>>>,
     next_snapshot_chunk: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
 }
 pub struct Link {
@@ -65,7 +75,31 @@ impl Transport {
             config: cfg,
             pair_epoch: Arc::new(AtomicU64::new(0)),
             isolated: Arc::new(AtomicBool::new(false)),
+            reachability: Default::default(),
             next_snapshot_chunk: Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())),
+        }
+    }
+    pub(super) fn observe_peer(
+        &self,
+        target: u64,
+        peer: &Peer,
+        started: Instant,
+        failure: Option<&dyn std::fmt::Display>,
+    ) {
+        let mut states = self.reachability.lock();
+        let state = states.entry(target).or_default();
+        let node = self.config.node_id;
+        if let Some(error) = failure {
+            // A late timeout from an older request must not reopen an outage.
+            if state.down_since.is_none() && state.last_success.is_none_or(|t| started > t) {
+                state.down_since = Some(Instant::now());
+                tracing::warn!(node, target, address=%peer.raft, %error, "replication peer unreachable");
+            }
+        } else {
+            state.last_success = Some(Instant::now());
+            if let Some(since) = state.down_since.take() {
+                tracing::info!(node, target, address=%peer.raft, outage_ms=since.elapsed().as_millis() as u64, "replication peer reachable again");
+            }
         }
     }
     pub fn request(&self, id: u64, p: &Peer, path: &str) -> io::Result<RequestBuilder> {
@@ -198,7 +232,24 @@ impl RaftNetworkV2<Types> for Link {
         rpc: AppendEntriesRequest<Types>,
         opt: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
-        let result: AppendWire = self.send("append", &rpc, opt.hard_ttl()).await?;
+        let started = Instant::now();
+        let response = self
+            .net
+            .post(self.id, &self.peer, "append", &rpc, opt.hard_ttl())
+            .await;
+        let result: AppendWire = match response {
+            Ok(result) => {
+                self.net.observe_peer(self.id, &self.peer, started, None);
+                result
+            }
+            Err(error) => {
+                self.net
+                    .observe_peer(self.id, &self.peer, started, Some(&error));
+                // Identify only errors already reported here to the CLI log filter.
+                let reported = err(format!("MonsterDB append RPC: {error}"));
+                return Err(RPCError::Unreachable(Unreachable::new(&reported)));
+            }
+        };
         Ok(result.map_err(Into::into))
     }
     async fn vote(

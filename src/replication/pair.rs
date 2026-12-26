@@ -503,7 +503,19 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             sleep(Duration::from_millis(400)).await;
             return Ok(());
         }
-        let Ok(remote) = n.contact(None).await else {
+        let started = std::time::Instant::now();
+        let contact = n.contact(None).await;
+        // The passive has no outbound append stream. Use its existing probe.
+        if p.record.lock().active != id {
+            let peer = n.config.member(other).map_err(err)?;
+            n.net.observe_peer(
+                other,
+                &peer,
+                started,
+                contact.as_ref().err().map(|e| e as &dyn std::fmt::Display),
+            );
+        }
+        let Ok(remote) = contact else {
             let mut h = p.health.lock();
             h.peer = None;
             h.verified = 0;

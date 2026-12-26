@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { readFile, readdir, realpath, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { setTimeout as delay } from "node:timers/promises"
 import pg from "pg"
 import { binary, Lab, Server, until, subscribeOnce } from "./lab.mjs"
 import { nodeYaml, parseNode } from "./node-config.mjs"
@@ -340,6 +341,31 @@ async function dashboardSwitch(a, b) {
   }
 }
 
+async function checkPeerLogs(active, passive) {
+  const file = join(active.dir, "server.log")
+  // Two complete outages exercise retry suppression and reset on recovery.
+  for (let cycle = 0; cycle < 2; cycle++) {
+    const offset = (await readFile(file)).length
+    await passive.kill()
+    await until(async () => (await status(active)).state === "ALONE", 15000, "peer outage")
+    // Keep an append pending through multiple retries, alongside heartbeats.
+    await active.lp("log_probe,unit=test n=" + cycle + "i " + (1000 + cycle))
+    await delay(3000)
+    await passive.start()
+    await synchronized(active, passive)
+    const lines = (await readFile(file)).subarray(offset).toString().split(/\r?\n/)
+    const events = lines.filter((s) => /replication peer (unreachable|reachable again)/.test(s))
+    assert.equal(events.length, 2, lines.join("\n"))
+    assert.match(events[0], /WARN .*replication peer unreachable.*target=2/)
+    assert.match(events[1], /INFO .*replication peer reachable again.*target=2.*outage_ms=/)
+    assert(
+      !lines.some((s) => /WARN openraft::.*(Unreachable node|MonsterDB append RPC)/.test(s)),
+      lines.join("\n")
+    )
+  }
+  console.info("PASS one peer outage warning and one recovery per disconnect")
+}
+
 async function run() {
   const schema = JSON.parse((await cli("config", "schema")).stdout)
   assert(
@@ -459,6 +485,7 @@ async function run() {
     await b.start()
     const joined = await synchronized(a, b)
     await assertPairMonitoring(a, b)
+    if (!large && !faults && !process.env.RUST_LOG) await checkPeerLogs(a, b)
     const observed = await subscribeOnce(
       b,
       "PairChanged",

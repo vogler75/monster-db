@@ -4,6 +4,39 @@ use monsterdb::{
     server,
 };
 use std::path::PathBuf;
+use tracing_subscriber::prelude::*;
+
+// OpenRaft echoes one append failure from its heartbeat, replication and
+// progress handlers. Keep other warnings from those modules intact.
+struct PeerLogFilter;
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PeerLogFilter {
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        let meta = event.metadata();
+        if *meta.level() != tracing::Level::WARN
+            || !matches!(
+                meta.target(),
+                "openraft::replication"
+                    | "openraft::engine::handler::replication_handler"
+                    | "openraft::core::heartbeat::failure_log"
+            )
+        {
+            return true;
+        }
+        let mut duplicate = false;
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    duplicate = format!("{value:?}").contains("MonsterDB append RPC:");
+                }
+            },
+        );
+        !duplicate
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -72,12 +105,13 @@ enum Action {
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter(
+    tracing_subscriber::registry()
+        .with(PeerLogFilter)
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "monsterdb=info,openraft=warn".into()),
         )
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
         .init();
     let cli = Cli::parse();
     match cli.command {
