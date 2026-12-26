@@ -8,6 +8,7 @@ import {
   div,
   empty,
   field,
+  input,
   mono,
   note,
   number,
@@ -28,6 +29,14 @@ export function writerRole(id) {
 }
 
 export function writerNotice(p) {
+  if (p.peerLost)
+    return (
+      "Node " +
+      p.peerId +
+      " was declared lost. " +
+      (p.acceptingWrites ? "New writes have only one copy. " : "Writes are stopped. ") +
+      "Restore a backup of this node into two fresh writers."
+    )
   if (p.state === "ENROLLING") return "Start both writers from the same baseline to enable ingestion."
   if (!p.acceptingWrites)
     return p.lastError || "Writes paused. Check queue capacity, disk space and writer status."
@@ -114,6 +123,37 @@ function pause(p, refresh) {
   )
 }
 
+function declareLost(p, refresh) {
+  const confirm = input({ required: true, pattern: p.peerId, placeholder: p.peerId })
+  dialog(
+    "Declare writer lost",
+    [
+      note(
+        "Use this only if node " +
+          p.peerId +
+          " or its disk is destroyed. Stop it or isolate it from every client first. This cannot be undone."
+      ),
+      note(
+        "This node has applied its batches up to " +
+          seq(p.positions, Number(p.peerId) - 1) +
+          ". Anything it accepted later will be missing. Afterwards, back up this node and restore the same backup into two fresh writers."
+      ),
+      field("Enter the lost node ID to accept this risk", confirm),
+    ],
+    {
+      danger: true,
+      ok: "Declare lost",
+      submit: async () => {
+        await api("DeclareWriterLost", {
+          input: { lostNodeId: p.peerId, confirmFenced: true, acceptPossibleDataLoss: true },
+        })
+        toast("Writer declared lost")
+        await refresh()
+      },
+    }
+  )
+}
+
 const seq = (positions, i) => number(positions?.[i]?.sequence)
 const cursors = new WeakMap()
 
@@ -181,6 +221,7 @@ export async function activeActive(root, stat, activityPanel, refresh) {
         p.catalogOwnerId +
         " manages the catalog.",
       admin &&
+        !p.peerLost &&
         button(
           p.paused ? "Resume delivery" : "Pause delivery",
           () => pause(p, refresh),
@@ -334,6 +375,14 @@ export async function activeActive(root, stat, activityPanel, refresh) {
       )
     )
   )
+  if (admin && p.enrolled && !p.connected && !p.paused && !p.peerLost)
+    sections.push(
+      section(
+        "Permanent loss",
+        note("If the other writer cannot return, end replication with it and recover from this node."),
+        button("Declare writer lost", () => declareLost(p, refresh), "alert", "danger")
+      )
+    )
   root.replaceChildren(...sections)
   if (focus)
     Array.from(root.querySelectorAll("button"))

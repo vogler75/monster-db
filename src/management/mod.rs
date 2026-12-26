@@ -156,6 +156,7 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         | "activeActiveResolutions"
         | "activeActiveBatch"
         | "setActiveActivePaused"
+        | "declareWriterLost"
         | "resolveActiveActive" => {
             return dual::resolve(&app.node, id, op, args).await;
         }

@@ -44,7 +44,7 @@ Use this for a primary SCADA server and a standby that can run reports. The acti
 - **Passive or link fails.** A running active normally waits for the passive to persist and apply the write. After the acknowledgment timeout it can continue with one copy. If the active disk is then lost, the latest writes may be lost too.
 - **Active fails.** The passive can still serve its installed snapshot. It rejects writes across PostgreSQL, HTTP and GraphQL. Loss of contact alone never promotes it. An isolated active that restarts also waits for confirmation.
 - **Planned switch.** Drain writers, wait for `IN_SYNC`, choose **Redundancy → Switch active** on the active node, then reconnect writers to the new active.
-- **Emergency promotion.** First prevent the old active from accepting *any* writes, including from local clients. This is called fencing. Check the last known replication position and accept any potential loss before promotion. On return, the former active preserves its divergent state and rebuilds from the new active. Operators must reconcile any missing work separately.
+- **Emergency promotion.** First prevent the old active from accepting *any* writes, including from local clients. This is called fencing. Check the last known replication position and accept any potential loss before promotion. This also recovers a survivor of an [interrupted switch](redundancy.md#switch-and-recover). On return, the former active preserves its divergent state and rebuilds from the new active. Operators must reconcile any missing work separately.
 
 Route writes using `/health/leader`. A successful `/health/ready` on the passive indicates local read availability. For a read immediately following a write, use the active.
 
@@ -132,6 +132,6 @@ Choose the [deployment profile](operations.md#deployment-choices) on each node b
 | [Active/passive](redundancy.md) | Bootstrap node 1 once. Start node 2 without bootstrap. | Restore node 1 only. Start the passive with empty storage. |
 | [Active/active](active-active.md#start-two-fresh-writers) | Bootstrap **each** writer once. Wait for enrollment and verification. | Restore the **same archive** separately into both new writers. |
 
-Start restored nodes and normal restarts **without** `--bootstrap`. To change modes, use a [verified backup and a fresh cluster identity](operations.md#backup-and-restore). For an active/active source, stop producers, drain both queues and verify agreement. Resolve all disputes before moving to a single history.
+Start restored nodes and normal restarts **without** `--bootstrap`. To change modes, use a [verified backup and a fresh cluster identity](operations.md#backup-and-restore). For an active/active source, stop producers, drain both queues and verify agreement. If a writer is gone for good, [recover from the survivor](active-active.md#recover-after-losing-a-writer-for-good). Resolve all disputes before moving to a single history.
 
 Each node needs its own directory and space for the full dataset. Nodes write and compact their own Parquet files. Different file counts can represent identical data. Never copy a live directory over its peer or select a winner by file timestamp. Use separate hosts and disks to survive hardware failure. Keep independent backups. Replication also propagates accidental deletes.

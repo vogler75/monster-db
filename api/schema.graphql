@@ -65,9 +65,15 @@ type Query {
 type Mutation {
   "Persistently pause or resume inbound and outbound delivery on this node."
   setActiveActivePaused(paused: Boolean!): ActiveActive!
+  """
+  Permanently ends replication with a destroyed writer. Allowed only while that writer is
+  unreachable. This node can then export a backup that seeds two fresh writers. No undo.
+  """
+  declareWriterLost(input: DeclareWriterLost!): ActiveActive!
   resolveActiveActive(input: ResolveObservation!): ConflictResolution!
   updateRedundancySettings(input: RedundancySettingsInput!): RedundancyOperation!
   switchActive(input: SwitchActiveInput!): RedundancyOperation!
+  "Emergency promotion. Also recovers either survivor of an interrupted switch."
   promotePassive(input: PromotePassiveInput!): RedundancyOperation!
   confirmActive(input: ConfirmActiveInput!): RedundancyOperation!
 
@@ -120,6 +126,8 @@ type ActiveActive {
   connected: Boolean!
   paused: Boolean!
   enrolled: Boolean!
+  "The other writer was permanently written off on this node."
+  peerLost: Boolean!
   acceptingWrites: Boolean!
   "Tables that accept writes on both nodes, discovered in the default database."
   sharedTables: [String!]!
@@ -149,6 +157,12 @@ type ActiveActive {
   sendBytesPerSecond: Float!
   applyBytesPerSecond: Float!
   drainBytesPerSecond: Float!
+}
+
+input DeclareWriterLost {
+  lostNodeId: ID!
+  confirmFenced: Boolean!
+  acceptPossibleDataLoss: Boolean!
 }
 
 type RequestIncident {

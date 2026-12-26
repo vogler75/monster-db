@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
     io,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{sync::Notify, time::sleep};
@@ -107,14 +110,34 @@ pub struct Coordinator {
     receiving: tokio::sync::Mutex<()>,
     wake: Notify,
     delivered: Notify,
+    /// Permanent once an operator has written off the other writer.
+    lost: AtomicBool,
 }
 impl Coordinator {
+    pub(crate) fn peer_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+    /// A survivor exports its own applied state. Otherwise both writers must
+    /// have agreed on the exported cut.
+    pub(crate) fn export_cut(&self) -> Result<Option<Cut>> {
+        if self.peer_lost() {
+            Ok(None)
+        } else {
+            self.verified_cut().map(Some)
+        }
+    }
     pub(crate) fn verified_cut(&self) -> Result<Cut> {
         let id = self.identity.lock().clone();
         let h = self.health.lock();
         h.verified
             .as_ref()
-            .filter(|_| h.connected && !id.paused && h.alarm.is_none() && id.fence.is_none())
+            .filter(|_| {
+                h.connected
+                    && !id.paused
+                    && h.alarm.is_none()
+                    && id.fence.is_none()
+                    && !self.peer_lost()
+            })
             .map(|p| p.cut.clone())
             .ok_or_else(|| {
                 Error::unavailable("active-active backup requires connected, verified writers")
@@ -139,6 +162,7 @@ impl Coordinator {
             receiving: Default::default(),
             wake: Notify::new(),
             delivered: Notify::new(),
+            lost: AtomicBool::new(disk.read("active_peer_lost")?.unwrap_or(false)),
         })
     }
     fn hello(&self, j: &Journal) -> Hello {
@@ -160,6 +184,11 @@ impl Coordinator {
     }
     fn bind(&self, n: &Replica, peer: &Hello, j: &Journal) -> Result<()> {
         let mut id = self.identity.lock();
+        if self.peer_lost() {
+            return Err(Error::unavailable(
+                "this writer was declared lost, restore both writers from a survivor backup",
+            ));
+        }
         if id.paused {
             return Err(Error::unavailable("replication is paused"));
         }
@@ -370,6 +399,11 @@ impl Replica {
                 "both active-active writers must enroll before ingestion",
             ));
         }
+        if d.peer_lost() && cfg.require_two_copies {
+            return Err(Error::unavailable(
+                "the other writer was declared lost and two copies are required",
+            ));
+        }
         if let Some(f) = &identity.fence {
             for change in &cmd.changes {
                 if let Change::Observe(obs) = change
@@ -456,12 +490,60 @@ impl Replica {
         d.health.lock().last_copies = Some(b.copies);
         Ok(applied)
     }
+    /// Permanently stop exchanging data with a destroyed writer, so that this
+    /// node can export its state without the peer's agreement. There is no
+    /// undo. A backup made afterwards starts a new deployment.
+    pub async fn declare_peer_lost(&self) -> Result<()> {
+        let d = self
+            .dual
+            .as_ref()
+            .ok_or_else(|| Error::invalid("not an active-active writer"))?;
+        let _guard = d.receiving.lock().await;
+        if d.peer_lost() {
+            return Ok(());
+        }
+        if !d.identity.lock().enrolled {
+            return Err(Error::invalid("this writer has no enrolled peer"));
+        }
+        // Any HTTP answer proves a live process, including a refusal caused by
+        // a different version or configuration.
+        let target = 3 - self.config.node_id;
+        let reachable = match self.net.request(target, &self.peer(target)?, "status") {
+            Ok(request) => request
+                .timeout(Duration::from_secs(2))
+                .body(encode(&()).map_err(Error::internal)?)
+                .send()
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if reachable {
+            return Err(Error::new(
+                "55000",
+                "the other writer still answers, stop or isolate it first",
+            ));
+        }
+        self.store
+            .disk
+            .write("active_peer_lost", &true)
+            .map_err(Error::internal)?;
+        d.lost.store(true, Ordering::Release);
+        d.health.lock().connected = false;
+        d.delivered.notify_waiters();
+        Ok(())
+    }
     pub async fn pause_delivery(&self, paused: bool) -> Result<()> {
         let d = self
             .dual
             .as_ref()
             .ok_or_else(|| Error::invalid("not an active-active writer"))?;
         let _guard = d.receiving.lock().await;
+        if d.peer_lost() {
+            return Err(Error::new(
+                "55000",
+                "delivery ended when the other writer was declared lost",
+            ));
+        }
         let mut id = d.identity.lock();
         let mut next = id.clone();
         next.paused = paused;
@@ -485,7 +567,9 @@ impl Replica {
         let id = d.identity.lock().clone();
         let h = d.health.lock();
         let current = h.verified.as_ref().is_some_and(|p| p.cut == j.heads);
-        let mode = if h.alarm.is_some() {
+        let mode = if d.peer_lost() {
+            "PEER_LOST"
+        } else if h.alarm.is_some() {
             "BLOCKED"
         } else if id.paused {
             "PAUSED"
@@ -515,6 +599,7 @@ impl Replica {
             "oldestQueuedAt":j.oldest.map(timestamp),"conflictCount":j.conflicts.to_string(),
             "requestIncidents":j.incidents.len().to_string(),
         });
+        result["peerLost"] = json!(d.peer_lost());
         result["verifiedPositions"] = json!(h.verified.as_ref().map(|p| positions(&p.cut)));
         result["verifiedDigest"] = json!(h.verified.as_ref().map(|p| &p.digest));
         result["sentBytes"] = json!(h.sent.to_string());
@@ -526,6 +611,7 @@ impl Replica {
         result["acceptingWrites"] = json!(
             id.enrolled
                 && h.alarm.is_none()
+                && !(d.peer_lost() && cfg.require_two_copies)
                 && j.queued() < cfg.max_queue_bytes
                 && h.free.is_none_or(|b| b >= cfg.reserve_bytes)
                 && self.leader().ok() == Some(j.policy.writer)
@@ -824,6 +910,7 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             }
         }
         let stopped = d.identity.lock().paused
+            || d.peer_lost()
             || d.health.lock().alarm.is_some()
             || n.net.isolated.load(Ordering::Acquire);
         let delay = if stopped {

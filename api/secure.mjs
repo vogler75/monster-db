@@ -237,6 +237,13 @@ async function secureWriters() {
   for (const user of ["observer", "reader", "tenant", "ingest"]) {
     assert((await gql(a, user, pause, { paused: true })).errors)
   }
+  const declare = "mutation Lost($input:DeclareWriterLost!){declareWriterLost(input:$input){peerLost}}"
+  const input = { lostNodeId: "2", confirmFenced: true, acceptPossibleDataLoss: true }
+  for (const user of ["observer", "reader", "tenant", "ingest"]) {
+    const refused = await gql(a, user, declare, { input })
+    assert.equal(refused.errors[0].extensions.code, "FORBIDDEN")
+  }
+  assert.match((await gql(a, "root", declare, { input })).errors[0].message, /still answers/)
   const owner = await connect(b, "root")
   const config =
     "query Setup($target:ConfigTarget!){settings(target:$target){revision entries{key configuredValue}}}"

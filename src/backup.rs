@@ -94,7 +94,12 @@ pub async fn export(State(app): State<App>, headers: HeaderMap) -> Result<Respon
             .dual
             .as_mut()
             .ok_or_else(|| Error::internal("writer metadata missing"))?
-            .for_export(&d.verified_cut()?)?;
+            .for_export(d.export_cut()?.as_ref())?;
+        if d.peer_lost() {
+            tracing::warn!(
+                "exporting without the lost writer, its undelivered changes are missing"
+            );
+        }
     }
     // Request IDs belong to the old cluster and must not suppress a new client.
     image.receipts.clear();

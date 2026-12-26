@@ -131,7 +131,10 @@ function statusNotice(cluster, pair, localNode) {
   if (disconnected) return "Connection lost. Showing the last known state. Reconnecting…"
   if (state.status.activeActive) return writerNotice(state.status.activeActive)
   if (pair) {
-    if (pair.state === "SWITCHING") return "Switching active nodes. Writes are temporarily paused."
+    if (pair.state === "SWITCHING")
+      return pair.peerAppliedIndex == null
+        ? "The switch is waiting for the other node. Writes are paused until it returns or you recover this node."
+        : "Switching active nodes. Writes are temporarily paused."
     if (pair.state === "WAITING_FOR_CONFIRMATION")
       return "Waiting for the other node to confirm the active role. Writes are paused."
     if (pair.role === "PASSIVE" && (pair.state === "ALONE" || cluster.quorum !== "AVAILABLE")) {
@@ -328,8 +331,9 @@ function redundancy(root) {
         submit: () => call("SwitchActive", { expectedActiveNodeId: p.activeNodeId, targetNodeId: other }),
       }
     )
+  const interrupted = p.state === "SWITCHING" && p.peerAppliedIndex == null
   const recover = () => {
-    const promote = p.role === "PASSIVE"
+    const promote = p.role === "PASSIVE" || interrupted
     const confirm = input({ required: true, pattern: other, placeholder: other })
     dialog(
       promote ? "Emergency promotion" : "Confirm isolated active",
@@ -408,13 +412,13 @@ function redundancy(root) {
     ),
     ...(admin &&
     !disconnected &&
-    (p.state === "WAITING_FOR_CONFIRMATION" || (p.state === "ALONE" && p.role === "PASSIVE"))
+    (interrupted || p.state === "WAITING_FOR_CONFIRMATION" || (p.state === "ALONE" && p.role === "PASSIVE"))
       ? [
           section(
             "Manual recovery",
             note("Use only after fencing the other node."),
             button(
-              p.role === "PASSIVE" ? "Emergency promotion" : "Confirm active",
+              p.role === "PASSIVE" || interrupted ? "Emergency promotion" : "Confirm active",
               recover,
               "alert",
               "danger"

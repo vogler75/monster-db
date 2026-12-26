@@ -48,7 +48,7 @@ pub(super) async fn resolve(n: &Replica, id: &Identity, op: &str, args: &J) -> R
     };
     if matches!(
         op,
-        "activeActive" | "activeActiveChanged" | "setActiveActivePaused"
+        "activeActive" | "activeActiveChanged" | "setActiveActivePaused" | "declareWriterLost"
     ) {
         if op == "setActiveActivePaused" {
             if !id.cluster_admin() {
@@ -59,6 +59,23 @@ pub(super) async fn resolve(n: &Replica, id: &Identity, op: &str, args: &J) -> R
                 .ok_or_else(|| Error::invalid("expected pause state"))?;
             n.pause_delivery(paused).await?;
             tracing::info!(actor=%id.id, paused, "active-active replication setting changed");
+        }
+        if op == "declareWriterLost" {
+            if !id.cluster_admin() {
+                return Err(Error::forbidden());
+            }
+            let input = &args["input"];
+            let peer = (3 - n.config.node_id).to_string();
+            if input["lostNodeId"] != peer.as_str()
+                || input["confirmFenced"] != true
+                || input["acceptPossibleDataLoss"] != true
+            {
+                return Err(Error::invalid(
+                    "name the other writer, confirm that it is fenced and accept possible data loss",
+                ));
+            }
+            n.declare_peer_lost().await?;
+            tracing::warn!(actor=%id.id, peer, "active-active writer declared lost");
         }
         let mut status = n.dual_status(d);
         status["sharedTables"] = json!([]);

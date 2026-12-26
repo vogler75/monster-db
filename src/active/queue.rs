@@ -38,18 +38,22 @@ fn schema() -> Schema {
     }
 }
 impl Snapshot {
-    /// Only a mutually verified cut can become a new active-active seed.
+    /// Only a mutually verified cut can become a new active-active seed, or
+    /// the complete local state of a survivor whose peer was declared lost.
+    /// Its undelivered frames are already part of the exported tables.
     /// Keep disputed values and correction floors, never the source writer's
     /// delivery obligations, sequence space or retry receipts.
-    pub(crate) fn for_export(&mut self, verified: &super::Cut) -> Result<()> {
-        if self.meta.heads != *verified
-            || !self.packs.is_empty()
-            || self.meta.heads[(self.meta.policy.writer - 1) as usize] != self.meta.ack
+    pub(crate) fn for_export(&mut self, verified: Option<&super::Cut>) -> Result<()> {
+        if let Some(verified) = verified
+            && (self.meta.heads != *verified
+                || !self.packs.is_empty()
+                || self.meta.heads[(self.meta.policy.writer - 1) as usize] != self.meta.ack)
         {
             return Err(Error::unavailable(
                 "active-active backup requires a fully delivered verified cut",
             ));
         }
+        self.packs.clear();
         self.meta.heads = Default::default();
         // This is a new writer pair. No frames from the old pair can arrive.
         self.meta.sql = Default::default();

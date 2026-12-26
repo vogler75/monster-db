@@ -149,6 +149,9 @@ impl Pair {
     }
 }
 const RPC: Duration = Duration::from_secs(2);
+// The vote cannot move while the target is down. Return to the monitor so an
+// operator can recover this node. The next contact resumes the transfer.
+const TRANSFER: Duration = Duration::from_secs(5);
 fn readonly() -> Error {
     Error::new(
         "25006",
@@ -362,7 +365,7 @@ impl Replica {
                 .as_str()
                 .and_then(|v| v.parse::<u64>().ok())
                 != Some(r.epoch)
-            || r.pending.is_some()
+            || r.pending.is_some() && op != "promotePassive"
         {
             return Err(Error::conflict());
         }
@@ -377,7 +380,10 @@ impl Replica {
         };
         tracing::info!(actor=%id.id,op,local,target,epoch=r.epoch,request_id=req,"pair operation");
         if op == "promotePassive" {
-            if r.active == local
+            // An interrupted switch leaves both nodes fenced. If the peer is
+            // gone for good, either survivor can take over from that state.
+            let interrupted = r.pending;
+            if r.active == local && interrupted.is_none()
                 || input["fencedNodeId"]
                     .as_str()
                     .and_then(|v| v.parse::<u64>().ok())
@@ -392,7 +398,21 @@ impl Replica {
                 return Err(Error::conflict());
             }
             let _gate = self.proposals.write().await;
-            r.epoch += 1;
+            {
+                let current = p.record.lock();
+                if current.epoch != r.epoch || current.pending != interrupted {
+                    return Err(Error::conflict());
+                }
+            }
+            // The lost peer may already have completed the switch in the next
+            // epoch. Skip that epoch so its history can never tie with ours.
+            r.epoch += if interrupted.is_some() { 2 } else { 1 };
+            if interrupted.is_some()
+                && let Some(op) = r.ops.last_mut()
+            {
+                op.phase = "FAILED".into();
+            }
+            r.pending = None;
             r.active = local;
             r.alone = true;
             receipt.phase = "TRANSFERRING".into();
@@ -545,15 +565,39 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             {
                 continue;
             }
-            if r.pending == Some(other)
-                && voters != [other]
-                && let Err(e) = n
-                    .raft
-                    .change_membership(BTreeSet::from([other]), true)
-                    .await
-            {
-                tracing::warn!("resuming pair switch: {e}");
+            if r.pending == Some(other) && voters != [other] {
+                match timeout(
+                    TRANSFER,
+                    n.raft.change_membership(BTreeSet::from([other]), true),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => (),
+                    Ok(Err(e)) => tracing::warn!("resuming pair switch: {e}"),
+                    Err(_) => tracing::warn!("pair switch is waiting for the peer"),
+                }
             }
+        }
+        // The peer took over instead of completing our pending switch. Only a
+        // matching receipt in the next epoch proves that the switch finished.
+        let completed = remote.record.epoch == r.epoch + 1
+            && r.pending == Some(remote.record.active)
+            && r.ops.last().is_some_and(|op| {
+                remote
+                    .record
+                    .ops
+                    .iter()
+                    .any(|o| o.body == op.body && o.phase == "SUCCEEDED")
+            });
+        if remote.record.epoch > r.epoch
+            && remote.record.active == other
+            && (r.pending.is_none() || !completed)
+        {
+            let _gate = n.proposals.write().await;
+            p.health.lock().admitted = false;
+            n.store.disk.write("pair_rejoin", &remote.record)?;
+            p.restart.store(true, Ordering::Release);
+            return Ok(());
         }
         // A removed leader can keep heartbeating after the last membership
         // change. The new sole voter may campaign only after both sides have
@@ -573,8 +617,7 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             // After a crash the local leader hint can be empty, and the
             // advanced peer cannot heartbeat across the epoch boundary.
             && ((m.current_leader == Some(target) && remote.leader == Some(target))
-                || (remote.record.active == target && remote.record.epoch == r.epoch + 1
-                   && r.ops.last().is_some_and(|op|remote.record.ops.iter().any(|o|o.body==op.body && o.phase=="SUCCEEDED"))))
+                || completed)
         {
             p.modify(&n.store.disk, |r| {
                 r.active = target;
@@ -603,13 +646,6 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             let mut h = p.health.lock();
             h.verified = 0;
             h.admitted = true;
-        }
-        if remote.record.epoch > r.epoch && remote.record.active == other && r.pending.is_none() {
-            let _gate = n.proposals.write().await;
-            p.health.lock().admitted = false;
-            n.store.disk.write("pair_rejoin", &remote.record)?;
-            p.restart.store(true, Ordering::Release);
-            return Ok(());
         }
         let agrees = r.epoch == remote.record.epoch && r.active == remote.record.active;
         {

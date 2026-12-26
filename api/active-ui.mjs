@@ -124,6 +124,20 @@ try {
     fullPage: true,
     animations: "disabled",
   })
+  await page.setViewportSize({ width: 1440, height: 1040 })
+  await a.kill()
+  await until(async () => !(await b.status()).activeActive.connected, 15000)
+  await button("Refresh data").click()
+  await button("Declare writer lost").click()
+  await dialog.getByRole("textbox").fill("1")
+  await button("Declare lost", dialog).click()
+  await dialog.waitFor({ state: "hidden" })
+  await page
+    .getByText(/Node 1 was declared lost/)
+    .first()
+    .waitFor()
+  assert.equal(await button("Declare writer lost").count(), 0)
+  assert.equal(await button("Pause delivery").count(), 0)
   assert.deepEqual(errors, [])
   success = true
   console.info(

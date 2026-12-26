@@ -5,6 +5,7 @@
   "ActiveActiveResolutions": { "database": "db-lab" },
   "ActiveActiveBatch": { "token": "1:42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "wait": 1000 },
   "SetActiveActivePaused": { "paused": false },
+  "DeclareWriterLost": { "input": { "lostNodeId": "2", "confirmFenced": true, "acceptPossibleDataLoss": true } },
   "ResolveActiveActive": { "input": { "databaseId": "db-lab", "requestId": "decision-1", "conflictId": "conflict-hash", "candidateIndex": 0 } },
   "PairChanged": {},
   "PairOperation": {

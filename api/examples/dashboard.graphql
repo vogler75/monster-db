@@ -1,6 +1,6 @@
 query Dashboard {
   activeActive {
-    nodeId peerId catalogOwnerId state connected paused enrolled acceptingWrites
+    nodeId peerId catalogOwnerId state connected paused enrolled peerLost acceptingWrites
     sharedTables databaseId requireTwoCopies ackTimeoutMs queueLimitBytes reserveBytes freeBytes
     lastContact lastError lastWriteCopies acknowledged queuedBytes queuedBatches oldestQueuedAt
     conflictCount olderSqlRowsSkipped requestIncidents sentBytes receivedBytes sendBytesPerSecond applyBytesPerSecond drainBytesPerSecond
@@ -223,6 +223,7 @@ query ActiveActiveConflicts($database: ID!, $after: ID) { activeActiveConflicts(
 query ActiveActiveResolutions($database: ID!, $after: ID) { activeActiveResolutions(databaseId: $database, first: 50, after: $after) { requestId conflictId actor table time field revision alternatives chosen } }
 query ActiveActiveBatch($token: ID!, $wait: Int!) { activeActiveBatch(token: $token, waitMs: $wait) }
 mutation SetActiveActivePaused($paused: Boolean!) { setActiveActivePaused(paused: $paused) { nodeId state paused } }
+mutation DeclareWriterLost($input: DeclareWriterLost!) { declareWriterLost(input: $input) { nodeId state peerLost } }
 mutation ResolveActiveActive($input: ResolveObservation!) { resolveActiveActive(input: $input) { requestId conflictId actor table time field revision alternatives chosen } }
 subscription PairChanged { redundancyChanged { pairId localNodeId activeNodeId role state epoch writable lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } } }
 query PairOperation($id: ID!) { redundancyOperation(requestId: $id) { requestId phase epoch activeNodeId errorCode } }

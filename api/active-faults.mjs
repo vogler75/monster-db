@@ -63,6 +63,79 @@ const rows = async (n) => {
     await c.end()
   }
 }
+// Destroy one writer with changes still queued for it. Seed a new pair from
+// the survivor alone and keep the old writer out of both deployments.
+async function lostWriter() {
+  const lab = await setup()
+  const [a, b] = lab.nodes
+  const declare = "mutation Lost($input:DeclareWriterLost!){declareWriterLost(input:$input){state peerLost}}"
+  const input = { lostNodeId: "1", confirmFenced: true, acceptPossibleDataLoss: true }
+  const backup = () => fetch(b.admin + "/cluster/backup", { method: "POST" })
+  try {
+    await Promise.all([a.start(true), b.start(true)])
+    await agree(a, b)
+    const client = await a.pg()
+    await client.query(
+      "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,tag TEXT,value DOUBLE PRECISION) TIME time TAGS(tag)"
+    )
+    await client.end()
+    await sendOk(a, 1)
+    await agree(a, b)
+    assert.match((await b.graphql(declare, { input })).errors[0].message, /still answers/)
+    // A paused writer is alive, too.
+    await pause(a, true)
+    await until(async () => !(await status(b)).connected, 15000, "paused peer")
+    assert.match((await b.graphql(declare, { input })).errors[0].message, /still answers/)
+    await a.kill()
+    await sendOk(b, 2)
+    assert.notEqual((await status(b)).queuedBatches, "0")
+    assert.notEqual((await backup()).status, 200)
+    for (const wrong of [{ lostNodeId: "2" }, { confirmFenced: false }, { acceptPossibleDataLoss: false }])
+      assert((await b.graphql(declare, { input: { ...input, ...wrong } })).errors)
+    assert.equal((await status(b)).peerLost, false)
+    const lost = (await b.data(declare, { input })).declareWriterLost
+    assert.deepEqual(lost, { state: "PEER_LOST", peerLost: true })
+    await b.kill()
+    await b.start()
+    await ready(b)
+    assert.equal((await status(b)).state, "PEER_LOST")
+    await sendOk(b, 3)
+    // The old writer returns by mistake. Nothing may flow in either direction.
+    await a.start()
+    await ready(a)
+    await pause(a, false)
+    await new Promise((ok) => setTimeout(ok, 2500))
+    assert.deepEqual(await rows(a), [1])
+    assert.equal((await status(a)).connected, false)
+    assert.equal((await status(b)).state, "PEER_LOST")
+    await a.kill()
+    const answer = await backup()
+    assert.equal(answer.status, 200)
+    const path = join(lab.dir, "survivor.mdbpack")
+    await writeFile(path, new Uint8Array(await answer.arrayBuffer()), { flag: "wx" })
+    assert(JSON.parse((await cli("verify", "--backup", path)).stdout).verified)
+    const next = await setup()
+    try {
+      for (const n of next.nodes) {
+        const cfg = join(next.dir, "writer" + n.id + ".yaml")
+        await writeFile(cfg, nodeYaml({ ...n.config, data_dir: join(n.dir, "data") }))
+        await cli("restore", "--config", cfg, "--backup", path)
+        await n.start()
+      }
+      const [x, y] = next.nodes
+      await agree(x, y)
+      await sendOk(x, 4)
+      await sendOk(y, 5)
+      await agree(x, y)
+      for (const n of [x, y]) assert.deepEqual(await rows(n), [1, 2, 3, 4, 5])
+    } finally {
+      await next.close()
+    }
+    console.info("PASS permanent writer loss, survivor export and a new verified pair")
+  } finally {
+    await lab.close()
+  }
+}
 async function trial(lab) {
   const [a, b] = lab.nodes
   await a.start(true)
@@ -262,11 +335,14 @@ async function trial(lab) {
   )
 }
 
-const lab = await setup()
-let success = false
-try {
-  await trial(lab)
-  success = true
-} finally {
-  await lab.close(!success)
+await lostWriter()
+if (!process.argv.includes("--loss")) {
+  const lab = await setup()
+  let success = false
+  try {
+    await trial(lab)
+    success = true
+  } finally {
+    await lab.close(!success)
+  }
 }

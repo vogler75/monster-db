@@ -78,6 +78,7 @@ await testLab(async (lab, leader) => {
     "ActiveActiveResolutions",
     "ActiveActiveBatch",
     "SetActiveActivePaused",
+    "DeclareWriterLost",
     "ResolveActiveActive",
   ]) {
     const rejected = await a.graphql(operation(name), variables[name], name)

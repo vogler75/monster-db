@@ -417,6 +417,42 @@ fn overflow_is_atomic_and_receipt_expiry_does_not_drop_delivery_obligations() {
 }
 
 #[test]
+fn survivor_exports_undelivered_changes_without_the_lost_peer() {
+    let (mut a, mut b) = sql_pair();
+    put(&mut a, "sensor,tag=x value=1.0 1");
+    exchange(&mut a, &mut b);
+    put(&mut b, "sensor,tag=x value=2.0 1");
+    exchange(&mut b, &mut a);
+    let c = sql_write(&a, 90, &[(5, Some(55))]);
+    publish(&mut a, c).unwrap();
+    assert!(j(&a).queued() > 0 && j(&a).conflicts == 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut image) = a.checkpoint(dir.path(), false).unwrap();
+    let mut dual = image.dual.take().unwrap();
+    assert!(dual.files().next().is_some());
+    let cut = j(&a).heads.clone();
+    assert!(dual.clone().for_export(Some(&cut)).is_err());
+    dual.for_export(None).unwrap();
+    assert!(dual.files().next().is_none() && !dual.resolved());
+    let writers = [1, 2].map(|writer| {
+        let policy = Policy { writer, owner: 1 };
+        let mut journal = dual.clone().seed(policy, "next".into()).unwrap();
+        image.dual = Some(journal.checkpoint(dir.path()).unwrap());
+        image.load(dir.path()).unwrap()
+    });
+    let [mut x, mut y] = writers;
+    j(&x).validate_catalog(&x).unwrap();
+    assert_eq!(scalar(&y, 5), Some(Value::Int(55)));
+    assert_eq!(j(&y).conflicts, 1);
+    assert_eq!(x.active_digest().unwrap(), y.active_digest().unwrap());
+    let c = sql_write(&y, 95, &[(5, Some(56))]);
+    publish(&mut y, c).unwrap();
+    exchange(&mut y, &mut x);
+    assert_eq!(scalar(&x, 5), Some(Value::Int(56)));
+    assert_eq!(x.active_digest().unwrap(), y.active_digest().unwrap());
+}
+
+#[test]
 fn cap_new_candidates_without_losing_the_partner_stream() {
     let (mut a, mut b) = pair();
     for i in 0..64 {

@@ -295,12 +295,106 @@ async function interruptedSwitch(a, b, phase) {
   console.info("PASS restart at switch " + phase)
 }
 
+// The crashed node never completes the switch. Recover the survivor alone,
+// then let the lost node return with its stale intent or a completed switch.
+async function lostDuringSwitch(a, b, survivor, where) {
+  const before = await synchronized(a, b)
+  const lost = survivor === a ? b : a
+  const crash = where === "intent" ? a : b
+  await crash.control("crash-pair-" + where)
+  const input = {
+    requestId: randomUUID(),
+    pairId,
+    expectedEpoch: before.epoch,
+    expectedActiveNodeId: String(a.id),
+    targetNodeId: String(b.id),
+  }
+  await a
+    .graphql("mutation Transfer($input:SwitchActiveInput!){switchActive(input:$input){phase}}", { input })
+    .catch(() => {})
+  await until(() => crash.child.exitCode === 86, 30000, "injected loss at " + where)
+  // Keep a running survivor alive, since its monitor may be mid-transfer.
+  await lost.kill()
+  if (survivor === crash) {
+    await survivor.kill()
+    await survivor.start()
+  }
+  const fenced = await until(
+    async () => {
+      const s = await status(survivor)
+      return s.localAppliedIndex !== "0" && s
+    },
+    15000,
+    "survivor restart"
+  )
+  assert(!fenced.writable)
+  if (where === "fence") assert.equal(fenced.state, "SWITCHING")
+  const promote = "mutation Promote($input:PromotePassiveInput!){promotePassive(input:$input){phase}}"
+  const request = {
+    requestId: randomUUID(),
+    pairId,
+    expectedEpoch: fenced.epoch,
+    fencedNodeId: String(lost.id),
+    confirmFenced: true,
+    acceptPossibleDataLoss: true,
+  }
+  assert((await survivor.graphql(promote, { input: { ...request, confirmFenced: false } })).errors)
+  assert((await survivor.graphql(promote, { input: { ...request, acceptPossibleDataLoss: false } })).errors)
+  if (process.env.MDB_PAIR_UI && where === "fence" && survivor === a) await dashboardRecovery(survivor, lost)
+  else
+    await until(
+      async () => !(await survivor.graphql(promote, { input: request })).errors,
+      20000,
+      "promotion of the survivor"
+    )
+  const active = await until(
+    async () => {
+      const s = await status(survivor)
+      return s.writable && s
+    },
+    30000,
+    "survivor accepts writes"
+  )
+  // The target may have completed the switch in the next epoch before it died.
+  const skipped = where === "intent" ? 1n : 2n
+  assert.equal(BigInt(active.epoch), BigInt(before.epoch) + skipped)
+  const table = prefix + "_loss"
+  const c = await connect(survivor)
+  await c.query("CREATE TABLE IF NOT EXISTS " + table + " (id INTEGER PRIMARY KEY)")
+  await c.query("INSERT INTO " + table + " VALUES (" + active.epoch + ")")
+  const expected = (await c.query("SELECT id FROM " + table + " ORDER BY id")).rows
+  await c.end()
+  await lost.start()
+  await synchronized(survivor, lost)
+  const r = await connect(lost)
+  assert.deepEqual((await r.query("SELECT id FROM " + table + " ORDER BY id")).rows, expected)
+  await rejectWrites(r, lost)
+  await r.end()
+  assert.equal((await status(survivor)).epoch, active.epoch)
+  console.info("PASS node " + lost.id + " lost during switch at " + where)
+}
+
 async function openBrowser() {
   const { chromium } = await import("playwright-core")
   return chromium.launch({
     executablePath: process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
     headless: true,
   })
+}
+async function dashboardRecovery(survivor, lost) {
+  const browser = await openBrowser()
+  try {
+    const page = await browser.newPage()
+    await page.goto(survivor.admin + "/ui/#redundancy")
+    const dialog = page.locator("#dialog")
+    await page.getByRole("button", { name: "Emergency promotion", exact: true }).click({ timeout: 20000 })
+    await dialog.getByRole("textbox").fill(String(lost.id))
+    await dialog.getByRole("button", { name: "Promote with possible data loss", exact: true }).click()
+    await dialog.waitFor({ state: "hidden", timeout: 10000 })
+    console.info("PASS dashboard recovery of an interrupted switch")
+  } finally {
+    await browser.close()
+  }
 }
 async function dashboardSwitch(a, b) {
   const browser = await openBrowser()
@@ -699,6 +793,10 @@ async function run() {
         await interruptedSwitch(a, b, "intent")
         await interruptedSwitch(b, a, "fence")
         await interruptedSwitch(a, b, "settled")
+        await lostDuringSwitch(b, a, b, "fence")
+        await lostDuringSwitch(b, a, a, "fence")
+        await lostDuringSwitch(a, b, b, "intent")
+        await lostDuringSwitch(b, a, b, "settled")
       }
       console.info(
         "PASS settings, emergency promotion, preserved state, both restart orders and isolated confirmation"

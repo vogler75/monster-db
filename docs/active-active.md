@@ -157,7 +157,19 @@ For an existing dataset, produce and verify one [portable backup](operations.md)
 
 For a temporary outage restart the returning writer on its own intact storage. A replacement writer or lost disk requires operator intervention. Fence the lost or retired installation externally. Prevent cloned directories from running concurrently. A disconnected node cannot discover a clone by itself. A destroyed disk's unreplicated data may be unrecoverable.
 
-Only export from an active-active deployment with both nodes connected, queues drained and a verified common state. Pause producers for a final migration backup. Restoring to a fresh active-active deployment preserves conflict and decision metadata. Each restored table gets its write policy from its schema. It starts fresh sequence and retry spaces. Resolve all disputes before moving to a single history. Keep any application-level revision rules when leaving active-active mode.
+### Recover after losing a writer for good
+
+The survivor keeps accepting eligible writes until its queue or disk reserve is reached. A replacement cannot join it directly. Move to a fresh pair instead.
+
+1. Stop the lost writer or isolate it from every client. Never let it run again under the old deployment.
+2. On the survivor open **Active-active → Declare writer lost**, or call `declareWriterLost` as cluster administrator. The request is refused while the other writer still answers. **This cannot be undone.** The node stops exchanging data permanently and shows `PEER_LOST`.
+3. Compare the last applied batch of the lost writer with any records you have of it. Changes it accepted later are missing from the survivor.
+4. Stop producers, then export a [backup](operations.md#backup-and-restore) from the survivor. It no longer needs the other writer's agreement. Writes accepted after the export are not included.
+5. Verify the backup and restore that same archive into two fresh writers under a new `cluster_id`. Start both without `--bootstrap` and wait for **Verified** before resuming producers.
+
+With `require_two_copies: true` the survivor rejects writes before committing once the peer is declared lost. Catalog changes stay unavailable until the new pair is connected.
+
+Unless a writer was declared lost, only export from an active-active deployment with both nodes connected, queues drained and a verified common state. Pause producers for a final migration backup. Restoring to a fresh active-active deployment preserves conflict and decision metadata. Each restored table gets its write policy from its schema. It starts fresh sequence and retry spaces. Resolve all disputes before moving to a single history. Keep any application-level revision rules when leaving active-active mode.
 
 This implementation supports two full replicas. Automated divergent range repair, online writer replacement, automatic catalog owner failover and sharding are outside this mode. Test separate failure domains before deploying to independent hosts.
 
