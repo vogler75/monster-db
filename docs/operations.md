@@ -74,6 +74,8 @@ Version 0.3.0 reads existing 0.2 data files and configurations without changes. 
 | Line Protocol | Optional passwordless writes from listed LAN clients with `security.anonymous_write_access`. |
 | Startup | The log and the console explain a missing `--bootstrap`. |
 
+**Version 0.3.1** additionally merges the [small Parquet files of finished days](#checkpoints-and-small-files). Existing fragments are merged during the first checkpoints after the upgrade. The data format is unchanged from 0.3.0.
+
 ## Upgrading to 0.2
 
 Version 0.2.0 reads existing 0.1 data files without migration. Change these clients and settings before the upgrade.
