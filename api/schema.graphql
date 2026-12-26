@@ -27,6 +27,7 @@ type Query {
   """
   Parquet files referenced by this table on the responding node.
   A year YYYY, month YYYY-MM or day YYYY-MM-DD selects files whose time bounds touch it.
+  Files are sorted by minTime. Files without time bounds come last.
   """
   segments(tableId: ID!, first: Int! = 50, after: String, within: String): SegmentPage!
   "File totals per year, or per month or day inside a year or month. A file crossing a boundary counts in each period."

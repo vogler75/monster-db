@@ -106,7 +106,7 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
             let within = args["within"].as_str();
             let range = within.map(super::files::days).transpose()?;
             let day = |time: i64| time.div_euclid(86_400_000_000_000);
-            let files = db
+            let mut files = db
                 .segments(table)
                 .filter(|file| {
                     range.as_ref().is_none_or(|days| {
@@ -116,6 +116,8 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                     })
                 })
                 .collect::<Vec<_>>();
+            // Sort before paging. Files without time bounds come last.
+            files.sort_by_key(|file| (file.bounds.is_none(), file.bounds));
             // Compaction can change the inventory without changing the table revision.
             let mut digest = Sha256::new();
             for file in &files {

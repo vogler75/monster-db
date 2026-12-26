@@ -41,7 +41,7 @@ The embedded [console](../ui/index.html) loads the same operation catalog as ext
 
 Open **Databases** and select a table. The table list shows compressed Parquet bytes. The **Parquet files** section is collapsed and shows the number of files and their size. Open it to browse them.
 
-With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
+With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them by start time with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
 
 Run this SQL in the database that owns the table.
 

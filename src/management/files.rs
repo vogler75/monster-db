@@ -369,6 +369,39 @@ mod tests {
         assert!(run(&snapshot, &id, json!({})).is_err());
         Ok(())
     }
+    #[test]
+    fn files_are_listed_by_start_time_across_pages() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let id = Identity {
+            id: "reader".into(),
+            role: Access::Reader,
+            databases: vec!["lab".into()],
+        };
+        // One file per checkpoint, written out of time order within a day.
+        for (index, second) in [(1, 7200), (2, 90000), (3, 0), (4, 3600)] {
+            let line = format!("s v=1 {second}");
+            let cmd = crate::ingest::prepare(&state, "lab", &line, "s", 0)?;
+            state.apply(&cmd, index)?;
+            state = state.checkpoint(dir.path(), false)?.0;
+        }
+        let table = state.table("lab", "s")?.schema.id.clone();
+        let mut args = json!({"tableId": table, "first": 3});
+        let mut starts = vec![];
+        loop {
+            let page = catalog::query(&state, &id, "segments", &args)?;
+            for file in page["items"].as_array().unwrap() {
+                starts.push(file["minTime"].as_str().unwrap().to_owned());
+            }
+            if page["pageInfo"]["hasNextPage"] == false {
+                break;
+            }
+            args["after"] = page["pageInfo"]["endCursor"].clone();
+        }
+        let expected = [0, 3600, 7200, 90000].map(|s| crate::value::timestamp(s * 1_000_000_000));
+        assert_eq!(starts, expected);
+        Ok(())
+    }
     fn state_file(s: &State) -> Result<String> {
         let table = s.table("lab", "s")?;
         Ok(table.segments().next().unwrap().file_name)
