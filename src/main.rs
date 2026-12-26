@@ -71,7 +71,8 @@ enum Action {
     },
     /// Start a MonsterDB node. Bootstrap each fresh active-active writer once.
     /// In other modes bootstrap only node 1 of a fresh deployment.
-    /// Standalone and local-pair support optional scoped LAN grants. Only the active pair node accepts writes.
+    /// Standalone, local-pair and local-active-active support scoped LAN grants.
+    /// A passive rejects writes. Both active-active writers accept eligible points.
     Serve {
         /// Local immutable Parquet archive directory, provisioned separately on each host.
         #[arg(long)]

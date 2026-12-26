@@ -32,7 +32,7 @@ monsterdb serve --config active-active-2.yaml --bootstrap
 | Writer 1, catalog owner | 24580 | 24581 | 24582 | [24583](http://127.0.0.1:24583/ui/#replication) |
 | Writer 2 | 24590 | 24591 | 24592 | [24593](http://127.0.0.1:24593/ui/#replication) |
 
-The examples are passwordless loopback fixtures. For independent hosts use `secure-active-active` with [accounts, TLS and peer certificate fingerprints](operations.md). Match the build, ordered endpoints, default database, accounts, catalog owner and two-copy policy. Review the [configuration settings](configuration.md#two-independent-writers). The default database name in these examples is `lab`.
+The examples are passwordless loopback fixtures. With both writers on one machine, you can optionally grant [LAN clients access to one database](configuration.md#two-node-test-pairs). For independent hosts use `secure-active-active` with [accounts, TLS and peer certificate fingerprints](operations.md). Match the build, ordered endpoints, default database, accounts, catalog owner and two-copy policy. Review the [configuration settings](configuration.md#two-independent-writers). The default database name in these examples is `lab`.
 
 ## Automatic table selection
 

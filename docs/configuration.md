@@ -20,7 +20,7 @@ Use the [active-active guide](active-active.md) and the [first](../examples/acti
 | `max_queue_bytes` | 68,719,476,736 | Local admission limit on unacknowledged encoded payload, minimum 1,024. Includes changes still in the WAL. |
 | `reserve_bytes` | 1,073,741,824 | Free disk space to reserve before admitting writes, minimum 1,048,576. Allow additional room for checkpoints and incoming changes. |
 
-Writer ID and catalog ownership are bound to the storage identity. To change them, first converge and follow the [backup and recovery procedure](active-active.md#backup-and-recovery). [Table eligibility is automatic](active-active.md#automatic-table-selection) across databases. A `tables` key under `cluster.active_active` fails validation. Anonymous LAN grants belong to other profiles. Use the secure profile for separate hosts.
+Writer ID and catalog ownership are bound to the storage identity. To change them, first converge and follow the [backup and recovery procedure](active-active.md#backup-and-recovery). [Table eligibility is automatic](active-active.md#automatic-table-selection) across databases. A `tables` key under `cluster.active_active` fails validation. For two writers on one test host, see [LAN client access](#two-node-test-pairs). Use the secure profile for separate hosts.
 
 ## New standalone node
 
@@ -66,13 +66,15 @@ The list is required and cannot be empty. Clients can connect to any private IPv
 
 ### Two-node test pairs
 
-Keep `profile: local-pair` on both nodes. The read and write grants can be used separately or together. Configure both nodes if clients need the same permissions after a role switch. Grants leave listener addresses unchanged. A listener on `127.0.0.1` remains local.
+Use `local-pair` for active/passive or `local-active-active` for two independent writers. The read and write grants are independent and local to each node. Configure both nodes to give clients the same access at either address. A listener on `127.0.0.1` remains local.
 
-To allow HTTP queries or ingestion from listed clients, change the host of each `network.http` address to `0.0.0.0`, preserve its port and add `network.advertise_address: 127.0.0.1`. PostgreSQL can similarly accept read-only connections with a read grant. Keep Raft and the dashboard on loopback. Leave `bind_address` unset. See the [pair example](../examples/pair.yaml).
+To allow HTTP queries or ingestion from listed clients, change the host of each `network.http` address to `0.0.0.0`, preserve its port and add `network.advertise_address: 127.0.0.1`. PostgreSQL can similarly accept read-only connections with a read grant. Keep Raft and the dashboard on loopback. Leave `bind_address` unset. See the [pair example](../examples/pair.yaml) or the commented LAN settings for [writer 1](../examples/active-active-1.yaml) and [writer 2](../examples/active-active-2.yaml).
+
+Active/active LAN writes follow the same [measurement rules](active-active.md#write-and-query-contract) as local writes. Create the table on the catalog owner first. Supply explicit timestamps for shared measurements. The original 0.4.0 release predates LAN grants for active/active. Validate each file with the binary you plan to run.
 
 ## Passwordless LAN writes
 
-`anonymous_write_access` lets listed clients send Line Protocol to `POST /write` on the `network.http` listener without credentials. It is off by default and supported on `standalone` and `local-pair`. The passive rejects writes with HTTP 409. **Anyone in the listed networks can add or overwrite points in that database, and traffic is unencrypted.** List single hosts with /32 where possible.
+`anonymous_write_access` lets listed clients send Line Protocol to `POST /write` on the `network.http` listener without credentials. It is off by default and supported on `standalone`, `local-pair` and `local-active-active`. The passive rejects writes with HTTP 409. **Anyone in the listed networks can submit points to the granted database, and traffic is unencrypted.** List single hosts with /32 where possible.
 
 ```yaml
 network:

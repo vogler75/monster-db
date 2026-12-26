@@ -21,3 +21,12 @@ network:
   admin: 127.0.0.1:24593
 storage:
   data_dir: active-writer-2
+# Optional trusted LAN clients. Change network.http to 0.0.0.0:24590 and
+# set network.advertise_address to 127.0.0.1. Keep admin and raft on loopback.
+# security:
+#   anonymous_read_access:
+#     allowed_cidrs: [192.168.1.0/24]
+#     database: lab
+#   anonymous_write_access:
+#     allowed_cidrs: [192.168.1.0/24]
+#     database: lab

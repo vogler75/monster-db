@@ -357,7 +357,7 @@
           }
         },
         "anonymous_read_access": {
-          "description": "Passwordless reads from listed private IPv4 networks for standalone, local-pair or lan-read-test.",
+          "description": "Passwordless reads from listed private IPv4 networks for standalone, local-pair, local-active-active or lan-read-test.",
           "anyOf": [
             {
               "$ref": "#/definitions/AnonymousAccess"
@@ -368,7 +368,7 @@
           ]
         },
         "anonymous_write_access": {
-          "description": "Passwordless Line Protocol writes to `/write` on the HTTP listener from explicit private IPv4 networks. Test only, on standalone or the active member of a local-pair.",
+          "description": "Passwordless Line Protocol writes to `/write` on the HTTP listener from explicit private IPv4 networks. Test only, on standalone, the active member of a local-pair, or either local-active-active writer subject to table eligibility.",
           "anyOf": [
             {
               "$ref": "#/definitions/AnonymousAccess"

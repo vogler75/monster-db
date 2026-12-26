@@ -14,6 +14,8 @@ Verify that external clients see the same results while data moves from memory i
 
 The [active-active acceptance matrix](../plans/active-active.md#reproducible-tests) covers independent writers, outage replay and live reconciliation. The local server suite uses temporary data. The separate full SCADA trial is opt-in.
 
+To test passwordless LAN grants with a default build, run `node api/active-lan.mjs <private-IPv4-of-this-host>` on a trusted network. The test starts two disposable writers with wildcard HTTP listeners on temporary ports, grants only the supplied address access to `lab`, checks that another database is denied, and verifies writes made during a split on both sides.
+
 Start in `mdb`. Use an up-to-date Rust toolchain, Node.js 24 and npm. On Windows the MSVC Rust toolchain, Visual Studio C++ Build Tools, CMake and NASM support the native dependencies. The release executable serves the web console without Node.js. Install OpenSSL 3 on the test machine for the disposable TLS certificates. No customer data or existing server is required.
 
 ```powershell

@@ -312,7 +312,10 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.graphql.validate()?;
-        let scoped_lan = matches!(self.profile.as_str(), "standalone" | "local-pair");
+        let scoped_lan = matches!(
+            self.profile.as_str(),
+            "standalone" | "local-pair" | "local-active-active"
+        );
         if self.profile == "lan-read-test" && self.anonymous_read_access.is_none() {
             return Err(Error::invalid(
                 "lan-read-test requires an explicit anonymous_read_access",
@@ -320,12 +323,12 @@ impl Config {
         }
         if self.anonymous_read_access.is_some() && !scoped_lan && self.profile != "lan-read-test" {
             return Err(Error::invalid(
-                "anonymous_read_access requires standalone, local-pair or lan-read-test",
+                "anonymous_read_access requires standalone, local-pair, local-active-active or lan-read-test",
             ));
         }
         if self.anonymous_write_access.is_some() && !scoped_lan {
             return Err(Error::invalid(
-                "anonymous_write_access requires standalone or local-pair",
+                "anonymous_write_access requires standalone, local-pair or local-active-active",
             ));
         }
         for (name, lan) in [
@@ -704,22 +707,42 @@ mod tests {
         let mut cfg = Config::from(NodeFile::standalone("scada", 8086).unwrap());
         cfg.profile = "local-pair".into();
         cfg.voters.push("127.0.0.1:8098".parse().unwrap());
+        check_lan_grants(cfg, "secure-pair");
+    }
+    #[test]
+    fn both_local_active_active_writers_support_scoped_lan_grants() {
+        for id in [1, 2] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("examples/active-active-{id}.yaml"));
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.node_id, id);
+            assert!(cfg.dual());
+            assert!(cfg.anonymous_read_access.is_none() && cfg.anonymous_write_access.is_none());
+            check_lan_grants(cfg, "secure-active-active");
+        }
+    }
+    fn check_lan_grants(mut cfg: Config, secure_profile: &str) {
         let grant = AnonymousAccess {
             allowed_cidrs: vec!["192.168.1.0/24".parse().unwrap()],
-            database: "scada".into(),
+            database: cfg.database.clone(),
         };
+        let local_pg = cfg.postgres;
+        let wildcard = std::net::Ipv4Addr::UNSPECIFIED.into();
         cfg.anonymous_read_access = Some(grant.clone());
         cfg.anonymous_write_access = Some(grant);
         cfg.validate().unwrap();
         cfg.advertise_address = Some("127.0.0.1".parse().unwrap());
-        cfg.http = "0.0.0.0:8086".parse().unwrap();
-        cfg.postgres = "0.0.0.0:8087".parse().unwrap();
+        cfg.http.set_ip(wildcard);
+        cfg.postgres.set_ip(wildcard);
         cfg.validate().unwrap();
         let mut exposed = cfg.clone();
-        exposed.admin = "0.0.0.0:8089".parse().unwrap();
+        exposed.admin.set_ip(wildcard);
+        assert!(exposed.validate().is_err());
+        let mut exposed = cfg.clone();
+        exposed.raft.set_ip(wildcard);
         assert!(exposed.validate().is_err());
         let mut secure = cfg.clone();
-        secure.profile = "secure-pair".into();
+        secure.profile = secure_profile.into();
         assert!(
             secure
                 .validate()
@@ -727,9 +750,20 @@ mod tests {
                 .message
                 .contains("anonymous_read_access")
         );
+        secure.anonymous_read_access = None;
+        assert!(
+            secure
+                .validate()
+                .unwrap_err()
+                .message
+                .contains("anonymous_write_access")
+        );
+        let mut reader = cfg.clone();
+        reader.anonymous_write_access = None;
+        reader.validate().unwrap();
         cfg.anonymous_read_access = None;
         assert!(cfg.validate().is_err());
-        cfg.postgres = "127.0.0.1:8087".parse().unwrap();
+        cfg.postgres = local_pg;
         cfg.validate().unwrap();
         cfg.anonymous_write_access = None;
         assert!(cfg.validate().is_err());

@@ -12,7 +12,7 @@
 | `secure-standalone` | TLS, configured accounts and a private peer identity | One voter and one copy |
 | [`local-pair`](redundancy.md) | Loopback by default, optional [LAN data grants](configuration.md#two-node-test-pairs) | One active and one passive |
 | [`secure-pair`](redundancy.md) | TLS, accounts and peer fingerprints | One active and one passive |
-| [`local-active-active`](active-active.md) | Loopback, no credentials | Two independent writers |
+| [`local-active-active`](active-active.md) | Loopback by default, optional [LAN data grants](configuration.md#two-node-test-pairs) | Two independent writers |
 | [`secure-active-active`](active-active.md) | TLS, accounts and peer fingerprints | Two independent writers |
 | `local-test` | Loopback, no credentials. Created by the cluster launcher. | Three voters in the standard lab |
 | `lan-read-test` | Test cluster with an explicit [anonymous reader](configuration.md#passwordless-lan-reads) | 3 to 31 initial voters |
