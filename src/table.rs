@@ -28,13 +28,39 @@ impl SegmentInfo {
 
 const SEGMENT_ROWS: usize = 32768;
 const MINUTE: i64 = 60_000_000_000;
+/// Files of a past day must be this old before the day counts as finished.
+/// Late data and backfills would otherwise rewrite it again and again.
+const SETTLE: Duration = Duration::from_secs(3600);
+
+/// Row allowance for merging finished days in one checkpoint. A backlog is
+/// spread over several checkpoints instead of delaying pending writes.
+pub(crate) struct MergeBudget(AtomicUsize);
+impl Default for MergeBudget {
+    fn default() -> Self {
+        Self(AtomicUsize::new(1 << 20))
+    }
+}
+impl MergeBudget {
+    /// Any day fits while something is left. Charge a minimum for each file.
+    fn take(&self, rows: usize) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                (left > 0).then(|| left.saturating_sub(rows.max(4096)))
+            })
+            .is_ok()
+    }
+}
 type SharedKey = Arc<[u8]>;
 use imbl::{OrdMap, OrdSet};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime},
 };
 
 #[derive(Debug, Clone)]
@@ -70,6 +96,21 @@ impl Partition {
         if !self.series.contains(prefix) {
             self.series.insert(SharedKey::from(prefix));
         }
+    }
+    fn ideal_blocks(&self) -> usize {
+        self.index.len().div_ceil(SEGMENT_ROWS)
+    }
+    /// Whether an unchanged day has avoidable files and none is recent.
+    /// Large days tolerate a few extra files before a complete rewrite.
+    fn settled(&self, now: SystemTime) -> bool {
+        let ideal = self.ideal_blocks();
+        self.dirty.is_empty()
+            && self.blocks.len() > ideal + ideal / 4
+            && self.blocks.iter().all(|b| {
+                b.modified()
+                    .and_then(|time| now.duration_since(time).ok())
+                    .is_some_and(|age| age >= SETTLE)
+            })
     }
 }
 #[derive(Clone, Debug)]
@@ -679,21 +720,36 @@ impl Table {
                     .any(|k| unsigned_time(k).is_some_and(|t| (start..=end).contains(&t)))
             })
     }
-    pub fn checkpoint(&self, dir: &Path, compact: bool) -> Result<Self> {
+    /// Persist pending rows and merge small files. The choice of files is local
+    /// to this node. Keys, versions and tombstones stay the same, so replicas
+    /// may merge at different times without diverging.
+    pub(crate) fn checkpoint(
+        &self,
+        dir: &Path,
+        compact: bool,
+        budget: &MergeBudget,
+    ) -> Result<Self> {
         let mut out = self.clone();
         let cols = self.columns();
+        let now = SystemTime::now();
+        let today = crate::value::now().div_euclid(DAY);
         for (&day, part) in &self.parts {
             // A large immutable partition naturally spans many segments. Merge
             // when deltas accumulate, never merely because it is large.
-            if part.dirty.is_empty() && !compact {
+            let finished = !compact
+                && self.schema.series
+                && day < today
+                && part.settled(now)
+                && budget.take(part.index.len());
+            if part.dirty.is_empty() && !compact && !finished {
                 continue;
             }
             let physical: usize = part.blocks.iter().map(|b| b.meta.rows).sum();
-            let ideal = part.index.len().div_ceil(SEGMENT_ROWS);
+            let ideal = part.ideal_blocks();
             let crowded = part.blocks.len() >= 6
                 && (part.blocks.len() > ideal.saturating_mul(2).max(5)
                     || physical.saturating_sub(part.index.len()) > part.index.len() / 3);
-            let merge = !part.blocks.is_empty() && (compact || crowded);
+            let merge = !part.blocks.is_empty() && (compact || finished || crowded);
             if part.dirty.is_empty() && !merge {
                 continue;
             }

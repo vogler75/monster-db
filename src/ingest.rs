@@ -360,6 +360,66 @@ mod tests {
             Value::Float(22.)
         );
     }
+    fn files(s: &State, table: &str) -> usize {
+        s.table("lab", table).unwrap().files().count()
+    }
+    #[test]
+    fn finished_days_merge_once_quiet() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::initial("lab");
+        let today = crate::value::now() / 1_000_000_000;
+        for i in 1..=3 {
+            write(&mut s, &format!("m v={i}i {i}\nm,k=late v={i}i 9"));
+            write(&mut s, &format!("live v={i}i {}", today + i));
+            s = s.checkpoint(d.path(), false).unwrap().0;
+        }
+        // A deletion must survive the merge, including its version.
+        let schema = s.table("lab", "m").unwrap().schema.clone();
+        let key = schema
+            .key(
+                &s.table("lab", "m")
+                    .unwrap()
+                    .scan(&Filter::default(), &[0, 1, 2])
+                    .unwrap()[0],
+            )
+            .unwrap();
+        let delete = Change::write(&schema, vec![Mutation { key, row: None }]);
+        s.apply(&Command::new("lab", s.index, vec![delete]), s.index + 1)
+            .unwrap();
+        s = reload(&s, d.path(), false);
+        assert_eq!((files(&s, "m"), files(&s, "live")), (4, 3));
+
+        // Recent files stay. Late data or a backfill may still follow.
+        s = reload(&s, d.path(), false);
+        assert_eq!(files(&s, "m"), 4);
+
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for item in std::fs::read_dir(d.path()).unwrap() {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(item.unwrap().path())
+                .unwrap();
+            file.set_modified(time).unwrap();
+        }
+        // Loading reads the changed file times. Late data arriving while the
+        // checkpoint merges the day must win over the merged file.
+        s = reload(&s, d.path(), false);
+        assert_eq!(files(&s, "m"), 4);
+        let (merged, _) = s.checkpoint(d.path(), false).unwrap();
+        assert_eq!((files(&merged, "m"), files(&merged, "live")), (1, 3));
+        assert_eq!(s.fingerprint().unwrap(), merged.fingerprint().unwrap());
+        write(&mut s, "m,k=late v=10i 9\nm v=4i 4");
+        let expected = s.fingerprint().unwrap();
+        s.adopt(&merged, 0);
+        assert_eq!(s.fingerprint().unwrap(), expected);
+
+        // The late data adds one file and does not rewrite the day at once.
+        s = reload(&s, d.path(), false);
+        assert_eq!(files(&s, "m"), 2);
+        assert_eq!(s.table("lab", "m").unwrap().rows, 4);
+        s = reload(&s, d.path(), false);
+        assert_eq!(files(&s, "m"), 2);
+    }
     #[test]
     fn atomic_errors_and_retry() {
         let mut s = State::initial("lab");

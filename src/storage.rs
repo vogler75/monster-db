@@ -307,6 +307,10 @@ impl Block {
     pub(crate) fn protect(&self, fault: &Arc<OnceLock<String>>) {
         self.fault.get_or_init(|| fault.clone());
     }
+    /// Modification time of the verified file.
+    pub(crate) fn modified(&self) -> Option<std::time::SystemTime> {
+        *self.verified.lock()
+    }
     // Verify a changed file before using the cached footer. A background
     // sweep also checks files whose size and timestamps have not changed.
     // Report failure to this replica, including for queries pinned to an

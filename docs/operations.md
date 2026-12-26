@@ -157,6 +157,17 @@ The configuration editor uses optimistic revisions. Reload after a conflict. The
 | Node | `FLUSH_BATCH_BYTES` | 16 MiB | 64 KiB to 128 MiB |
 | Node | `COMPACTION_WORKERS` | 1 | 1 to 8 |
 
+### Checkpoints and small files
+
+A checkpoint writes at least one Parquet file for every changed table and UTC day. Frequent checkpoints with slow sensors therefore create files with only a few rows. MonsterDB merges them in two steps.
+
+- **Current data:** once a day of a table has at least six files, a checkpoint that adds data to it can rewrite them into as few files as possible.
+- **Finished days:** a checkpoint merges a past UTC day of a time series when its files have not changed for an hour. Each checkpoint limits this work to about one million rows or 256 days across all tables, so a backlog takes several checkpoints. Days with many files keep up to a quarter more than necessary.
+
+Checkpoints need pending writes. An idle node merges finished days after the next write. Raise both `checkpoint_seconds` and `checkpoint_interval` to write fewer files and rewrite the current day less often. Acknowledged writes remain in the synchronized Raft log until then. A restart replays more entries.
+
+**In a cluster** each node merges its own files at its own time. Merging keeps every key, version and deletion marker and adds nothing to the Raft log. File names, counts and sizes can differ between nodes while the logical contents are equal. A node that has fallen too far behind installs the files of the leader.
+
 ## Return or replace a member
 
 Restart a healthy, previously active member with its original directory. It catches up through log replication or a snapshot and subsequent replay. A snapshot pins the manifest and files at a specific index. Transfers validate file length and SHA-256, reuse already verified files and protect active readers. Local compaction can produce different files on different members. Compare logical contents at a common index.

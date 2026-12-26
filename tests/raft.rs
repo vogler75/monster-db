@@ -10,11 +10,13 @@ use monsterdb::{
 };
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     net::TcpListener,
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
@@ -49,9 +51,8 @@ async fn same(nodes: &[Replica]) -> Arc<State> {
     }
     s
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn quorum_snapshot_catchup_and_recovery() {
-    let dir = tempfile::tempdir().unwrap();
+/// Three nodes with their own directories below `dir`.
+async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
     let mut listeners = vec![];
     let mut peers = BTreeMap::new();
     for id in 1..=3 {
@@ -83,7 +84,7 @@ async fn quorum_snapshot_catchup_and_recovery() {
             admin: p.admin,
             voters: peers.values().map(|p| p.raft).collect(),
             peers: peers.clone(),
-            data_dir: dir.path().join(id.to_string()),
+            data_dir: dir.join(id.to_string()),
             export_dir: None,
             database: "lab".into(),
             profile: "local-test".into(),
@@ -109,6 +110,134 @@ async fn quorum_snapshot_catchup_and_recovery() {
         }));
         nodes.push(n);
     }
+    (nodes, tasks)
+}
+async fn stop(nodes: Vec<Replica>, tasks: Vec<JoinHandle<()>>) {
+    for n in nodes {
+        n.raft.shutdown().await.unwrap()
+    }
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+}
+async fn caught_up(node: &Replica, leader: &Replica) {
+    timeout(Duration::from_secs(20), async {
+        while node.store.state.load().index < leader.store.state.load().index {
+            sleep(Duration::from_millis(100)).await
+        }
+    })
+    .await
+    .unwrap();
+}
+/// Files of the measurement `m`, in order.
+fn files(node: &Replica) -> Vec<String> {
+    let state = node.store.state.load();
+    let table = state.table("lab", "m").unwrap();
+    table.files().map(|b| b.meta.hash.clone()).collect()
+}
+/// Let the files of one node look two hours old. Reading them picks up the
+/// changed time, as the integrity check does.
+fn age(node: &Replica) {
+    let time = SystemTime::now() - Duration::from_secs(7200);
+    for item in std::fs::read_dir(node.config.data_dir.join("tables")).unwrap() {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(item.unwrap().path())
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
+    node.store.state.load().fingerprint().unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn replicas_merge_finished_days_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nodes, tasks) = cluster(dir.path()).await;
+    let l = leader(&nodes).await;
+    let follower = (l + 1) % 3;
+    let lagging = (l + 2) % 3;
+    for i in 1..=3 {
+        write(&nodes[l], &format!("m,k=a v={i}i {i}\nm,k=b v={i}i 1")).await;
+        same(&nodes).await;
+        for n in &nodes {
+            n.checkpoint(false).await.unwrap();
+        }
+    }
+    for n in &nodes {
+        assert_eq!(files(n).len(), 3);
+    }
+
+    // Only the leader merges. The logical contents stay equal.
+    age(&nodes[l]);
+    write(&nodes[l], "other v=1i 1").await;
+    nodes[l].checkpoint(false).await.unwrap();
+    same(&nodes).await;
+    assert_eq!(files(&nodes[l]).len(), 1);
+    assert_eq!(files(&nodes[follower]).len(), 3);
+
+    // Late data reaches the merged day while a node with the old files is away.
+    // It then has to install the leader's files.
+    nodes[lagging].net.isolated.store(true, Ordering::Release);
+    let old = files(&nodes[lagging]);
+    for i in 4..=20 {
+        write(&nodes[l], &format!("m,k=a v={i}i {i}\nm,k=b v={i}i 1")).await;
+    }
+    let target = nodes[l].checkpoint(false).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while nodes[l]
+            .metrics()
+            .purged
+            .is_none_or(|id| id.index + 4 < target)
+        {
+            sleep(Duration::from_millis(40)).await
+        }
+    })
+    .await
+    .unwrap();
+    nodes[lagging].net.isolated.store(false, Ordering::Release);
+    caught_up(&nodes[lagging], &nodes[l]).await;
+    let state = same(&nodes).await;
+    assert_eq!(state.table("lab", "m").unwrap().rows, 21);
+    assert!(files(&nodes[lagging]).iter().all(|f| !old.contains(f)));
+
+    // The other nodes merge later. A new leader continues with its own files.
+    // Automatic checkpoints vary the number of files, so first make sure that
+    // each node has several and no pending rows.
+    for i in [follower, lagging] {
+        loop {
+            write(&nodes[l], "m,k=b v=21i 1").await;
+            same(&nodes).await;
+            nodes[i].checkpoint(false).await.unwrap();
+            if files(&nodes[i]).len() > 1 {
+                break;
+            }
+        }
+    }
+    for i in [follower, lagging] {
+        nodes[i].checkpoint(false).await.unwrap();
+        age(&nodes[i]);
+    }
+    write(&nodes[l], "other v=2i 2").await;
+    same(&nodes).await;
+    for i in [follower, lagging] {
+        nodes[i].checkpoint(false).await.unwrap();
+        assert_eq!(files(&nodes[i]).len(), 1);
+    }
+    same(&nodes).await;
+    nodes[l].net.isolated.store(true, Ordering::Release);
+    let new = leader(&nodes).await;
+    assert_ne!(new, l);
+    write(&nodes[new], "m,k=b v=99i 1").await;
+    nodes[l].net.isolated.store(false, Ordering::Release);
+    caught_up(&nodes[l], &nodes[new]).await;
+    let state = same(&nodes).await;
+    assert_eq!(state.table("lab", "m").unwrap().rows, 21);
+    stop(nodes, tasks).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn quorum_snapshot_catchup_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nodes, tasks) = cluster(dir.path()).await;
     let l = leader(&nodes).await;
     let follower = (l + 1) % 3;
     let lagging = (l + 2) % 3;
@@ -144,13 +273,7 @@ async fn quorum_snapshot_catchup_and_recovery() {
     .await
     .unwrap();
     nodes[lagging].net.isolated.store(false, Ordering::Release);
-    timeout(Duration::from_secs(20), async {
-        while nodes[lagging].store.state.load().index < nodes[l].store.state.load().index {
-            sleep(Duration::from_millis(100)).await
-        }
-    })
-    .await
-    .unwrap();
+    caught_up(&nodes[lagging], &nodes[l]).await;
     assert!(nodes[lagging].status().checkpoint_index > 0);
     let st = same(&nodes).await;
     assert_eq!(st.table("lab", "m").unwrap().rows, 16);
@@ -166,11 +289,5 @@ async fn quorum_snapshot_catchup_and_recovery() {
     nodes[l].net.isolated.store(false, Ordering::Release);
     sleep(Duration::from_secs(1)).await;
     same(&nodes).await;
-    for n in nodes {
-        n.raft.shutdown().await.unwrap()
-    }
-    for task in tasks {
-        task.abort();
-        let _ = task.await;
-    }
+    stop(nodes, tasks).await;
 }
