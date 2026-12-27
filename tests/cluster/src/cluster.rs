@@ -82,6 +82,18 @@ impl Drop for Managed {
     }
 }
 
+// A CI runner discards the lab, so the error itself must show why a server stopped.
+fn log_tail(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<_> = text.lines().collect();
+            lines[lines.len().saturating_sub(40)..].join("\n")
+        }
+        Err(e) => format!("cannot read log: {e}"),
+    }
+}
+
 pub struct Cluster {
     root: PathBuf,
     server: PathBuf,
@@ -197,10 +209,12 @@ impl Cluster {
             if let Some(p) = p
                 && let Some(code) = p.0.try_wait()?
             {
+                let path = self.nodes[i].dir(&self.root).join("server.log");
                 bail!(
-                    "node {} exited ({code}), see node-{}/server.log",
+                    "node {} exited ({code}), end of {}:\n{}",
                     i + 1,
-                    i + 1
+                    path.display(),
+                    log_tail(&path)
                 );
             }
         }
@@ -312,6 +326,19 @@ mod tests {
         let mut foreign = report(2, 1);
         foreign.cluster_id = "other".into();
         assert!(agreement(&[report(1, 1), foreign], 0, 0).is_err());
+    }
+
+    #[test]
+    fn log_tail_keeps_the_last_lines() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("server.log");
+        assert!(log_tail(&path).starts_with("cannot read log"));
+        fs::write(&path, "first\nlast\n")?;
+        assert_eq!(log_tail(&path), "first\nlast");
+        let lines: Vec<_> = (1..=50).map(|n| n.to_string()).collect();
+        fs::write(&path, lines.join("\n"))?;
+        assert_eq!(log_tail(&path), lines[10..].join("\n"));
+        Ok(())
     }
 
     #[test]

@@ -3,32 +3,12 @@ import { nodeYaml, parseNode } from "./node-config.mjs"
 // with default features (also works on an extracted distribution).
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { createHash, randomInt } from "node:crypto"
+import { createHash } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
-import { createServer } from "node:net"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { Lab, Server, binary, fixture, root } from "./lab.mjs"
-
-async function base() {
-  for (let i = 0; i < 32; i++) {
-    const port = randomInt(18000, 48000)
-    const sockets = []
-    try {
-      for (let j = 0; j < 4; j++) {
-        const s = createServer()
-        await new Promise((ok, fail) => s.once("error", fail).listen(port + j, "127.0.0.1", ok))
-        sockets.push(s)
-      }
-      return String(port)
-    } catch (e) {
-      if (!["EADDRINUSE", "EACCES"].includes(e.code)) throw e
-    } finally {
-      await Promise.all(sockets.map((s) => new Promise((ok) => s.close(ok))))
-    }
-  }
-  throw Error("No free set of four ports")
-}
+import { basePort } from "./ports.mjs"
 
 // The package check must exercise the files users receive, even when run from a source checkout.
 const assets = process.argv[2] ?? root
@@ -51,7 +31,7 @@ try {
   })
   assert.match(hashed.token_hash, /^\$argon2id\$v=19\$/)
   assert.match(hashed.err, /min_password_length/)
-  const port = await base()
+  const port = await basePort(4)
   const init = () => cli("init", "--dir", nodePath, "--database", "lab", "--base-port", port)
   const { stdout } = await init()
   assert(stdout.includes("http://127.0.0.1:" + (Number(port) + 3) + "/ui/"))

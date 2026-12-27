@@ -2,7 +2,7 @@
 // paths, independently verify every byte and exercise the extracted binaries.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { createHash, randomInt } from "node:crypto"
+import { createHash } from "node:crypto"
 import {
   copyFileSync,
   existsSync,
@@ -16,6 +16,7 @@ import {
 } from "node:fs"
 import { join, dirname, relative, basename, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { basePort } from "./ports.mjs"
 const root = fileURLToPath(new URL("../", import.meta.url))
 const dist = join(root, "target", "dist")
 const windows = process.platform === "win32"
@@ -228,12 +229,13 @@ async function fingerprint(dir) {
   }
   return result
 }
-function probe(dir) {
+async function probe(dir) {
   const binary = join(dir, "monsterdb" + exe)
   const launcher = join(dir, "mdb-cluster-test" + exe)
   run(process.execPath, ["api/release.mjs", dir], { MONSTERDB_BIN: binary })
   const lab = join(mkdtempSync(join(dist, "smoke-")), "lab with spaces")
-  const port = String(randomInt(20000, 45000))
+  // Three nodes at offsets 0, 10 and 20 with four ports each.
+  const port = await basePort(24)
   run(launcher, ["init", lab, port])
   run(launcher, ["check", lab, binary, "--prometheus"])
 }
@@ -249,7 +251,7 @@ async function checkArchive(archive, expected) {
   const contents = await fingerprint(extracted)
   assert.deepEqual(contents, manifest.sha256)
   console.log("Verified", Object.keys(contents).length, "files")
-  probe(extracted)
+  await probe(extracted)
   console.log("PASS extracted package", basename(archive), checksum)
 }
 ensure(dist)

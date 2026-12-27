@@ -35,7 +35,7 @@ cargo run --locked -- init ../../.local/lab-a
 | node-2 | 18090 | 18091 | 18092 | 18093 |
 | node-3 | 18100 | 18101 | 18102 | 18103 |
 
-All addresses use `127.0.0.1`. The optional final number on `init` replaces the base port 18080. Startup checks that all twelve ports are free. If there is a conflict, create another lab with a different base port. Labs can run concurrently if their port ranges do not overlap.
+All addresses use `127.0.0.1`. The optional final number on `init` replaces the base port 18080. Startup checks that all twelve ports are free. If there is a conflict, create another lab with a different base port. Labs can run concurrently if their port ranges do not overlap. Keep the base port below 32700. Linux assigns ports from 32768 upwards to outgoing connections by default, and such a connection can occupy a node's port while the node is stopped.
 
 ## Running with the server
 
@@ -103,4 +103,4 @@ The management port on each node returns HTTP 200 and JSON for `GET /cluster/sta
 | [main.rs](src/main.rs) | Commands, phases, timeouts and error handling |
 | [fixtures](fixtures/) | Small reproducible inputs |
 
-Start diagnosis with the reported node ID and its `server.log`. After incomplete first startup with empty data directories, the next startup stops as a precaution. Choose a new directory for a fresh test. The first-start marker must never trigger automatic reinitialization of an old cluster.
+If a node exits unexpectedly, the error shows the last 40 lines of its `server.log`. Start diagnosis there. After incomplete first startup with empty data directories, the next startup stops as a precaution. Choose a new directory for a fresh test. The first-start marker must never trigger automatic reinitialization of an old cluster.
