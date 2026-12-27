@@ -723,11 +723,23 @@ fn as_text(expr: Expr) -> Expr {
         format: None,
     }
 }
+fn as_bigint(expr: Expr) -> Expr {
+    Expr::Cast {
+        kind: ast::CastKind::Cast,
+        expr: Box::new(expr),
+        data_type: ast::DataType::BigInt(None),
+        format: None,
+    }
+}
 fn cases(expr: Expr, values: impl Iterator<Item = (i32, String)>) -> Expr {
+    lookup(expr, values.map(|(i, s)| (i, literal(s))))
+}
+/// The value of the object ID `expr`, or NULL for an unknown one.
+fn lookup(expr: Expr, values: impl Iterator<Item = (i32, Expr)>) -> Expr {
     let conditions = values
-        .map(|(i, s)| ast::CaseWhen {
+        .map(|(i, result)| ast::CaseWhen {
             condition: num(i),
-            result: literal(s),
+            result,
         })
         .collect::<Vec<_>>();
     if conditions.is_empty() {
@@ -749,6 +761,40 @@ struct Rewrite<'a> {
     relations: BTreeSet<(String, String)>,
 }
 impl Rewrite<'_> {
+    /// Published Parquet bytes of each table.
+    fn table_sizes(&self) -> impl Iterator<Item = (&str, u64)> {
+        let archive = crate::archive::mounted(self.db);
+        self.db.tables.values().map(move |t| {
+            let name = t.schema.name.as_str();
+            let bytes = match archive {
+                Some(a) if a.catalog.schema.name == name => a.bytes,
+                _ => t.bytes(),
+            };
+            (name, bytes)
+        })
+    }
+    /// Sizes by object ID. Indexes are part of the table files and views store
+    /// nothing, so both have no size of their own.
+    fn relation_size(&self, relation: Expr, tables: bool) -> Expr {
+        let map = ids(self.db);
+        let relation = match &relation {
+            Expr::Value(v) => match &v.value {
+                Literal::SingleQuotedString(s) => {
+                    let name = s.trim_start_matches("public.").trim_matches('"');
+                    map.get(name).map_or_else(null, num)
+                }
+                _ => relation,
+            },
+            _ => relation,
+        };
+        let sizes = self.table_sizes().collect::<BTreeMap<_, _>>();
+        let values = map.iter().flat_map(|(name, &id)| {
+            let size = sizes.get(name.as_str());
+            let own = size.copied().filter(|_| tables).unwrap_or(0);
+            [Some((id, num(own))), size.map(|_| (id + 1, num(0)))]
+        });
+        as_bigint(lookup(relation, values.flatten()))
+    }
     fn expr(&mut self, e: &Expr) -> Option<Expr> {
         use ast::BinaryOperator as Op;
         // Clients filter their built-in keyword list using a text[] literal.
@@ -907,6 +953,26 @@ impl Rewrite<'_> {
                 _ => (),
             }
         }
+        // There are no partitioned tables. DBeaver sums their partitions with a
+        // correlated recursive query, which the planner does not support.
+        if let Expr::Case {
+            operand: None,
+            conditions,
+            else_result: Some(other),
+            ..
+        } = e
+            && let [when] = conditions.as_slice()
+            && let Expr::BinaryOp {
+                left,
+                op: Op::Eq,
+                right,
+            } = &when.condition
+            && matches!(left.as_ref(), Expr::CompoundIdentifier(ids) if ids.last().is_some_and(|i| syntax::ident(i) == "relkind"))
+            && right.to_string() == "'p'"
+            && when.result.to_string().contains("pg_catalog.pg_inherits")
+        {
+            return Some(*other.clone());
+        }
         let Expr::Function(f) = e else { return None };
         let full = f.name.to_string().to_lowercase();
         let name = full.strip_prefix("pg_catalog.").unwrap_or(&full);
@@ -988,6 +1054,22 @@ impl Rewrite<'_> {
                     }),
                 )
             }
+            "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" => {
+                // Other forks, such as the free space map, do not exist here.
+                let main = args()?
+                    .get(1)
+                    .is_none_or(|fork| fork.to_string() == "'main'");
+                self.relation_size(first()?, main)
+            }
+            "pg_indexes_size" => self.relation_size(first()?, false),
+            "pg_database_size" => match first()? {
+                Expr::Value(v) if matches!(&v.value, Literal::SingleQuotedString(s) if *s != self.db.name) => {
+                    as_bigint(null())
+                }
+                _ => as_bigint(num(self.table_sizes().map(|t| t.1).sum::<u64>())),
+            },
+            // Index scans are not counted.
+            "pg_stat_get_numscans" => as_bigint(null()),
             "current_setting" => {
                 let Expr::Value(v) = first()? else {
                     return None;
@@ -1085,6 +1167,11 @@ fn rewrite_catalog_projection(set: &mut ast::SetExpr) {
                             | "current_setting"
                             | "format_type"
                             | "pg_get_userbyid"
+                            | "pg_relation_size"
+                            | "pg_table_size"
+                            | "pg_total_relation_size"
+                            | "pg_indexes_size"
+                            | "pg_database_size"
                     )
                 {
                     *p = ast::SelectItem::ExprWithAlias {

@@ -27,7 +27,7 @@ The saved Grafana dashboard is a reproducible fixture. No customer dashboard exp
 
 ## PostgreSQL interface
 
-Use a normal driver, set the database and username explicitly, and configure verified TLS with a generated token for the secure profile. SQL implements a PostgreSQL-oriented subset over one database per session. Protocol negotiation includes prepared statements, bind/describe/execute, standard result formats and cancellation. The `pg_catalog` and `information_schema` projections target discovery by the clients above. The version banner is a negotiation value. Do not select PostgreSQL plugins, server internals or administrative tools solely from that value.
+Use a normal driver, set the database and username explicitly, and configure verified TLS with a generated token for the secure profile. SQL implements a PostgreSQL-oriented subset over one database per session. Protocol negotiation includes prepared statements, bind/describe/execute, standard result formats and cancellation. The `pg_catalog` and `information_schema` projections target discovery by the clients above. `pg_relation_size`, `pg_table_size`, `pg_total_relation_size` and `pg_database_size` return published Parquet bytes, without data that is still in memory. Indexes have no files of their own, so their size is 0. The version banner is a negotiation value. Do not select PostgreSQL plugins, server internals or administrative tools solely from that value.
 
 | Area | Behavior |
 |---|---|

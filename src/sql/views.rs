@@ -694,6 +694,17 @@ mod tests {
                 "{sql}"
             );
         }
+        // Nothing is on disk yet. Views and indexes have no files.
+        assert_eq!(
+            lab.text("SELECT relname, pg_relation_size(oid), pg_total_relation_size(oid) FROM pg_class ORDER BY relname LIMIT 2")
+                .await,
+            "docs 0 0|energy 0 0"
+        );
+        assert_eq!(
+            lab.text("SELECT pg_table_size('public.tags'), pg_relation_size('tags'::regclass, 'fsm'), pg_indexes_size('tags'), pg_relation_size('missing'), pg_relation_size(1), pg_database_size('lab'), pg_database_size('x')")
+                .await,
+            "0 0 0 - - 0 -"
+        );
         // The published definition can be used again.
         let text = lab
             .text("SELECT definition FROM pg_views WHERE viewname='docs'")

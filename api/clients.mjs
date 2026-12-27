@@ -109,7 +109,45 @@ await testLab(
       LEFT OUTER JOIN pg_catalog.pg_description d ON t.oid=d.objoid
       WHERE t.typname IS NOT NULL AND (c.relkind IS NULL OR c.relkind = 'c') AND (et.typcategory IS NULL OR et.typcategory <> 'C')`)
       assert.equal(types.rows.find((r) => r.typname === "jsonb").oid, 3802)
-      console.info("Passed desktop metadata discovery, repeated result labels and keyword filtering")
+      // The size and index requests of DBeaver 26.
+      await node.persist()
+      const relation = "SELECT oid FROM pg_class WHERE relname=$1"
+      const [{ oid }] = (await pg.query(relation, ["client_samples"])).rows
+      const total = `CASE WHEN c.relkind = 'p' THEN (WITH RECURSIVE part_tree AS (SELECT c.oid AS relid
+        UNION ALL SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN part_tree pt ON i.inhparent = pt.relid)
+        SELECT COALESCE(SUM(pg_catalog.pg_total_relation_size(part_tree.relid)), 0) FROM part_tree)
+        ELSE pg_catalog.pg_total_relation_size(c.oid) END`
+      const sizes = `select c.oid,${total} as total_rel_size,pg_catalog.pg_relation_size(c.oid) as rel_size`
+      const [one] = (await pg.query(sizes + " from pg_catalog.pg_class c where c.oid=$1", [oid])).rows
+      assert(Number(one.rel_size) > 0 && one.total_rel_size === one.rel_size, JSON.stringify(one))
+      const all = await pg.query(sizes + " FROM pg_class c WHERE c.relnamespace=$1", [2200])
+      assert.deepEqual(
+        all.rows.find((r) => r.oid === oid),
+        one
+      )
+      const files = "SELECT sum(size_bytes) AS n FROM monsterdb.segments WHERE table_name='client_samples'"
+      assert.equal((await pg.query(files)).rows[0].n, one.rel_size)
+      const indexes = await pg.query(
+        `SELECT i.*,i.indkey as keys,c.relname,c.relnamespace,c.relam,c.reltablespace,tc.relname as tabrelname,dsc.description,
+          pg_catalog.pg_get_expr(i.indpred, i.indrelid) as pred_expr,pg_catalog.pg_get_expr(i.indexprs, i.indrelid, true) as expr,
+          pg_catalog.pg_relation_size(i.indexrelid) as index_rel_size,pg_catalog.pg_stat_get_numscans(i.indexrelid) as index_num_scans
+        FROM pg_catalog.pg_index i
+        INNER JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
+        INNER JOIN pg_catalog.pg_class tc ON tc.oid=i.indrelid
+        LEFT OUTER JOIN pg_catalog.pg_description dsc ON i.indexrelid=dsc.objoid
+        WHERE i.indrelid=$1 ORDER BY tabrelname, c.relname`,
+        [oid]
+      )
+      assert.deepEqual(
+        indexes.rows.map((r) => [r.relname, r.index_rel_size]),
+        [["client_samples_pkey", "0"]]
+      )
+      const database = "SELECT db.datname,pg_database_size(db.oid) FROM pg_catalog.pg_database db"
+      const [{ pg_database_size: whole }] = (await pg.query(database)).rows
+      assert(Number(whole) >= Number(one.rel_size))
+      console.info(
+        "Passed desktop metadata discovery, sizes, indexes, repeated result labels and keyword filtering"
+      )
     }
     for (const name of (names.length ? names : Object.keys(commands)).filter((n) => n !== "catalog")) {
       const [executable, args] = commands[name]
