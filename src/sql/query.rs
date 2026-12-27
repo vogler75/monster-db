@@ -4,7 +4,7 @@ use super::{
     params,
     provider::Source,
     syntax::{self, Sql},
-    time,
+    text, time,
 };
 use crate::{
     columnar,
@@ -130,6 +130,7 @@ fn context(db: &Database) -> Result<SessionContext> {
 async fn plan(ctx: &SessionContext, mut statement: Statement) -> Result<LogicalPlan> {
     let rules = json::Rewriter::run(&mut statement)?;
     json::register(ctx, &rules);
+    text::register(ctx);
     time::register(ctx);
     let plan = ctx
         .state()

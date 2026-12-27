@@ -112,6 +112,19 @@ impl Rewriter {
                     vec![Expr::Value(t.value.clone())],
                 );
             }
+            // A string is a pattern, a number a position.
+            Expr::Substring {
+                expr: inner,
+                substring_from: Some(from),
+                substring_for: None,
+                shorthand: false,
+                ..
+            } if matches!(&**from, Expr::Value(v) if v.value.clone().into_string().is_some()) => {
+                *expr = call(
+                    super::text::SUBSTRING,
+                    vec![(**inner).clone(), (**from).clone()],
+                );
+            }
             Expr::Function(f) => {
                 let name = f.name.to_string().to_lowercase();
                 if name.starts_with("mdb_value_") {
