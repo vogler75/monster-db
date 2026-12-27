@@ -448,6 +448,13 @@ impl Table {
         asc: bool,
         cancel: impl Fn() -> bool,
     ) -> Result<()> {
+        // Regular and sealed rows are disjoint, so enough rows in either one
+        // give a valid boundary. The regular rows are the cheaper ones to count.
+        if !f.by_tag()
+            && let Some(t) = self.regular_bound(f.start, f.end, need, asc)
+        {
+            if asc { f.end = t } else { f.start = t }
+        }
         let mut probe = f.clone();
         let mut runs = self.runs.range(..=f.end);
         while let Some((_, run)) = if asc { runs.next() } else { runs.next_back() } {

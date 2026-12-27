@@ -356,6 +356,16 @@ async fn time_limit_skips_unrelated_segments_and_preserves_ties() {
     .unwrap()
     .rows;
     assert_eq!(rows[0][1].text(), Some("B"));
+    // A window over other plans does not open the missing old file either.
+    for text in [
+        "select r.time as t from readings r order by t desc limit 2",
+        "select r.time from readings r join (select distinct tag from readings \
+         where time > timestamp '1970-01-01T00:00:00.000000200Z') g on g.tag = r.tag \
+         order by r.time desc limit 2",
+    ] {
+        let rows = select(db, text, 10).await.unwrap().rows;
+        assert_eq!(rows, [[V::Time(209)], [V::Time(209)]], "{text}");
+    }
     assert!(
         select(db, "select * from readings order by value desc limit 1", 10)
             .await

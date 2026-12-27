@@ -23,6 +23,8 @@ use datafusion::{
     logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+        metrics::MetricsSet,
+        projection::ProjectionExec,
         stream::RecordBatchReceiverStream,
         streaming::{PartitionStream, StreamingTableExec},
     },
@@ -213,7 +215,8 @@ impl Source {
             None => provider.downcast_ref::<Source>()?,
         };
         let table = &source.table;
-        if table.runs.is_empty() || source.column(joined, &c.name) != table.schema.time() {
+        table.schema.time()?;
+        if source.column(joined, &c.name) != table.schema.time() {
             return None;
         }
         let mut predicates = std::collections::BTreeMap::new();
@@ -225,6 +228,10 @@ impl Source {
                 return None;
             }
         }
+        // Only sealed files have an index for one tag from the newest row back.
+        if table.runs.is_empty() && !predicates.is_empty() {
+            return None;
+        }
         source
             .time_limit
             .set(TimeLimit {
@@ -235,7 +242,7 @@ impl Source {
             .ok()
     }
 
-    fn column(&self, joined: Option<&Joined>, name: &str) -> Option<usize> {
+    pub(super) fn column(&self, joined: Option<&Joined>, name: &str) -> Option<usize> {
         match joined {
             Some(j) => j.source_column(name),
             None => self.table.schema.idx(name).ok(),
@@ -394,6 +401,16 @@ impl Source {
             filter.start = start;
             filter.end = end;
         }
+        // Only the bare cardinality scan returns exactly the counted rows.
+        // Filters make the count an estimate, and a full key finds one row.
+        let rows = usize::try_from(self.table.rows).unwrap_or(usize::MAX);
+        let rows = if cardinality_only {
+            Precision::Exact(rows)
+        } else if filter.key.is_some() {
+            Precision::Inexact(rows.min(1))
+        } else {
+            Precision::Inexact(rows)
+        };
         let part = ReadPartition {
             table: self.table.clone(),
             cols,
@@ -411,30 +428,48 @@ impl Source {
             false,
             if filters.is_empty() { limit } else { None },
         )?;
-        if cardinality_only && let Ok(rows) = usize::try_from(self.table.rows) {
-            return Ok(Arc::new(SnapshotRows { scan, rows }));
-        }
-        Ok(Arc::new(scan))
+        Ok(Arc::new(CountedScan::new(scan, rows)))
     }
 }
 
-/// Allow DataFusion's aggregate-statistics rule to fold COUNT(*) without
-/// interpreting SQL ourselves. Other zero-column plans can still stream.
+/// A streaming scan that knows its number of rows. DataFusion needs the count
+/// to load the smaller input of a join into memory, whatever the order in the
+/// query. An exact count also lets it fold COUNT(*) without reading rows.
 #[derive(Debug)]
-struct SnapshotRows {
+pub(crate) struct CountedScan {
     scan: StreamingTableExec,
-    rows: usize,
+    rows: Precision<usize>,
 }
-
-impl DisplayAs for SnapshotRows {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SnapshotRows: rows={}", self.rows)
+impl CountedScan {
+    pub(crate) fn new(scan: StreamingTableExec, rows: Precision<usize>) -> Self {
+        Self { scan, rows }
+    }
+    /// The same rows from a rewritten scan.
+    fn rewrap(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        match plan.downcast_ref::<StreamingTableExec>() {
+            Some(scan) => Arc::new(Self::new(scan.clone(), self.rows)),
+            None => plan,
+        }
     }
 }
 
-impl ExecutionPlan for SnapshotRows {
+impl DisplayAs for CountedScan {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.scan.fmt_as(t, f)?;
+        match t {
+            DisplayFormatType::TreeRender => Ok(()),
+            _ => match self.rows {
+                Precision::Exact(n) => write!(f, ", rows={n}"),
+                Precision::Inexact(n) => write!(f, ", rows~{n}"),
+                Precision::Absent => Ok(()),
+            },
+        }
+    }
+}
+
+impl ExecutionPlan for CountedScan {
     fn name(&self) -> &'static str {
-        "SnapshotRows"
+        "CountedScan"
     }
     fn properties(&self) -> &Arc<PlanProperties> {
         self.scan.properties()
@@ -447,7 +482,7 @@ impl ExecutionPlan for SnapshotRows {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
-            return Err(DataFusionError::Internal("SnapshotRows is a leaf".into()));
+            return Err(DataFusionError::Internal("CountedScan is a leaf".into()));
         }
         Ok(self)
     }
@@ -457,19 +492,44 @@ impl ExecutionPlan for SnapshotRows {
     ) -> Result<TreeNodeRecursion> {
         self.scan.apply_expressions(f)
     }
+    fn fetch(&self) -> Option<usize> {
+        self.scan.fetch()
+    }
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        self.scan.with_fetch(limit).map(|p| self.rewrap(p))
+    }
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(self
+            .scan
+            .try_swapping_with_projection(projection)?
+            .map(|p| self.rewrap(p)))
+    }
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.scan.metrics()
+    }
     fn statistics_from_inputs(
         &self,
         _: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
-        // Each read view has a single streaming partition.
-        if args.partition().is_some_and(|p| p != 0) {
-            return Err(DataFusionError::Internal(
-                "invalid snapshot partition".into(),
-            ));
-        }
+        let partitions = self.properties().output_partitioning().partition_count();
+        let rows = match args.partition() {
+            Some(p) if p >= partitions => {
+                return Err(DataFusionError::Internal("invalid scan partition".into()));
+            }
+            // The count covers all partitions together.
+            Some(_) if partitions > 1 => Precision::Absent,
+            _ => match (self.rows, self.fetch()) {
+                (Precision::Exact(n), Some(limit)) => Precision::Exact(n.min(limit)),
+                (Precision::Inexact(n), Some(limit)) => Precision::Inexact(n.min(limit)),
+                (rows, _) => rows,
+            },
+        };
         Ok(Arc::new(
-            Statistics::new_unknown(&self.schema()).with_num_rows(Precision::Exact(self.rows)),
+            Statistics::new_unknown(&self.schema()).with_num_rows(rows),
         ))
     }
     fn execute(

@@ -3,7 +3,7 @@
 //!
 //! Lookup rows are small and read first. Filters on their columns turn into the
 //! set of matching source tags, which then narrows the time-series scan.
-use super::provider::{Scan, Source};
+use super::provider::{CountedScan, Scan, Source};
 use crate::{
     engine::Database,
     error::{Error, Result},
@@ -20,6 +20,7 @@ use datafusion::{
     catalog::{Session, TableProvider},
     common::{
         Column as Name, DFSchema, DataFusionError, HashMap, Result as DfResult,
+        stats::Precision,
         tree_node::{Transformed, TreeNode},
     },
     execution::TaskContext,
@@ -214,6 +215,9 @@ pub(super) struct Joined {
     schema: SchemaRef,
 }
 impl Joined {
+    pub(super) fn source(&self) -> &Source {
+        &self.source
+    }
     /// The scan behind this provider if it keeps every source row, which lets
     /// the planner limit it by time.
     pub(super) fn all_rows(&self) -> Option<&Source> {
@@ -579,6 +583,8 @@ impl TableProvider for Joined {
                 ),
             })
             .collect();
+        // An inner join or a lookup filter can only remove rows.
+        let rows = usize::try_from(self.source.table().rows).unwrap_or(usize::MAX);
         let join = Join {
             keys: match used {
                 true => self.on.iter().map(|k| position(k.0)).collect(),
@@ -589,14 +595,15 @@ impl TableProvider for Joined {
             picks,
             schema: schema.clone(),
         };
-        Ok(Arc::new(StreamingTableExec::try_new(
+        let scan = StreamingTableExec::try_new(
             schema,
             vec![Arc::new(JoinPartition(Arc::new(join)))],
             None,
             [],
             false,
             limit.filter(|_| filters.is_empty()),
-        )?))
+        )?;
+        Ok(Arc::new(CountedScan::new(scan, Precision::Inexact(rows))))
     }
 }
 

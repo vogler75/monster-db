@@ -3,6 +3,7 @@
 use crate::{
     engine::Database,
     schema::{Column, Role, Schema, validate_name},
+    sql::provider::CountedScan,
     table::Table,
     value::Kind,
 };
@@ -12,7 +13,7 @@ use datafusion::{
         datatypes::SchemaRef,
     },
     catalog::{Session, TableProvider},
-    common::{DataFusionError, Result, ScalarValue},
+    common::{DataFusionError, Result, ScalarValue, stats::Precision},
     execution::TaskContext,
     logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType},
     physical_plan::{
@@ -238,12 +239,14 @@ impl TableProvider for Archive {
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let schema = Arc::new(self.schema.project(&cols)?);
         let mut groups = [vec![], vec![]];
+        let mut rows = 0usize;
         for (i, p) in self.parts.iter().enumerate() {
             if p.info.rows > 0
                 && p.info.max_ns.is_none_or(|x| x >= start)
                 && p.info.min_ns.is_none_or(|x| x <= end)
             {
                 groups[i % 2].push(i);
+                rows = rows.saturating_add(p.info.rows);
             }
         }
         let streams = groups
@@ -257,14 +260,15 @@ impl TableProvider for Archive {
                 }) as Arc<dyn PartitionStream>
             })
             .collect();
-        Ok(Arc::new(StreamingTableExec::try_new(
+        let scan = StreamingTableExec::try_new(
             schema,
             streams,
             None,
             [],
             false,
             if filters.is_empty() { limit } else { None },
-        )?))
+        )?;
+        Ok(Arc::new(CountedScan::new(scan, Precision::Inexact(rows))))
     }
 }
 #[derive(Clone, Debug)]

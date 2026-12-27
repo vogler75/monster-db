@@ -64,7 +64,7 @@ FROM events JOIN tags ON events.tag = tags.name;
 - **Dependencies.** A table, measurement or view cannot be dropped while a view or [Influx database](architecture.md#influx-database-names) reads it. `CASCADE` is not supported.
 - **Roles.** Creating, replacing and dropping a view needs the same role as for tables. Every reader of the database can query it. In active/active mode these changes need the catalog owner and a connection to the other writer.
 - **Clients.** Views appear in `information_schema` and `pg_catalog` with their definition. The definition is stored as parsed text, so formatting and comments are lost. The database tree of the web console does not list them.
-- **Speed.** Filters reach each source of a view if they compare plain source columns. Always limit the time range of a union over many tables, because every query plans all of its branches. `ORDER BY time DESC LIMIT n` without a time range reads all rows. New tables are not added to a union automatically.
+- **Speed.** Filters reach each source of a view if they compare plain source columns. Always limit the time range of a union over many tables, because every query plans all of its branches. `ORDER BY time DESC LIMIT n` reads only the [newest rows](#newest-and-oldest-rows), also through a view. New tables are not added to a union automatically.
 
 Materialized, temporary and writable views are not supported. More than 64 set operations in one query are accepted only if all of them are `UNION ALL`.
 
@@ -93,11 +93,24 @@ ORDER BY m.machine;
 
 For nested operators, prepared parameters, path policies, typed generated columns and differences between SQL and JSON nulls, use the [JSON guide](json-sql.md). The PostgreSQL OIDs for JSON, JSONB and text are 114, 3802 and 25. JSONB binary values use the PostgreSQL format version byte. Programs handling large integers should use a lossless parser or select `->>` to avoid numeric rounding in the client.
 
+### Newest and oldest rows
+
+`ORDER BY time DESC LIMIT n` needs no time range. The query reads a window at the newest end of the time series and widens it only if the result has fewer than `n` rows. `ASC` starts at the oldest end.
+
+```sql
+SELECT events.time, events.tag, events.value, tags.alias
+FROM events JOIN tags ON events.tag = tags.name
+ORDER BY events.time DESC LIMIT 10;
+```
+
+This works with column aliases, filters, joins, `DISTINCT`, `UNION ALL` and views, for up to 65,536 rows including `OFFSET`. The time column of the series must be the first sort column, without an expression around it. Window functions and aggregates that do not group by this column read all rows. If fewer than `n` rows match, the query reads the whole series, so add a time range when you search for rare values.
+
 ### Limits
 
 - A SQL request is limited to 8 MiB, 200,000 tokens and 256 statements. An extended-protocol prepared command contains one statement. A session tracks up to 1,024 prepared statements within a 32 MiB text budget.
 - Each commit has a 16 MiB logical size estimate and up to 100,000 mutations. The estimate includes key and in-memory cell sizes. A compact input body can exceed this budget after binding. Split large loads and migrations deliberately.
 - An explicit transaction lasts at most five minutes. A timed-out statement inside a transaction requires rollback. SQL results are limited to 32 MiB and the configured maximum row count. Use `LIMIT` and a stable key predicate to page large results.
+- A query can use about 230 MiB of working memory. A join holds its smaller input in memory, chosen from the row counts of the tables whatever their order in the query. Joining two large tables can fail with `53200`.
 - JSON inputs are limited to 1 MiB, nesting depth 64 and 131,072 nodes. A table supports up to 1,024 columns. An encoded key is limited to 16 KiB.
 
 ## InfluxDB 1.8 profile

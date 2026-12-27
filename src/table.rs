@@ -543,6 +543,42 @@ impl Table {
             (day, live.count() as u64)
         })
     }
+    /// A time with at least `need` live regular rows between it and the newest
+    /// or oldest end of the range, from the minute index alone.
+    pub(crate) fn regular_bound(
+        &self,
+        start: i64,
+        end: i64,
+        mut need: usize,
+        asc: bool,
+    ) -> Option<i64> {
+        let days = start.div_euclid(DAY)..=end.div_euclid(DAY);
+        let mut parts = self.parts.range(days);
+        while let Some((_, part)) = if asc { parts.next() } else { parts.next_back() } {
+            let mut minutes = part.minutes.iter();
+            while let Some((&minute, keys)) = if asc {
+                minutes.next()
+            } else {
+                minutes.next_back()
+            } {
+                let first = minute.saturating_mul(MINUTE);
+                let last = first.saturating_add(MINUTE - 1);
+                // A minute that is partly outside may have fewer rows.
+                if first < start || last > end {
+                    continue;
+                }
+                let live = keys
+                    .iter()
+                    .filter(|k| !matches!(part.index[*k].location, Location::Deleted))
+                    .count();
+                if live >= need {
+                    return Some(if asc { last } else { first });
+                }
+                need -= live;
+            }
+        }
+        None
+    }
     pub fn bytes(&self) -> u64 {
         self.files().map(|b| b.meta.size).sum()
     }

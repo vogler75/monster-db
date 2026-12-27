@@ -1,5 +1,7 @@
 use super::{
-    json, params,
+    json,
+    newest::Newest,
+    params,
     provider::Source,
     syntax::{self, Sql},
 };
@@ -370,8 +372,29 @@ async fn execute_as(
     }
     let kinds = fields.iter().map(|f| f.kind).collect::<Vec<_>>();
     let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
-    Source::plan_time_limit(&plan);
+    let limited = Source::plan_time_limit(&plan).is_some();
     Source::plan_distinct(&plan);
+    if !limited
+        && !explain
+        && let Some(mut newest) = Newest::find(&ctx, &plan)
+    {
+        while let Some(window) = newest.window().await? {
+            let out = run(&ctx, window, fields.clone(), &kinds, limit, false).await?;
+            if out.truncated || out.rows.len() >= newest.rows {
+                return Ok(out);
+            }
+        }
+    }
+    run(&ctx, plan, fields, &kinds, limit, explain).await
+}
+async fn run(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+    fields: Vec<Field>,
+    kinds: &[Kind],
+    limit: usize,
+    explain: bool,
+) -> Result<Output> {
     let df = ctx.execute_logical_plan(plan).await.map_err(df_error)?;
     // EXPLAIN must stay the root of its plan. Its result is short.
     let df = if explain {
@@ -384,7 +407,7 @@ async fn execute_as(
     let mut rows = vec![];
     let mut bytes = 0;
     while let Some(batch) = stream.try_next().await.map_err(df_error)? {
-        let chunk = columnar::rows(&batch, &kinds)?;
+        let chunk = columnar::rows(&batch, kinds)?;
         bytes += chunk.iter().flatten().map(Value::bytes).sum::<usize>();
         if bytes > MAX_RESULT_BYTES {
             return Err(Error::limit(
@@ -515,7 +538,7 @@ mod tests {
                 .to_string();
             assert!(
                 display.contains("PlaceholderRowExec")
-                    && !display.contains("SnapshotRows")
+                    && !display.contains("CountedScan")
                     && !display.contains("StreamingTableExec"),
                 "{display}"
             );
@@ -536,5 +559,235 @@ mod tests {
             .unwrap();
             assert_eq!(out.rows[0], [Value::Int(3), Value::Float(22.)]);
         }
+    }
+
+    /// The first input of a hash join is held in memory, so it must be the
+    /// small table whatever the order in the query.
+    #[tokio::test]
+    async fn join_order_does_not_matter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let mut points = String::new();
+        for i in 0..2000 {
+            points += &format!("events,measurement=t{} value={i} {i}\n", i % 4);
+        }
+        for i in 0..3 {
+            points += &format!("tags,name=t{i} alias=\"a{i}\" 0\n");
+        }
+        let cmd = ingest::prepare(&state, "lab", &points, "s", 0).unwrap();
+        state.apply(&cmd, 1).unwrap();
+        let (snapshot, _) = state.checkpoint(dir.path(), true).unwrap();
+        let on = "ON e.measurement = t.name";
+        let cases = [
+            (format!("events e JOIN tags t {on}"), "tags", 1500),
+            (format!("tags t JOIN events e {on}"), "tags", 1500),
+            (format!("events e LEFT JOIN tags t {on}"), "tags", 2000),
+            (format!("tags t RIGHT JOIN events e {on}"), "tags", 2000),
+            // Filters and subqueries keep the estimate.
+            (
+                format!("(SELECT * FROM events WHERE value >= 0) e JOIN tags t {on}"),
+                "tags",
+                1500,
+            ),
+            // One row by its full key is smaller than any table.
+            (
+                format!(
+                    "tags t JOIN (SELECT * FROM events WHERE measurement = 't1' \
+                     AND time = TIMESTAMP '1970-01-01T00:00:01Z') e {on}"
+                ),
+                "events",
+                1,
+            ),
+        ];
+        for s in [&state, &snapshot] {
+            let db = s.database("lab").unwrap();
+            for (from, loaded, rows) in &cases {
+                let sql = format!("SELECT e.time, e.value, t.alias FROM {from}");
+                let plan = context(db)
+                    .unwrap()
+                    .sql(&sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                let display = datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(true)
+                    .to_string();
+                let first = display
+                    .lines()
+                    .find(|l| l.contains("StreamingTableExec"))
+                    .unwrap();
+                // Only the lookup table has the alias column.
+                assert_eq!(
+                    first.contains("alias"),
+                    *loaded == "tags",
+                    "{sql}\n{display}"
+                );
+                let out = select(db, &sql, 10_000).await.unwrap();
+                assert_eq!(out.rows.len(), *rows, "{sql}");
+            }
+        }
+    }
+
+    /// The newest and oldest rows come from a window at that end of the series.
+    /// Every shape must return what the complete sort returns.
+    #[tokio::test]
+    async fn newest_rows_through_any_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let mut points = String::new();
+        for i in 0..40_000 {
+            // Tag `rare` only exists near the oldest end, `none` has no lookup row.
+            let tag = match i {
+                100..105 => "rare",
+                _ if i % 3 == 0 => "none",
+                _ if i % 2 == 0 => "a",
+                _ => "b",
+            };
+            // Four rows share each time.
+            points += &format!("events,tag={tag},n=n{} value={i} {}\n", i % 4, i / 4 * 7);
+        }
+        for i in 0..50 {
+            points += &format!("other,tag=a value={i} {}\n", 69_000 + i * 60);
+        }
+        for t in ["a", "b", "rare"] {
+            points += &format!("tags,name={t} alias=\"{t}{t}\" 0\n");
+        }
+        let cmd = ingest::prepare(&state, "lab", &points, "s", 0).unwrap();
+        state.apply(&cmd, 1).unwrap();
+        let (snapshot, _) = state.checkpoint(dir.path(), true).unwrap();
+        // Text, and whether a window answers it without the whole series.
+        let cases = [
+            ("SELECT time AS t, value FROM events", "t", true),
+            (
+                "SELECT e.time AS t, e.value, g.alias FROM events e JOIN tags g ON e.tag = g.name",
+                "t",
+                true,
+            ),
+            (
+                "SELECT e.time AS t, e.value, g.alias FROM tags g JOIN events e ON e.tag = g.name",
+                "t",
+                true,
+            ),
+            (
+                "SELECT e.time AS t, e.value, g.alias FROM events e LEFT JOIN tags g ON e.tag = g.name",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE value % 5 = 1",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE time < TIMESTAMP '1970-01-01T10:00:00Z'",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE time > TIMESTAMP '1970-01-01T10:00:00Z' AND value % 2 = 0",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE tag IN (SELECT name FROM tags)",
+                "t",
+                true,
+            ),
+            (
+                "SELECT DISTINCT time AS t, n AS value FROM events",
+                "t",
+                true,
+            ),
+            (
+                "SELECT * FROM (SELECT time AS t, value FROM events UNION ALL SELECT time, value FROM other) u",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, sum(value) AS value FROM events GROUP BY time",
+                "t",
+                true,
+            ),
+            // Too few matches in every window.
+            (
+                "SELECT e.time AS t, e.value FROM events e JOIN tags g ON e.tag = g.name WHERE g.alias = 'rarerare'",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE value < 0",
+                "t",
+                true,
+            ),
+            // The order or the rows depend on more than the window.
+            (
+                "SELECT time + INTERVAL '1 second' AS t, value FROM events",
+                "t",
+                false,
+            ),
+            (
+                "SELECT e.time AS t, g.name AS value FROM tags g LEFT JOIN events e ON e.tag = g.name",
+                "t",
+                false,
+            ),
+            (
+                "SELECT max(time) AS t, tag AS value FROM events GROUP BY tag",
+                "t",
+                false,
+            ),
+            (
+                "SELECT time AS t, row_number() OVER (ORDER BY time, value) AS value FROM events",
+                "t",
+                false,
+            ),
+        ];
+        for s in [&state, &snapshot] {
+            let db = s.database("lab").unwrap();
+            for (text, by, windowed) in cases {
+                for (direction, page) in [
+                    ("DESC", "LIMIT 7"),
+                    ("ASC", "LIMIT 7"),
+                    ("DESC", "LIMIT 5 OFFSET 9"),
+                ] {
+                    let sql = format!("{text} ORDER BY {by} {direction}, value {page}");
+                    let ctx = context(db).unwrap();
+                    let plan = plan(
+                        &ctx,
+                        syntax::one(&sql).unwrap().statement().unwrap().clone(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(Newest::find(&ctx, &plan).is_some(), windowed, "{sql}");
+                    let fields = (0..plan.schema().fields().len())
+                        .map(|i| Field {
+                            name: i.to_string(),
+                            kind: Kind::from_field(plan.schema().field(i)),
+                            nullable: true,
+                        })
+                        .collect::<Vec<_>>();
+                    let kinds = fields.iter().map(|f| f.kind).collect::<Vec<_>>();
+                    let all = run(&ctx, plan, fields, &kinds, 100, false).await.unwrap();
+                    assert_eq!(select(db, &sql, 100).await.unwrap().rows, all.rows, "{sql}");
+                }
+            }
+        }
+        // The first window is a small part of the series.
+        let db = state.database("lab").unwrap();
+        let ctx = context(db).unwrap();
+        let sql = "SELECT time AS t FROM events ORDER BY t DESC LIMIT 3";
+        let plan = plan(&ctx, syntax::one(sql).unwrap().statement().unwrap().clone())
+            .await
+            .unwrap();
+        let window = Newest::find(&ctx, &plan).unwrap().window().await.unwrap();
+        let text = window.unwrap().display_indent().to_string();
+        assert!(text.contains("Filter: events.time >= "), "{text}");
+        let table = db.table("events").unwrap();
+        let bound = table
+            .regular_bound(i64::MIN, i64::MAX, 1024, false)
+            .unwrap();
+        // 40,000 rows end at 69,993 seconds, with 34 or 35 rows a minute.
+        assert!(bound > 68_000 * 1_000_000_000, "{bound}");
     }
 }

@@ -3,6 +3,7 @@ pub mod ddl;
 pub mod dml;
 mod joined;
 pub mod json;
+mod newest;
 pub mod params;
 mod preferences;
 pub mod provider;
