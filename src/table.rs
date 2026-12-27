@@ -155,6 +155,15 @@ impl Partition {
             self.series.insert(SharedKey::from(prefix));
         }
     }
+    /// Whether testing a tag predicate once per series and seeking the matching
+    /// ones beats testing each key, of the given minutes or of the whole day.
+    fn few_series(&self, minutes: Option<std::ops::RangeInclusive<i64>>) -> bool {
+        let keys = match minutes {
+            Some(range) => self.minutes.range(range).map(|(_, m)| m.len()).sum(),
+            None => self.index.len(),
+        };
+        self.series.len().saturating_mul(4) < keys
+    }
     fn ideal_blocks(&self) -> usize {
         self.index.len().div_ceil(SEGMENT_ROWS)
     }
@@ -804,17 +813,16 @@ impl Table {
             let high = filter.end.div_euclid(MINUTE).min(day * 1440 + 1439);
             let narrow = self.schema.series && (high - low + 1) * 2 < part.minutes.len() as i64;
             let by_series = self.schema.series
-                && !narrow
                 && bounds.is_none()
                 && filter.by_tag()
-                && part.series.len().saturating_mul(4) < part.index.len();
+                && part.few_series(narrow.then_some(low..=high));
             let range: Box<dyn Iterator<Item = (&SharedKey, &Entry)> + '_> =
                 if let Some((a, b)) = &bounds {
                     Box::new(part.index.range::<_, [u8]>((
                         std::ops::Bound::Included(a.as_slice()),
                         std::ops::Bound::Included(b.as_slice()),
                     )))
-                } else if narrow {
+                } else if narrow && !by_series {
                     // A small time window over many machines touches only
                     // minute buckets in range, independent of total series count.
                     Box::new(
@@ -1173,6 +1181,53 @@ impl Table {
                 }
                 self.parts.insert(day, next);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::State, ingest};
+
+    /// Rows of one tag must not cost a pass over all others, whatever part of
+    /// the day is read. Only a window with few rows per series is read by time.
+    #[test]
+    fn a_tag_filter_seeks_its_series() {
+        let mut state = State::initial("lab");
+        let mut points = String::new();
+        for minute in 0..240 {
+            for tag in 0..20 {
+                points += &format!("m,site=a,tag=t{tag} value={minute} {}\n", minute * 60);
+            }
+        }
+        let cmd = ingest::prepare(&state, "lab", &points, "s", 0).unwrap();
+        state.apply(&cmd, 1).unwrap();
+        let t = state.database("lab").unwrap().table("m").unwrap();
+        let part = &t.parts[&0];
+        assert!(part.few_series(None));
+        assert!(part.few_series(Some(60..=159)));
+        assert!(part.few_series(Some(60..=64)));
+        assert!(!part.few_series(Some(60..=63)));
+
+        let time = t.schema.time().unwrap();
+        let tag = t.schema.idx("tag").unwrap();
+        for (first, last) in [(60, 60), (60, 63), (60, 64), (60, 159), (0, 239)] {
+            let mut filter = Filter {
+                start: first * MINUTE,
+                end: last * MINUTE,
+                ..Filter::default()
+            };
+            filter.tags.insert(tag, "t7".into());
+            let mut rows = t.scan(&filter, &[time, tag]).unwrap();
+            rows.sort_by_key(|r| match r[0] {
+                Value::Time(ts) => ts,
+                _ => panic!("no time"),
+            });
+            let want = (first..=last)
+                .map(|m| vec![Value::Time(m * MINUTE), Value::Text("t7".into())])
+                .collect::<Vec<_>>();
+            assert_eq!(rows, want, "{first} to {last}");
         }
     }
 }
