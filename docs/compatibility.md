@@ -34,7 +34,7 @@ Use a normal driver, set the database and username explicitly, and configure ver
 | Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME`, `TAGS` and [`CONFLICTS`](active-active.md#choose-how-conflicts-are-handled). `CREATE DATABASE` and [`DROP DATABASE`](operations.md#dropping-a-database), adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table, optionally [joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table). DDL requires autocommit. |
 | Views | `CREATE [OR REPLACE] VIEW` and `DROP VIEW [IF EXISTS]` for [read-only queries with a name](#views). |
 | Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505`. |
-| Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets such as `date_bin`. External file and network table functions are disabled. |
+| Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets with `date_bin` or [`time_bucket`](#time-buckets). External file and network table functions are disabled. |
 | Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. |
 | Conflicts | Written keys are checked against the read index. Concurrent changes to the same key can fail at commit with `40001`. Retry the entire transaction after a confirmed conflict. Disjoint writes can exhibit write skew. Serializable isolation, distributed transactions and savepoints are outside this profile. |
 | Time series | Use Line Protocol or SQL `INSERT` in autocommit. The point key is timestamp plus its complete tag set. A supplied field replaces the prior value. An omitted field survives. An explicit nullable SQL field can be cleared with `NULL`. Tags cannot be empty. Omit absent optional tags. Explicit NULL tags are rejected. |
@@ -92,6 +92,24 @@ ORDER BY m.machine;
 ```
 
 For nested operators, prepared parameters, path policies, typed generated columns and differences between SQL and JSON nulls, use the [JSON guide](json-sql.md). The PostgreSQL OIDs for JSON, JSONB and text are 114, 3802 and 25. JSONB binary values use the PostgreSQL format version byte. Programs handling large integers should use a lossless parser or select `->>` to avoid numeric rounding in the client.
+
+### Time buckets
+
+`time_bucket(width, time)` groups times as in TimescaleDB, for example in Grafana panels:
+
+```sql
+SELECT time_bucket('1 minute', time) AS time, machine, avg(temperature)
+FROM readings
+GROUP BY 1, 2
+ORDER BY 1;
+```
+
+- The width is an interval or a string such as `'15 minutes'`, `'1 week'` or `'1 month'`.
+- Buckets are aligned in UTC. Weeks start on Monday, and months and years on their first day.
+- An optional third argument, a timestamp, moves the start of the buckets: `time_bucket('1 day', time, TIMESTAMPTZ '2025-01-01 06:00:00+00')`.
+- Time zones, an offset and integer widths are not supported.
+
+`date_bin` does the same with 1970-01-01 as its default origin, so its weeks start on Thursday.
 
 ### Newest and oldest rows
 

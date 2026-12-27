@@ -12,5 +12,6 @@ pub mod session;
 pub mod syntax;
 #[cfg(test)]
 mod tests;
+mod time;
 pub mod views;
 pub use joined::Measurement;
