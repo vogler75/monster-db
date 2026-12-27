@@ -46,6 +46,9 @@ struct Prepared {
 #[derive(Clone)]
 struct Pg {
     anonymous_read_access: bool,
+    /// This peer can log in with an account although the profile has no TLS.
+    password_access: bool,
+    loopback: bool,
     node: Replica,
     session: Arc<Mutex<Session>>,
     manager: Arc<ConnectionManager>,
@@ -92,11 +95,11 @@ impl StartupHandler for Pg {
         if !cfg.local() && !client.is_secure() {
             return Err(fatal(Error::new("28000", "TLS required")));
         }
-        let token = match message {
+        let password = match message {
             PgWireFrontendMessage::Startup(s) => {
                 startup::protocol_negotiation(client, &s).await?;
                 startup::save_startup_parameters_to_metadata(client, &s);
-                if !cfg.local() {
+                if self.needs_password(client.metadata().get("user").map(String::as_str)) {
                     client.set_state(PgWireConnectionState::AuthenticationInProgress);
                     client
                         .send(PgWireBackendMessage::Authentication(
@@ -105,10 +108,12 @@ impl StartupHandler for Pg {
                         .await?;
                     return Ok(());
                 }
-                String::new()
+                None
             }
-            PgWireFrontendMessage::PasswordMessageFamily(v) if !cfg.local() => {
-                v.into_password()?.password
+            PgWireFrontendMessage::PasswordMessageFamily(v)
+                if !cfg.local() || self.password_access =>
+            {
+                Some(v.into_password()?.password)
             }
             _ => return Err(fatal(Error::new("28000", "invalid startup sequence"))),
         };
@@ -122,10 +127,19 @@ impl StartupHandler for Pg {
             .get("database")
             .cloned()
             .unwrap_or_else(|| cfg.database.clone());
-        let mut identity = auth::login(cfg, Some(&user), token.as_bytes()).map_err(fatal)?;
-        if self.anonymous_read_access {
-            identity = auth::Identity::anonymous_read_access(cfg).map_err(fatal)?;
+        let identity = if let Some(password) = password {
+            auth::account(cfg, Some(&user), password.as_bytes()).await
+        } else {
+            let trusted = auth::login(cfg, Some(&user), &[]).await.map_err(fatal)?;
+            if self.anonymous_read_access {
+                auth::Identity::anonymous_read_access(cfg)
+            } else if self.loopback {
+                Ok(trusted)
+            } else {
+                Err(Error::forbidden())
+            }
         }
+        .map_err(fatal)?;
         identity.check(&db).map_err(fatal)?;
         let current = self.node.read().await.map_err(fatal)?;
         current.database(&db).map_err(fatal)?;
@@ -150,6 +164,18 @@ impl StartupHandler for Pg {
     }
 }
 impl Pg {
+    /// With password access, account names ask for a password. The database name
+    /// keeps its passwordless login on loopback, as do anonymous LAN readers.
+    fn needs_password(&self, user: Option<&str>) -> bool {
+        let cfg = &self.node.config;
+        if !cfg.local() || !self.password_access {
+            return !cfg.local();
+        }
+        if self.loopback {
+            return user != Some(cfg.database.as_str());
+        }
+        !self.anonymous_read_access || cfg.accounts.iter().any(|a| Some(a.id.as_str()) == user)
+    }
     // Keep the wire transaction status in sync on cancellation and failed
     // COMMIT. pgwire can drop the query future before Session::execute returns.
     async fn failed<C: ClientInfo + Send>(&self, client: &mut C) {
@@ -449,15 +475,18 @@ pub async fn listen(
     let connections = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
         let (socket, peer) = listener.accept().await?;
-        let anonymous_read_access =
-            node.config.anonymous_read_access.is_some() && !peer.ip().is_loopback();
-        if anonymous_read_access
-            && !node.config.anonymous_read_access.as_ref().is_some_and(|r| {
-                socket
-                    .local_addr()
-                    .is_ok_and(|addr| r.allows_connection(peer.ip(), addr.ip()))
-            })
-        {
+        let cfg = &node.config;
+        let loopback = peer.ip().is_loopback();
+        let local = socket.local_addr().map(|addr| addr.ip()).ok();
+        let anonymous_read_access = !loopback
+            && cfg.anonymous_read_access.as_ref().is_some_and(|grant| {
+                local.is_some_and(|ip| grant.allows_connection(peer.ip(), ip))
+            });
+        let password_access = cfg.password_access.as_ref().is_some_and(|grant| {
+            loopback || local.is_some_and(|ip| grant.allows_connection(peer.ip(), ip))
+        });
+        // Never let another remote peer reach the passwordless local administrator.
+        if cfg.local() && !loopback && !anonymous_read_access && !password_access {
             continue;
         }
         socket.set_nodelay(true)?;
@@ -466,6 +495,8 @@ pub async fn listen(
         };
         let handlers = Handlers(Arc::new(Pg {
             anonymous_read_access,
+            password_access,
+            loopback,
             node: node.clone(),
             session: Arc::new(Mutex::new(Session::new(&node.config.database, ""))),
             manager: manager.clone(),

@@ -102,9 +102,9 @@
           "$ref": "#/definitions/Access"
         },
         "token_hash": {
-          "description": "Lowercase SHA-256 digest of the token, never the secret.",
+          "description": "Lowercase SHA-256 digest from monsterdb token, or Argon2id hash from monsterdb password. Never the secret itself.",
           "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
+          "pattern": "^([a-f0-9]{64}|\\$argon2id\\$v=19\\$m=[0-9]+,t=[0-9]+,p=[0-9]+\\$[A-Za-z0-9+/]+\\$[A-Za-z0-9+/]+)$"
         }
       },
       "additionalProperties": false
@@ -371,6 +371,24 @@
       },
       "additionalProperties": false
     },
+    "PasswordAccess": {
+      "description": "Unencrypted account logins from explicit private IPv4 ranges.",
+      "type": "object",
+      "required": [
+        "allowed_cidrs"
+      ],
+      "properties": {
+        "allowed_cidrs": {
+          "description": "Allowed client networks in private IPv4 CIDR notation. Use /32 for one host.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "Peer": {
       "type": "object",
       "required": [
@@ -413,7 +431,7 @@
       "type": "object",
       "properties": {
         "accounts": {
-          "description": "Access token digests and database grants for secure profiles.",
+          "description": "Access token digests or password hashes and database grants for secure profiles, or for standalone with password_access.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/Account"
@@ -435,6 +453,24 @@
           "anyOf": [
             {
               "$ref": "#/definitions/AnonymousAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_password_length": {
+          "description": "Shortest accepted password in bytes for accounts with a hash from monsterdb password. Token digests always need 32 bytes. Short passwords are easy to guess.",
+          "type": "integer",
+          "format": "uint",
+          "maximum": 1024.0,
+          "minimum": 1.0
+        },
+        "password_access": {
+          "description": "Account logins from listed private IPv4 networks without TLS, on standalone only. Requires accounts. Passwords and data travel unencrypted, so use a trusted network.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PasswordAccess"
             },
             {
               "type": "null"

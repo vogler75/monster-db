@@ -255,10 +255,14 @@ pub(super) async fn describe(app: &App, id: &Identity, args: &J) -> Result<J> {
 /// so reading the table is not enough to download them.
 pub async fn download(
     AxumState(app): AxumState<App>,
+    remote: Option<axum::Extension<Identity>>,
     headers: HeaderMap,
     Path((table, name)): Path<(String, String)>,
 ) -> Result<Response> {
-    let id = auth::authenticate(&app.node.config, &headers)?;
+    let id = match remote {
+        Some(axum::Extension(id)) => id,
+        None => auth::authenticate(&app.node.config, &headers).await?,
+    };
     if !id.admin() {
         return Err(Error::forbidden());
     }

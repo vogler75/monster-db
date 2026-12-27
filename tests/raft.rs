@@ -94,6 +94,8 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
             profile: "local-test".into(),
             anonymous_read_access: None,
             anonymous_write_access: None,
+            password_access: None,
+            min_password_length: 32,
             bind_address: None,
             advertise_address: None,
             tls: None,

@@ -1,8 +1,10 @@
-//! Credentials for the secure profile are high-entropy generated access tokens.
+//! Account credentials are generated access tokens or passwords hashed with Argon2id.
 //! Local test mode is constrained to loopback. Anonymous grants are scoped to one database.
+//! Standalone can accept the same credentials from listed LAN clients without TLS.
 use crate::{
-    config::{Access, Config},
+    config::{Access, Account, Config},
     error::{Error, Result},
+    password,
     storage::hex,
 };
 use axum::http::{HeaderMap, header::AUTHORIZATION};
@@ -96,8 +98,13 @@ pub fn generate() -> (String, String) {
     let hash = token_hash(token.as_bytes());
     (token, hash)
 }
-pub fn login(cfg: &Config, user: Option<&str>, secret: &[u8]) -> Result<Identity> {
-    let denied = || Error::new("28000", "invalid credentials");
+/// Shortest secret accepted for a SHA-256 digest, and the default for passwords.
+pub const TOKEN_LENGTH: usize = 32;
+fn denied() -> Error {
+    Error::new("28000", "invalid credentials")
+}
+/// Local profiles trust the caller. Only use this for loopback peers or secure profiles.
+pub async fn login(cfg: &Config, user: Option<&str>, secret: &[u8]) -> Result<Identity> {
     if cfg.local() {
         if user.is_some_and(|s| s != cfg.database) {
             return Err(denied());
@@ -108,28 +115,61 @@ pub fn login(cfg: &Config, user: Option<&str>, secret: &[u8]) -> Result<Identity
             databases: vec![],
         });
     }
-    if secret.len() < 32 || secret.len() > 1024 {
+    account(cfg, user, secret).await
+}
+impl From<&Account> for Identity {
+    fn from(a: &Account) -> Self {
+        Self {
+            id: a.id.clone(),
+            role: a.role.clone(),
+            databases: a.databases.clone(),
+        }
+    }
+}
+/// Verify a configured account, whatever the profile. A password needs the account
+/// name. A token is unique and identifies its account on its own.
+pub async fn account(cfg: &Config, user: Option<&str>, secret: &[u8]) -> Result<Identity> {
+    if secret.len() > 1024 {
         return Err(denied());
     }
+    let named = user.and_then(|u| cfg.accounts.iter().find(|a| a.id == u));
+    let hashed = named.filter(|a| password::is_hash(&a.token_hash));
+    let minimum = if hashed.is_some() {
+        cfg.min_password_length
+    } else {
+        TOKEN_LENGTH
+    };
+    if secret.len() < minimum {
+        if let Some(a) = named {
+            tracing::warn!(
+                account = %a.id,
+                "login rejected, the password is shorter than {minimum} bytes. Shorter passwords need security.min_password_length and a hash from monsterdb password"
+            );
+        }
+        return Err(denied());
+    }
+    if let Some(a) = hashed {
+        password::verify(&a.id, &a.token_hash, secret).await?;
+        return Ok(a.into());
+    }
     let actual = token_hash(secret);
-    let account = cfg
-        .accounts
+    cfg.accounts
         .iter()
         .find(|a| {
             bool::from(actual.as_bytes().ct_eq(a.token_hash.as_bytes()))
                 && user.is_none_or(|u| u == a.id)
         })
-        .ok_or_else(denied)?;
-    Ok(Identity {
-        id: account.id.clone(),
-        role: account.role.clone(),
-        databases: account.databases.clone(),
-    })
+        .map(Identity::from)
+        .ok_or_else(denied)
 }
-pub fn authenticate(cfg: &Config, h: &HeaderMap) -> Result<Identity> {
+pub async fn authenticate(cfg: &Config, h: &HeaderMap) -> Result<Identity> {
     if cfg.local() {
-        return login(cfg, None, &[]);
+        return login(cfg, None, &[]).await;
     }
+    authenticate_account(cfg, h).await
+}
+/// Verify the Authorization header against the configured accounts, whatever the profile.
+pub async fn authenticate_account(cfg: &Config, h: &HeaderMap) -> Result<Identity> {
     let unauthorized = || Error::new("28000", "authentication required");
     let header = h
         .get(AUTHORIZATION)
@@ -137,7 +177,7 @@ pub fn authenticate(cfg: &Config, h: &HeaderMap) -> Result<Identity> {
         .ok_or_else(unauthorized)?;
     let (scheme, credential) = header.split_once(' ').ok_or_else(unauthorized)?;
     if scheme.eq_ignore_ascii_case("Bearer") || scheme.eq_ignore_ascii_case("Token") {
-        return login(cfg, None, credential.as_bytes());
+        return account(cfg, None, credential.as_bytes()).await;
     }
     if scheme.eq_ignore_ascii_case("Basic") {
         let bytes = STANDARD.decode(credential).map_err(|_| unauthorized())?;
@@ -145,7 +185,7 @@ pub fn authenticate(cfg: &Config, h: &HeaderMap) -> Result<Identity> {
             .ok()
             .and_then(|s| s.split_once(':'))
             .ok_or_else(unauthorized)?;
-        return login(cfg, Some(user), secret.as_bytes());
+        return account(cfg, Some(user), secret.as_bytes()).await;
     }
     Err(unauthorized())
 }

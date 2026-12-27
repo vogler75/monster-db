@@ -43,6 +43,14 @@ try {
   console.info("Testing", version.trim())
   const { token, token_hash } = JSON.parse((await cli("token")).stdout)
   assert.equal(token_hash, createHash("sha256").update(token).digest("hex"))
+  const hashed = await new Promise((ok, fail) => {
+    const child = execFile(binary, ["password"], { windowsHide: true, timeout: 30000 }, (e, out, err) =>
+      e ? fail(e) : ok({ ...JSON.parse(out), err })
+    )
+    child.stdin.end("short\n")
+  })
+  assert.match(hashed.token_hash, /^\$argon2id\$v=19\$/)
+  assert.match(hashed.err, /min_password_length/)
   const port = await base()
   const init = () => cli("init", "--dir", nodePath, "--database", "lab", "--base-port", port)
   const { stdout } = await init()

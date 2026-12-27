@@ -202,7 +202,7 @@ async fn graphql(
 ) -> Result<Json<async_graphql::Response>> {
     let id = match remote {
         Some(Extension(id)) => id,
-        None => auth::authenticate(&app.node.config, &headers)?,
+        None => auth::authenticate(&app.node.config, &headers).await?,
     };
     let request = request.data(id).data(app);
     let response = tokio::time::timeout(Duration::from_secs(60), schema.execute(request))
@@ -239,7 +239,9 @@ async fn socket(
                     let mut data = Data::default();
                     data.insert(match remote {
                         Some(Extension(id)) => id,
-                        None => auth::authenticate(&app.node.config, &headers).map_err(error)?,
+                        None => auth::authenticate(&app.node.config, &headers)
+                            .await
+                            .map_err(error)?,
                     });
                     data.insert(app);
                     Ok(data)

@@ -8,7 +8,7 @@
 
 | Profile | Listeners and credentials | Replication |
 |---|---|---|
-| `standalone` | Loopback by default. Created by `monsterdb init`. | One voter and one copy |
+| `standalone` | Loopback by default, optional [LAN password logins](configuration.md#password-logins-without-tls). Created by `monsterdb init`. | One voter and one copy |
 | `secure-standalone` | TLS, configured accounts and a private peer identity | One voter and one copy |
 | [`local-pair`](redundancy.md) | Loopback by default, optional [LAN data grants](configuration.md#two-node-test-pairs) | One active and one passive |
 | [`secure-pair`](redundancy.md) | TLS, accounts and peer fingerprints | One active and one passive |
@@ -133,7 +133,7 @@ The [upgrade test](../api/upgrade.mjs) covers a stopped standalone node and a st
 
 Provision a separate client-facing certificate and private key on each host. Use a dedicated peer trust chain and a distinct peer certificate and key for every node. The peer certificates need client and server usage and the peer IP address in the subject alternative names. Clients should verify the public service address against the public CA. Use the same public service name on the certificates of all backends for TLS passthrough. Use PEM files, with the leaf first in each certificate chain.
 
-Run `monsterdb token` for each service identity. It prints a random token and its lowercase SHA-256 digest. Give the token to the client through a secret store and put only `token_hash` in the node configurations. Do not use a human password in place of a random token. For peer fingerprints, take the SHA-256 digest of the DER leaf certificate. For example, take the hex value printed by `openssl x509 -in peer1.pem -noout -fingerprint -sha256`, remove the separators and use lowercase.
+Run `monsterdb token` for each service identity. It prints a random token and its lowercase SHA-256 digest. Give the token to the client through a secret store and put only `token_hash` in the node configurations. Do not hash a human password with SHA-256. Use [`monsterdb password`](configuration.md#passwords-of-your-own) if people need to choose their own. For peer fingerprints, take the SHA-256 digest of the DER leaf certificate. For example, take the hex value printed by `openssl x509 -in peer1.pem -noout -fingerprint -sha256`, remove the separators and use lowercase.
 
 The production template shows node 1. Substitute actual addresses, certificates, token digests and fingerprints before validation. The placeholders fail validation deliberately. On nodes 2 and 3 change `cluster.node_id`, the four listener IPs and the public and peer credential paths. Give every node the same ordered voter list, cluster ID, default database, access policy and peer fingerprints. For custom port assignments provide complete `cluster.peers` entries for those IDs. Each entry has `http`, `postgres`, `raft` and `admin` socket addresses. Each initial node's `raft` address must agree with its position in `cluster.voters`.
 
@@ -151,7 +151,7 @@ See the [secure YAML configuration](../examples/production.yaml) and [configurat
 | `admin` with a database list | Writer access, catalog changes and query administration within that list |
 | `admin` with an empty or omitted list | All databases, node and cluster configuration, membership and backup |
 
-Every non-administrator needs an explicit database list. Use a PostgreSQL account ID as the username and its token as the password over verified TLS. For HTTP use `Authorization: Bearer <token>` or HTTP Basic with the username and token. The console keeps the credential in memory. Keep credentials out of URLs and command histories. The secure profile requires distinct node identities and rejects test controls. Production builds omit the fault-injection routes entirely.
+Every non-administrator needs an explicit database list. Use a PostgreSQL account ID as the username and its token as the password over verified TLS. For HTTP use `Authorization: Bearer <token>` or HTTP Basic with the username and token. [Chosen passwords](configuration.md#passwords-of-your-own) need the username. The console keeps the credential in memory. Keep credentials out of URLs and command histories. The secure profile requires distinct node identities and rejects test controls. Production builds omit the fault-injection routes entirely.
 
 ## Routing and diagnostics
 

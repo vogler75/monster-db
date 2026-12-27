@@ -80,7 +80,7 @@ async fn write(
     // Set by the listener for remote peers, which must never inherit local admin.
     let id = match remote {
         Some(axum::Extension(id)) => id,
-        None => auth::authenticate(&app.node.config, &headers)?,
+        None => auth::authenticate(&app.node.config, &headers).await?,
     };
     let db = params
         .get("db")
@@ -181,7 +181,7 @@ pub(crate) async fn series_query<T: Send + 'static>(
 ) -> Result<T> {
     let identity = match remote {
         Some(axum::Extension(id)) => id,
-        None => auth::authenticate(&app.node.config, headers)?,
+        None => auth::authenticate(&app.node.config, headers).await?,
     };
     if !identity.can_read() {
         return Err(Error::forbidden());
@@ -259,7 +259,7 @@ fn health(available: bool) -> impl IntoResponse {
     (status, [("cache-control", "no-store")])
 }
 async fn status(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    auth::authenticate(&app.node.config, &headers)?;
+    auth::authenticate(&app.node.config, &headers).await?;
     let mut status = serde_json::json!(app.node.status());
     if let Some(p) = &app.node.pair {
         status["redundancy"] = app.node.view_pair(p);
@@ -378,11 +378,13 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpL
     }
 }
 
-/// Passwordless grants for peers that are not on loopback.
+/// Grants for peers that are not on loopback.
 #[derive(Clone, Default)]
 pub struct LanAccess {
     pub read: Option<(crate::config::AnonymousAccess, auth::Identity)>,
     pub write: Option<(crate::config::AnonymousAccess, auth::Identity)>,
+    /// Settings with password_access, for account logins without TLS.
+    pub password: Option<Arc<Config>>,
 }
 
 pub async fn http(
@@ -399,8 +401,9 @@ pub async fn http(
             let management = management.clone();
             async move {
                 use axum::http::{header, uri::Authority};
-                let mut remote_host = None;
-                if lan.read.is_some() || lan.write.is_some() {
+                let mut remote = false;
+                let mut required_host = None;
+                if lan.read.is_some() || lan.write.is_some() || lan.password.is_some() {
                     let Some(connection) = req
                         .extensions()
                         .get::<axum::extract::ConnectInfo<HttpConnection>>()
@@ -413,10 +416,32 @@ pub async fn http(
                             return StatusCode::FORBIDDEN.into_response();
                         };
                         let path = req.uri().path();
-                        // Only the console and reader-aware GraphQL handlers may be
-                        // reachable on the admin listener from a LAN peer.
-                        let console =
-                            matches!(path, "/" | "/ui" | "/graphql") || path.starts_with("/ui/");
+                        let password = lan.password.filter(|cfg| {
+                            cfg.password_access
+                                .as_ref()
+                                .is_some_and(|p| p.allows_connection(peer.ip(), destination))
+                        });
+                        let account = match &password {
+                            Some(cfg) if req.headers().contains_key(header::AUTHORIZATION) => {
+                                match auth::authenticate_account(cfg, req.headers()).await {
+                                    Ok(id) => Some(id),
+                                    Err(e) => return e.into_response(),
+                                }
+                            }
+                            _ => None,
+                        };
+                        // Only handlers that use the identity set here may be reachable
+                        // from a LAN peer. Others would treat it as the local administrator.
+                        let asset = matches!(path, "/" | "/ui") || path.starts_with("/ui/");
+                        let console = asset || path == "/graphql";
+                        let data = matches!(path, "/write" | "/ping" | "/query")
+                            || path.starts_with("/api/v1/");
+                        // The login page, liveness and CORS preflights reveal no data.
+                        let public = password.is_some()
+                            && (asset
+                                || path == "/ping"
+                                || path == "/graphql"
+                                    && req.method() == axum::http::Method::OPTIONS);
                         let allows = |grant: &(crate::config::AnonymousAccess, auth::Identity)| {
                             grant.0.allows_connection(peer.ip(), destination)
                         };
@@ -431,15 +456,32 @@ pub async fn http(
                         } else {
                             None
                         };
-                        let Some((_, mut identity)) = grant else {
+                        remote = true;
+                        // Passwordless access needs the exact address to stop DNS rebinding.
+                        if account.is_none() && !public {
+                            required_host = Some(destination);
+                        }
+                        let identity = if let Some(id) = account {
+                            if !console && !data && !path.starts_with("/tables/") {
+                                return StatusCode::FORBIDDEN.into_response();
+                            }
+                            Some(id)
+                        } else if let Some((_, mut id)) = grant {
+                            if console {
+                                // Never share query ownership with the loopback administrator.
+                                id.id = format!("{}:lan:{}", id.id, peer.ip());
+                            }
+                            Some(id)
+                        } else if public {
+                            None
+                        } else if password.is_some() && (console || data) {
+                            return Error::new("28000", "authentication required").into_response();
+                        } else {
                             return StatusCode::FORBIDDEN.into_response();
                         };
-                        if console {
-                            // Never share query ownership with the loopback administrator.
-                            identity.id = format!("{}:lan:{}", identity.id, peer.ip());
+                        if let Some(id) = identity {
+                            req.extensions_mut().insert(id);
                         }
-                        remote_host = Some(destination);
-                        req.extensions_mut().insert(identity);
                     }
                 }
                 let authority = req.uri().authority().cloned().or_else(|| {
@@ -450,7 +492,7 @@ pub async fn http(
                         .parse::<Authority>()
                         .ok()
                 });
-                if let Some(ip) = remote_host {
+                if let Some(ip) = required_host {
                     if !authority
                         .as_ref()
                         .is_some_and(|a| a.host() == ip.to_string())
@@ -458,6 +500,7 @@ pub async fn http(
                         return StatusCode::FORBIDDEN.into_response();
                     }
                 } else if local
+                    && !remote
                     && !authority.as_ref().is_some_and(|a| {
                         matches!(a.host(), "localhost" | "host.docker.internal")
                             || a.host()
@@ -719,6 +762,13 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     let mut lan = LanAccess::default();
     if let Some(grant) = &c.anonymous_read_access {
         lan.read = Some((grant.clone(), auth::Identity::anonymous_read_access(&c)?));
+    }
+    if let Some(grant) = &c.password_access {
+        tracing::warn!(
+            "account logins without TLS are enabled for {:?}. Passwords and data travel unencrypted, so use this only on a trusted network",
+            grant.allowed_cidrs
+        );
+        lan.password = Some(c.clone());
     }
     // The admin listener never accepts anonymous writes.
     let admin_lan = lan.clone();

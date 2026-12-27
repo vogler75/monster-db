@@ -27,7 +27,7 @@ import {
   wait,
   requestId,
   authenticate,
-  hasToken,
+  signedIn,
   state,
   can,
   api,
@@ -63,7 +63,10 @@ const metrics = {
   memoryBytes: ["Process memory", "", bytes],
 }
 function login(message) {
+  // Stops the periodic refresh from drawing over the form.
+  state.status = null
   $("body").classList.add("signed-out")
+  const account = input({ name: "username", autocomplete: "username" })
   const secret = input({
     type: "password",
     name: "token",
@@ -80,7 +83,8 @@ function login(message) {
       onsubmit: async (ev) => {
         ev.preventDefault()
         await wait(submit, async () => {
-          authenticate(secret.value.trim())
+          const name = account.value.trim()
+          authenticate(name ? secret.value : secret.value.trim(), name)
           secret.value = ""
           try {
             await connect()
@@ -95,7 +99,8 @@ function login(message) {
     div("login-brand", el("img", { src: "brand.svg", width: 44, height: 44, alt: "" }), "MonsterDB"),
     el("h1", null, "Connect to your node"),
     note(location.host),
-    field("Access token", secret, "Stored in memory until you leave this page."),
+    field("Account", account, "Not needed with an access token."),
+    field("Password or access token", secret, "Stored in memory until you leave this page."),
     alert,
     submit
   )
@@ -116,7 +121,11 @@ async function connect() {
         el("strong", null, status.viewer.displayName),
         span("muted", "v" + status.capabilities.serverVersion)
       ),
-      hasToken() && tool("Sign out", () => location.reload(), "signout", "bare")
+      signedIn()
+        ? tool("Sign out", () => location.reload(), "signout", "bare")
+        : status.capabilities.passwordAccess &&
+            !status.viewer.permissions.includes("CONFIG_WRITE") &&
+            tool("Sign in", () => login(""), "signin", "bare")
     )
   )
   await render()

@@ -46,6 +46,7 @@ const shapes = {
   flash: "M13 2 4 14h7l-1 8 10-13h-8z",
   pulse: "M2 12h5l3-9 4 18 3-9h5",
   key: "M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3zM16 8h.01",
+  signin: "M14 4h6v16h-6M4 12h12m-5-5 5 5-5 5",
   signout: "M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5",
   filter: "M3 6h18M6 12h12m-9 6h6",
   alert: "M12 3 2 21h20L12 3zm0 6v5m0 3v.2",
@@ -241,11 +242,15 @@ async function operation(name) {
   }
   return parts.join("\n")
 }
-let token = ""
-export const authenticate = (secret) => {
-  token = secret
+let authorization = ""
+// A password needs its account name. An access token identifies the account on its own.
+export const authenticate = (secret, account = "") => {
+  if (!secret) authorization = ""
+  else if (account)
+    authorization = "Basic " + btoa(String.fromCharCode(...new TextEncoder().encode(account + ":" + secret)))
+  else authorization = "Bearer " + secret
 }
-export const hasToken = () => token !== ""
+export const signedIn = () => authorization !== ""
 export function save(url, filename) {
   const link = el("a", { href: url, download: filename })
   document.body.append(link)
@@ -254,9 +259,9 @@ export function save(url, filename) {
 }
 // A browser download cannot carry the token, so signed-in sessions fetch the file first.
 export async function download(path, filename) {
-  if (!token) return save(path, filename)
+  if (!authorization) return save(path, filename)
   const response = await fetch(path, {
-    headers: { Authorization: "Bearer " + token },
+    headers: { Authorization: authorization },
     redirect: "error",
     cache: "no-store",
   })
@@ -279,7 +284,7 @@ export const requestId = () =>
 export async function api(operationName, variables = {}) {
   const query = await operation(operationName)
   const headers = { "Content-Type": "application/json" }
-  if (token) headers.Authorization = "Bearer " + token
+  if (authorization) headers.Authorization = authorization
   let response
   try {
     response = await fetch("../graphql", {
@@ -295,7 +300,7 @@ export async function api(operationName, variables = {}) {
     throw Object.assign(Error("Could not reach the management API."), { code: "OFFLINE" })
   }
   if ([401, 403].includes(response.status))
-    throw Object.assign(Error("The access token was rejected."), { code: "AUTH" })
+    throw Object.assign(Error("The sign-in was rejected."), { code: "AUTH" })
   if (!response.ok)
     throw Object.assign(Error("Management API returned HTTP " + response.status), { code: "HTTP" })
   const { data, errors } = await response.json()

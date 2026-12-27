@@ -12,6 +12,7 @@ test("YAML examples match the generated node schema", () => {
   for (const name of [
     "standalone",
     "standalone-lan",
+    "standalone-password",
     "cluster",
     "pair",
     "active-active-1",
@@ -19,7 +20,7 @@ test("YAML examples match the generated node schema", () => {
     "production",
   ]) {
     const node = example(name)
-    if (name === "production") {
+    if (["production", "standalone-password"].includes(name)) {
       // Supply syntactically valid digests in place of intentionally invalid credentials.
       assert.equal(check(node), false)
       node.security.accounts.forEach((a, i) => {
@@ -96,6 +97,39 @@ test("Anonymous write access requires explicit client networks", () => {
   assert.equal(check(node), false)
   delete node.security.anonymous_write_access.allowed_cidrs
   assert.equal(check(node), false)
+})
+
+test("Password access requires explicit client networks", () => {
+  const node = example("standalone-lan")
+  node.security.password_access = { allowed_cidrs: ["192.168.1.0/24"] }
+  assert(check(node), JSON.stringify(check.errors))
+  for (const wrong of [{}, { allowed_cidrs: [] }, { allowed_cidrs: ["192.168.1.0/24"], database: "lab" }]) {
+    node.security.password_access = wrong
+    assert.equal(check(node), false)
+  }
+})
+
+test("Accounts accept token digests and Argon2id password hashes", () => {
+  const node = example("standalone-password")
+  const [account] = node.security.accounts
+  for (const [hash, valid] of [
+    ["a".repeat(64), true],
+    ["$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2g", true],
+    ["$argon2i$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2g", false],
+    ["manager", false],
+  ]) {
+    account.token_hash = hash
+    assert.equal(check(node), valid, hash)
+  }
+  account.token_hash = "a".repeat(64)
+  for (const [length, valid] of [
+    [1, true],
+    [0, false],
+    [1025, false],
+  ]) {
+    node.security.min_password_length = length
+    assert.equal(check(node), valid, String(length))
+  }
 })
 
 test("schema rejects unknown, misplaced, missing and out-of-range settings", () => {

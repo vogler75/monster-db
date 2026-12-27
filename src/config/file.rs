@@ -116,7 +116,14 @@ pub struct Storage {
     scrub_seconds: u64,
 }
 
-#[derive(Default, Deserialize, Serialize, JsonSchema)]
+fn min_password_length() -> usize {
+    crate::auth::TOKEN_LENGTH
+}
+fn is_default_length(n: &usize) -> bool {
+    *n == min_password_length()
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Security {
     /// Passwordless reads from listed private IPv4 networks for standalone, local-pair,
@@ -131,7 +138,20 @@ pub struct Security {
     /// Public and peer TLS files, resolved relative to this YAML file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tls: Option<Tls>,
-    /// Access token digests and database grants for secure profiles.
+    /// Account logins from listed private IPv4 networks without TLS, on standalone only.
+    /// Requires accounts. Passwords and data travel unencrypted, so use a trusted network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_access: Option<PasswordAccess>,
+    /// Shortest accepted password in bytes for accounts with a hash from monsterdb password.
+    /// Token digests always need 32 bytes. Short passwords are easy to guess.
+    #[serde(
+        default = "min_password_length",
+        skip_serializing_if = "is_default_length"
+    )]
+    #[schemars(range(min = 1, max = 1024))]
+    min_password_length: usize,
+    /// Access token digests or password hashes and database grants for secure profiles, or for standalone
+    /// with password_access.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accounts: Vec<Account>,
     /// Enable fault injection in instrumented test builds only.
@@ -139,12 +159,27 @@ pub struct Security {
     test_controls: bool,
 }
 
+impl Default for Security {
+    fn default() -> Self {
+        Self {
+            anonymous_read_access: None,
+            anonymous_write_access: None,
+            password_access: None,
+            min_password_length: min_password_length(),
+            tls: None,
+            accounts: Vec::new(),
+            test_controls: false,
+        }
+    }
+}
 impl Security {
     fn is_empty(&self) -> bool {
         self.accounts.is_empty()
             && self.tls.is_none()
             && self.anonymous_read_access.is_none()
             && self.anonymous_write_access.is_none()
+            && self.password_access.is_none()
+            && is_default_length(&self.min_password_length)
             && !self.test_controls
     }
 }
@@ -296,6 +331,8 @@ impl From<NodeFile> for Config {
         let Security {
             anonymous_read_access,
             anonymous_write_access,
+            password_access,
+            min_password_length,
             tls,
             accounts,
             test_controls,
@@ -338,6 +375,8 @@ impl From<NodeFile> for Config {
             scrub_seconds,
             anonymous_read_access,
             anonymous_write_access,
+            password_access,
+            min_password_length,
             tls,
             accounts,
             test_controls,

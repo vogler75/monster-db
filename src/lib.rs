@@ -14,6 +14,7 @@ pub mod faults;
 pub mod influx;
 pub mod ingest;
 pub mod management;
+pub mod password;
 pub mod postgres;
 pub mod prometheus;
 pub mod receipts;

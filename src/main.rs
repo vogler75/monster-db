@@ -38,6 +38,22 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PeerLogFilter {
     }
 }
 
+/// Never accept the password as an argument, which would keep it in the shell history.
+fn read_password() -> anyhow::Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        let secret = rpassword::prompt_password("Password: ")?;
+        anyhow::ensure!(
+            secret == rpassword::prompt_password("Repeat password: ")?,
+            "the passwords differ"
+        );
+        return Ok(secret);
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -85,6 +101,8 @@ enum Action {
     },
     /// Generate a random client credential. Store only its digest in the configuration.
     Token,
+    /// Hash your own password for an account. Asks for it, or reads one line from standard input.
+    Password,
     /// Validate every segment and the logical catalog of an exported snapshot.
     Verify {
         #[arg(long)]
@@ -176,6 +194,18 @@ fn main() -> anyhow::Result<()> {
         Action::Token => {
             let (token, hash) = monsterdb::auth::generate();
             println!("{}", serde_json::json!({"token":token,"token_hash":hash}));
+        }
+        Action::Password => {
+            let secret = read_password()?;
+            let hash = monsterdb::password::hash(secret.as_bytes())
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            if secret.len() < monsterdb::auth::TOKEN_LENGTH {
+                eprintln!(
+                    "This password has {} bytes. The server rejects it unless security.min_password_length allows that length. Short passwords are easy to guess.",
+                    secret.len()
+                );
+            }
+            println!("{}", serde_json::json!({"token_hash":hash}));
         }
         Action::Verify { backup } => monsterdb::backup::verify(&backup)?,
         Action::Restore { config, backup } => {

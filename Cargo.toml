@@ -12,6 +12,7 @@ test-controls = []
 [dependencies]
 anyhow = "1"
 arc-swap = "1"
+argon2 = "0.5"
 arrow-schema = { version = "60", features = ["canonical_extension_types"] }
 async-graphql = { version = "7.2.1", default-features = false, features = ["dynamic-schema"] }
 async-graphql-axum = "7.2.1"
@@ -40,6 +41,7 @@ redb = "3.1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream","json"] }
 rmp-serde = "1"
+rpassword = "7"
 rust_decimal = { version = "1", features = ["db-postgres"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs","std","tls12"] }
 rustls-pemfile = "2"
@@ -70,6 +72,12 @@ debug = 0
 
 # Every start checksums all data files. Without optimization that takes minutes.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# Password hashing is slow by design and far slower without optimization.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
 opt-level = 3
 
 [profile.test]

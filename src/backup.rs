@@ -73,7 +73,7 @@ impl Header {
 }
 pub async fn export(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
     let n = &app.node;
-    let actor = auth::authenticate(&n.config, &headers)?;
+    let actor = auth::authenticate(&n.config, &headers).await?;
     if !actor.cluster_admin() {
         return Err(Error::forbidden());
     }

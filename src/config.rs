@@ -65,8 +65,11 @@ pub enum Access {
 #[serde(deny_unknown_fields)]
 pub struct Account {
     pub id: String,
-    /// Lowercase SHA-256 digest of the token, never the secret.
-    #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
+    /// Lowercase SHA-256 digest from monsterdb token, or Argon2id hash from monsterdb password.
+    /// Never the secret itself.
+    #[schemars(regex(
+        pattern = r"^([a-f0-9]{64}|\$argon2id\$v=19\$m=[0-9]+,t=[0-9]+,p=[0-9]+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+)$"
+    ))]
     pub token_hash: String,
     pub role: Access,
     #[serde(default)]
@@ -83,12 +86,25 @@ pub struct AnonymousAccess {
 }
 impl AnonymousAccess {
     pub fn allows_connection(&self, peer: IpAddr, local: IpAddr) -> bool {
-        matches!(local, IpAddr::V4(v) if v.is_private()) && self.allows(peer)
+        lan_connection(&self.allowed_cidrs, peer, local)
     }
-
-    pub fn allows(&self, ip: IpAddr) -> bool {
-        matches!(ip, IpAddr::V4(v) if v.is_private() && self.allowed_cidrs.iter().any(|net| net.contains(&v)))
+}
+/// Unencrypted account logins from explicit private IPv4 ranges.
+#[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordAccess {
+    /// Allowed client networks in private IPv4 CIDR notation. Use /32 for one host.
+    #[schemars(with = "Vec<String>", length(min = 1))]
+    pub allowed_cidrs: Vec<ipnet::Ipv4Net>,
+}
+impl PasswordAccess {
+    pub fn allows_connection(&self, peer: IpAddr, local: IpAddr) -> bool {
+        lan_connection(&self.allowed_cidrs, peer, local)
     }
+}
+fn lan_connection(networks: &[ipnet::Ipv4Net], peer: IpAddr, local: IpAddr) -> bool {
+    matches!(local, IpAddr::V4(v) if v.is_private())
+        && matches!(peer, IpAddr::V4(v) if v.is_private() && networks.iter().any(|net| net.contains(&v)))
 }
 #[derive(schemars::JsonSchema, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +198,8 @@ pub struct Config {
     pub graphql: Graphql,
     pub anonymous_read_access: Option<AnonymousAccess>,
     pub anonymous_write_access: Option<AnonymousAccess>,
+    pub password_access: Option<PasswordAccess>,
+    pub min_password_length: usize,
     /// Overrides only the three client listener IPs, never Raft.
     pub bind_address: Option<IpAddr>,
     /// Client IP published in peer records. Ports come from the endpoints.
@@ -387,14 +405,38 @@ impl Config {
                 "anonymous_write_access requires standalone, local-pair or local-active-active",
             ));
         }
-        for (name, lan) in [
-            ("anonymous_read_access", &self.anonymous_read_access),
-            ("anonymous_write_access", &self.anonymous_write_access),
-        ] {
-            let Some(lan) = lan else { continue };
+        if self.password_access.is_some() && self.profile != "standalone" {
+            return Err(Error::invalid(
+                "password_access requires the standalone profile",
+            ));
+        }
+        for lan in [&self.anonymous_read_access, &self.anonymous_write_access]
+            .into_iter()
+            .flatten()
+        {
             validate_name(&lan.database)?;
-            if lan.allowed_cidrs.is_empty()
-                || lan.allowed_cidrs.iter().any(|net| {
+        }
+        let anonymous =
+            |a: &'_ Option<AnonymousAccess>| a.as_ref().map(|a| a.allowed_cidrs.clone());
+        for (name, networks) in [
+            (
+                "anonymous_read_access",
+                anonymous(&self.anonymous_read_access),
+            ),
+            (
+                "anonymous_write_access",
+                anonymous(&self.anonymous_write_access),
+            ),
+            (
+                "password_access",
+                self.password_access
+                    .as_ref()
+                    .map(|a| a.allowed_cidrs.clone()),
+            ),
+        ] {
+            let Some(networks) = networks else { continue };
+            if networks.is_empty()
+                || networks.iter().any(|net| {
                     net.addr() != net.network()
                         || !net.network().is_private()
                         || !net.broadcast().is_private()
@@ -416,10 +458,13 @@ impl Config {
                     || (self.profile == "standalone" && *addr == self.admin));
             // Anonymous writes only ever use the HTTP data listener.
             let writes = self.anonymous_write_access.is_some() && *addr == self.http;
-            let lan_data =
-                (reads || writes) && addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+            let accounts = self.password_access.is_some() && *addr != self.raft;
+            let lan_data = (reads || writes || accounts)
+                && addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
             if self.local() && !addr.ip().is_loopback() && !lan_data {
-                return Err(Error::invalid("local profiles require loopback listeners"));
+                return Err(Error::invalid(
+                    "local profiles require loopback listeners. To accept LAN clients, listen on 0.0.0.0 and configure anonymous_read_access, anonymous_write_access or, for standalone, password_access",
+                ));
             }
             if listeners[..i].iter().any(|other| {
                 other.port() == addr.port()
@@ -491,9 +536,12 @@ impl Config {
             ));
         }
         if self.local() {
-            if self.tls.is_some() || !self.accounts.is_empty() {
+            if self.tls.is_some() {
+                return Err(Error::invalid("TLS requires a secure profile"));
+            }
+            if self.accounts.is_empty() == self.password_access.is_some() {
                 return Err(Error::invalid(
-                    "use the secure profile with TLS and accounts",
+                    "accounts without TLS require the standalone profile with both security.password_access and security.accounts. Otherwise use a secure profile with TLS",
                 ));
             }
         } else if !matches!(
@@ -526,6 +574,11 @@ impl Config {
         {
             return Err(Error::invalid("invalid checkpoint policy"));
         }
+        if !(1..=1024).contains(&self.min_password_length) {
+            return Err(Error::invalid(
+                "min_password_length must be between 1 and 1024",
+            ));
+        }
         let mut identities = std::collections::BTreeSet::new();
         let mut tokens = std::collections::BTreeSet::new();
         for a in &self.accounts {
@@ -537,17 +590,22 @@ impl Config {
                     return Err(Error::invalid("duplicate database grant"));
                 }
             }
-            if a.token_hash.len() != 64
-                || !a
-                    .token_hash
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            let password = crate::password::is_hash(&a.token_hash);
+            if password {
+                crate::password::validate(&a.token_hash)?;
+            }
+            if !password
+                && (a.token_hash.len() != 64
+                    || !a
+                        .token_hash
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
                 || !identities.insert(&a.id)
                 || !tokens.insert(&a.token_hash)
                 || a.role != Access::Admin && a.databases.is_empty()
             {
                 return Err(Error::invalid(
-                    "each account needs a unique ID, unique lowercase token hash and explicit database grants",
+                    "each account needs a unique ID, unique lowercase token hash or Argon2id password hash and explicit database grants",
                 ));
             }
         }
@@ -579,8 +637,12 @@ impl Config {
                     || !v
                         .bytes()
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                    || !hashes.insert(v)
                 {
+                    return Err(Error::invalid(format!(
+                        "peer_fingerprints entry {id} must be a node ID of at least 1 with 64 lowercase hex characters and no separators"
+                    )));
+                }
+                if !hashes.insert(v) {
                     return Err(Error::invalid(
                         "each member needs a distinct peer certificate fingerprint",
                     ));
@@ -725,13 +787,20 @@ mod tests {
             database: "lab".into(),
         };
         let client = "10.1.2.3".parse().unwrap();
+        let server = "192.168.1.7".parse().unwrap();
         assert!(reader.allows_connection(client, "192.168.1.7".parse().unwrap()));
         assert!(!reader.allows_connection(client, "203.0.113.1".parse().unwrap()));
         for ip in ["192.168.1.128", "192.168.1.254", "10.1.2.3"] {
-            assert!(reader.allows(ip.parse().unwrap()), "{ip}");
+            assert!(
+                reader.allows_connection(ip.parse().unwrap(), server),
+                "{ip}"
+            );
         }
         for ip in ["192.168.1.127", "10.1.2.4", "::1"] {
-            assert!(!reader.allows(ip.parse().unwrap()), "{ip}");
+            assert!(
+                !reader.allows_connection(ip.parse().unwrap(), server),
+                "{ip}"
+            );
         }
     }
 
@@ -792,6 +861,58 @@ mod tests {
         }
         cfg.profile = "secure-standalone".into();
         assert!(cfg.validate().is_err());
+    }
+    #[test]
+    fn password_access_requires_standalone_accounts_and_listed_networks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = Config::init_local(&root.path().join("test"), "lab", 8086).unwrap();
+        for addr in [&mut cfg.http, &mut cfg.postgres, &mut cfg.admin] {
+            addr.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+        }
+        cfg.advertise_address = Some("127.0.0.1".parse().unwrap());
+        let account = Account {
+            id: "root".into(),
+            token_hash: "a".repeat(64),
+            role: Access::Admin,
+            databases: vec![],
+        };
+        cfg.accounts = vec![account];
+        assert!(cfg.validate().is_err(), "accounts alone");
+        cfg.password_access = Some(PasswordAccess {
+            allowed_cidrs: vec!["192.168.1.0/24".parse().unwrap()],
+        });
+        cfg.validate().unwrap();
+        let access = cfg.password_access.as_ref().unwrap();
+        let server = "192.168.1.7".parse().unwrap();
+        assert!(access.allows_connection("192.168.1.9".parse().unwrap(), server));
+        assert!(!access.allows_connection("192.168.2.9".parse().unwrap(), server));
+
+        let grant = AnonymousAccess {
+            allowed_cidrs: vec!["192.168.1.0/24".parse().unwrap()],
+            database: "lab".into(),
+        };
+        let mut both = cfg.clone();
+        both.anonymous_read_access = Some(grant.clone());
+        both.anonymous_write_access = Some(grant);
+        both.validate().unwrap();
+        let mut bad = cfg.clone();
+        bad.accounts.clear();
+        assert!(bad.validate().is_err(), "no accounts");
+        let mut bad = cfg.clone();
+        bad.raft.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+        assert!(bad.validate().is_err(), "remote Raft");
+        for cidrs in [vec![], vec!["0.0.0.0/0".parse().unwrap()]] {
+            let mut bad = cfg.clone();
+            bad.password_access = Some(PasswordAccess {
+                allowed_cidrs: cidrs,
+            });
+            assert!(bad.validate().is_err());
+        }
+        for profile in ["secure-standalone", "local-test", "lan-read-test"] {
+            let mut bad = cfg.clone();
+            bad.profile = profile.into();
+            assert!(bad.validate().is_err(), "{profile}");
+        }
     }
     #[test]
     fn pair_lan_grants_are_scoped_to_data_listeners() {
@@ -892,9 +1013,10 @@ mod tests {
         });
         cfg.validate().unwrap();
         let reader = cfg.anonymous_read_access.as_ref().unwrap();
-        assert!(reader.allows("192.168.10.9".parse().unwrap()));
-        assert!(!reader.allows("192.168.11.9".parse().unwrap()));
-        assert!(!reader.allows("203.0.113.1".parse().unwrap()));
+        let server = "192.168.10.1".parse().unwrap();
+        assert!(reader.allows_connection("192.168.10.9".parse().unwrap(), server));
+        assert!(!reader.allows_connection("192.168.11.9".parse().unwrap(), server));
+        assert!(!reader.allows_connection("203.0.113.1".parse().unwrap(), server));
         cfg.admin = "0.0.0.0:8083".parse().unwrap();
         assert!(cfg.validate().is_err());
     }

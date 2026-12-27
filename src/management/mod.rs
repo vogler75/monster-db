@@ -175,7 +175,8 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
             return Ok(json!({
                 "apiVersion":"0.2","serverVersion":env!("CARGO_PKG_VERSION"),"languages":["SQL","INFLUXQL","PROMQL"],
                 "subscriptions":true,"maxPageSize":pagination::PAGE_LIMIT,"maxRows":s.setting(0,"MAX_QUERY_ROWS",100_000),
-                "maxTimeoutMs":s.setting(0,"QUERY_TIMEOUT_MS",30_000),"maxMetricSamples":metrics::MAX_SAMPLES,"requestRetentionSeconds":engine::REQUEST_RETENTION
+                "maxTimeoutMs":s.setting(0,"QUERY_TIMEOUT_MS",30_000),"maxMetricSamples":metrics::MAX_SAMPLES,"requestRetentionSeconds":engine::REQUEST_RETENTION,
+                "passwordAccess":app.node.config.password_access.is_some()
             }));
         }
         "localNode" => return Ok(metrics::local(&app.node, id)),

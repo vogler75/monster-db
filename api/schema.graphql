@@ -255,6 +255,8 @@ type Capabilities {
   maxTimeoutMs: Int!
   maxMetricSamples: Int!
   requestRetentionSeconds: Int!
+  "Listed LAN clients can sign in with an account on a standalone node without TLS."
+  passwordAccess: Boolean!
 }
 
 enum NodeRole { LEADER FOLLOWER LEARNER CANDIDATE UNKNOWN }

@@ -451,7 +451,7 @@ pub async fn change(
     Json(edit): Json<Edit>,
 ) -> Result<Json<Outcome>> {
     let n = &app.node;
-    let user = auth::authenticate(&n.config, &headers)?;
+    let user = auth::authenticate(&n.config, &headers).await?;
     check(n, &user, &edit)?;
     let leader = n.leader()?;
     let limit = Duration::from_secs(550);

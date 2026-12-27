@@ -12,7 +12,7 @@ query Dashboard {
   viewer { displayName permissions }
   capabilities {
     apiVersion serverVersion languages subscriptions maxPageSize maxRows
-    maxTimeoutMs maxMetricSamples requestRetentionSeconds
+    maxTimeoutMs maxMetricSamples requestRetentionSeconds passwordAccess
   }
   localNode { id version ready }
   cluster {

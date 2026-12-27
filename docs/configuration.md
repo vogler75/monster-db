@@ -67,7 +67,7 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters`, optional `peers` keyed by integer IDs and optional [`election` timing](#election-timing). |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
 | `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range) and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
-| `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
+| `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access`, [`password_access`](#password-logins-without-tls), [`min_password_length`](#passwords-of-your-own) and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
 | `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
 
 Use separate data directories for each process. Relative paths, including `export_dir` and TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
@@ -75,6 +75,7 @@ Use separate data directories for each process. Relative paths, including `expor
 ## Examples
 
 - [Standalone](../examples/standalone.yaml) uses loopback. [LAN test](../examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
+- [Standalone with passwords](../examples/standalone-password.yaml) accepts account logins from a trusted subnet without TLS.
 - [Local cluster](../examples/cluster.yaml) shows node 1. The [launcher](../tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
 - [Secure cluster](../examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](operations.md) for credential provisioning.
 
@@ -117,6 +118,57 @@ security:
 ```
 
 The CIDR rules match those for reads, and the two settings are independent. A write grant gives no access to queries, the console, GraphQL or PostgreSQL. Such clients can also call `/ping`. Clients that create the database before writing, such as Telegraf, must skip that step unless they also have read access (`skip_database_creation = true`).
+
+## Password logins without TLS
+
+`password_access` lets listed clients log in to a `standalone` node with the configured `accounts`. It is off by default and needs no certificates. **Passwords and data travel unencrypted**, so use it only on a trusted network. The server logs a warning at startup. Use [`secure-standalone`](operations.md#secure-deployment) for encrypted connections.
+
+```yaml
+profile: standalone
+network:
+  http: 0.0.0.0:8086
+  postgres: 0.0.0.0:8087
+  raft: 127.0.0.1:8088
+  admin: 0.0.0.0:8089
+  advertise_address: 127.0.0.1
+security:
+  password_access:
+    allowed_cidrs:
+      - 192.168.1.0/24
+  accounts:
+    - id: operator
+      role: admin
+      token_hash: <operator-hex>
+```
+
+Run `monsterdb token` for each account. Use the printed token as the password and store only its hash. You can also [choose a password](#passwords-of-your-own). Then connect with the account ID as the username, for example `psql -h 192.168.1.7 -p 8087 -U operator -d lab`. See the [roles](operations.md#roles-and-login) and the [complete example](../examples/standalone-password.yaml).
+
+- HTTP, GraphQL and the console accept the accounts as described under [roles and login](operations.md#roles-and-login). A WebSocket client must send the `Authorization` header with the upgrade request.
+- Both anonymous grants can stay enabled. Requests without credentials keep that access. In PostgreSQL, account names ask for a password and the database name as the username stays a passwordless reader. Rejected credentials never fall back to anonymous access. The console shows **Sign in** to anonymous readers.
+- Connections from the server itself keep passwordless administrator access. This includes SSH tunnels. In PostgreSQL this applies to the database name as the username.
+- Backups, bulk imports, `/cluster/status` and membership changes remain available on loopback only, whatever the account.
+- The CIDR rules match those for passwordless reads. Clients that send credentials can use a host name instead of the IP address.
+
+## Passwords of your own
+
+`monsterdb password` asks for a password twice and prints a salted Argon2id hash. In scripts, send the password as one line on standard input. Use the hash as `token_hash` in any profile with accounts, on every node of the deployment.
+
+Passwords need at least 32 bytes unless you lower the limit:
+
+```yaml
+security:
+  min_password_length: 12
+  accounts:
+    - id: operator
+      role: admin
+      token_hash: $argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>
+```
+
+**Short passwords are easy to guess**, so prefer a long passphrase or a generated token. The setting applies to Argon2id hashes only. A SHA-256 digest always needs a secret of at least 32 bytes, because a short password could be recovered from it quickly.
+
+- Log in with the account ID and the password, over PostgreSQL or HTTP Basic. `Authorization: Bearer` accepts generated tokens only. In the console, fill in **Account**.
+- After five failed logins in a row, an account pauses new attempts for one second. Each further failure doubles the pause, up to 30 seconds. Clients whose password the server has already verified since its start are not affected.
+- If a known account sends a password that is too short, the server log says so. The client only sees `invalid credentials`.
 
 ## Editor validation
 

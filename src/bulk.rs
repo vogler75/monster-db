@@ -216,7 +216,10 @@ pub async fn inventory(
     headers: HeaderMap,
     Query(target): Query<Target>,
 ) -> Result<Json<Value>> {
-    if !auth::authenticate(&app.node.config, &headers)?.cluster_admin() {
+    if !auth::authenticate(&app.node.config, &headers)
+        .await?
+        .cluster_admin()
+    {
         return Err(Error::forbidden());
     }
     let state = app.node.read().await?;
@@ -231,7 +234,10 @@ pub async fn import(
     Query(target): Query<Target>,
     data: Bytes,
 ) -> Result<Json<Value>> {
-    if !auth::authenticate(&app.node.config, &headers)?.cluster_admin() {
+    if !auth::authenticate(&app.node.config, &headers)
+        .await?
+        .cluster_admin()
+    {
         return Err(Error::forbidden());
     }
     app.node.allow_write().map_err(Error::public_write_gate)?;
