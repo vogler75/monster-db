@@ -141,17 +141,19 @@ fn files(node: &Replica) -> Vec<String> {
     table.files().map(|b| b.meta.hash.clone()).collect()
 }
 /// Let the files of one node look two hours old. Reading them picks up the
-/// changed time, as the integrity check does.
+/// changed time, as the integrity check does. A checkpoint may still be deleting
+/// replaced files, so skip those. The loaded state protects its own files.
 fn age(node: &Replica) {
     let time = SystemTime::now() - Duration::from_secs(7200);
-    for item in std::fs::read_dir(node.config.data_dir.join("tables")).unwrap() {
+    let state = node.store.state.load_full();
+    for block in state.files() {
         let file = std::fs::File::options()
             .write(true)
-            .open(item.unwrap().path())
+            .open(&block.path)
             .unwrap();
         file.set_modified(time).unwrap();
     }
-    node.store.state.load().fingerprint().unwrap();
+    state.fingerprint().unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn replicas_merge_finished_days_independently() {
