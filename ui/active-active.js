@@ -279,6 +279,7 @@ export async function activeActive(root, stat, activityPanel, refresh) {
         [
           ["Last acknowledged local batch", number(p.acknowledged)],
           ["Older SQL rows skipped on replay", number(p.olderSqlRowsSkipped)],
+          ["Older measurement values skipped on replay", number(p.olderFieldsSkipped)],
           ["Oldest unsent batch", p.oldestQueuedAt || "None"],
           ["Sending · applying", bytes(p.sendBytesPerSecond) + "/s · " + bytes(p.applyBytesPerSecond) + "/s"],
           ["Queue drain", p.drainBytesPerSecond > 0 ? bytes(p.drainBytesPerSecond) + "/s" : "—"],
@@ -295,7 +296,7 @@ export async function activeActive(root, stat, activityPanel, refresh) {
                   (p.clockSkewMs > 0 ? "ahead" : "behind"),
           ],
           ["Newest commit ahead of this clock", number(Math.round(p.clockAheadMs)) + " ms"],
-          ["SQL commit timestamps kept", number(p.sqlHistoryEntries)],
+          ["Commit timestamps kept", number(p.sqlHistoryEntries)],
           ["Last transport error", p.lastError || "None"],
         ]
       )

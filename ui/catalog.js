@@ -149,6 +149,18 @@ function defineTable(db, source, reload) {
     ],
     source?.kind || "RELATIONAL"
   )
+  const conflicts = select(
+    [
+      ["LATEST", "Newest value wins"],
+      ["REVIEW", "Show NULL until reviewed"],
+    ],
+    "LATEST"
+  )
+  const rule = field(
+    "Different values for one measurement",
+    conflicts,
+    "Cannot be changed later. With a review, tables with required fields accept writes only on the catalog owner."
+  )
   const columns = div("column-list")
   let rows = []
   function remove(wrapper) {
@@ -165,6 +177,7 @@ function defineTable(db, source, reload) {
   function setup() {
     rows = []
     columns.replaceChildren()
+    rule.hidden = kind.value !== "TIME_SERIES"
     const preset = adding
       ? [{}]
       : kind.value === "RELATIONAL"
@@ -190,8 +203,9 @@ function defineTable(db, source, reload) {
           ),
       state.status.activeActive &&
         note(
-          "Ordinary tables accept writes on both nodes. Time series do too when their measurement fields are nullable."
+          "Ordinary tables and time series accept writes on both nodes. The newest row or measurement value wins."
         ),
+      !adding && state.status.activeActive && rule,
       columns,
       !adding && button("Add column", () => add(), "add"),
     ],
@@ -209,6 +223,7 @@ function defineTable(db, source, reload) {
               kind: kind.value,
               columns: fields.map((r) => r.column),
               primaryKey: fields.filter((r) => r.primary).map((r) => r.column.name),
+              ...(!rule.hidden && state.status.activeActive && { conflicts: conflicts.value }),
             }
         const receipt = await change(adding ? "ExtendTable" : "NewTable", body)
         current = adding ? source.id : receipt.resourceId
@@ -513,7 +528,9 @@ async function inspect(target, db, summary, views, tables, reload) {
         summary.sharedWrites
           ? summary.mergePolicy === "LAST_WRITE_WINS"
             ? "Both nodes accept SQL writes. The newest whole row or delete wins per primary key."
-            : "Both nodes accept timestamped observations. Disputed fields return NULL until resolved."
+            : summary.mergePolicy === "NEWEST_FIELD_WINS"
+              ? "Both nodes accept timestamped observations. The newest value wins per field."
+              : "Both nodes accept timestamped observations. Disputed fields return NULL until resolved."
           : "Write on node " + state.status.activeActive.catalogOwnerId + ". " + summary.ownerOnlyReason
       ),
     t.kind === "TIME_SERIES" && rowsOverTime(t, files.show),

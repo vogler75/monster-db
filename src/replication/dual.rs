@@ -723,6 +723,7 @@ impl Replica {
         result["verifiedDigest"] = json!(h.verified.as_ref().map(|p| &p.digest));
         result["sentBytes"] = json!(h.sent.to_string());
         result["olderSqlRowsSkipped"] = json!(j.sql.skipped.to_string());
+        result["olderFieldsSkipped"] = json!(j.sql.skipped_fields.to_string());
         result["receivedBytes"] = json!(h.received.to_string());
         result["sendBytesPerSecond"] = json!(h.rate);
         result["applyBytesPerSecond"] = json!(h.apply_rate);

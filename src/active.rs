@@ -37,10 +37,11 @@ impl Policy {
 }
 
 /// One rule for SQL, ingestion, WAL replay, backup restoration and the UI.
-/// A disputed measurement projects to NULL. Relational rows are replaced
-/// atomically by primary key, so their columns may have any nullability.
+/// A measurement under review projects to NULL. Everything else is replaced by
+/// the newest value or row, so those columns may have any nullability.
 pub fn owner_only_reason(s: &crate::schema::Schema) -> Option<&'static str> {
     if s.series
+        && !s.latest()
         && s.indices(crate::schema::Role::Field)
             .any(|i| !s.columns[i].nullable)
     {
@@ -267,13 +268,20 @@ impl Journal {
         for cell in self.fields.keys() {
             let t = state.table(&cell.database, &cell.table)?;
             eligible(&t.schema)?;
-            if t.schema
-                .columns
-                .get(cell.column)
-                .is_none_or(|c| c.role != crate::schema::Role::Field)
+            if t.schema.latest()
+                || t.schema
+                    .columns
+                    .get(cell.column)
+                    .is_none_or(|c| c.role != crate::schema::Role::Field)
                 || !t.exists(&cell.key)
             {
                 return Err(Error::invalid("orphaned active-active field metadata"));
+            }
+        }
+        for (database, table, key) in self.sql.mixed() {
+            let t = state.table(database, table)?;
+            if !t.schema.latest() || !t.exists(key) {
+                return Err(Error::invalid("orphaned active-active field history"));
             }
         }
         Ok(())
@@ -310,7 +318,8 @@ impl Journal {
                 Change::Resolve(r)
                     if cmd.changes.len() == 1
                         && r.cell.database == cmd.db
-                        && accepts(&r.cell.table)? => {}
+                        && accepts(&r.cell.table)?
+                        && !state.table(&cmd.db, &r.cell.table)?.schema.latest() => {}
                 Change::Configure { .. } | Change::Reject(_) if cmd.changes.len() == 1 => (),
                 _ => {
                     return Err(Error::unsupported(
@@ -336,6 +345,7 @@ impl State {
             rmp_serde::to_vec(&(&j.seed, &j.heads, &j.fields, &j.decisions, &self.settings))
                 .map_err(Error::internal)?,
         );
+        hash.update(rmp_serde::to_vec(&j.sql.order(&j.heads)).map_err(Error::internal)?);
         for db in self.databases.values() {
             hash.update(
                 rmp_serde::to_vec(&(&db.name, db.revision, &db.views)).map_err(Error::internal)?,
@@ -424,13 +434,16 @@ impl State {
                 .databases
                 .get_mut(&cmd.db)
                 .ok_or_else(Error::conflict)?;
+            let other = j.head(3 - frame.writer).clock;
+            let mut incoming = rows::Incoming::new(&frame, other, local);
             for change in &cmd.changes {
                 let Change::Observe(obs) = change else {
                     return Err(Error::invalid("mixed observation batch"));
                 };
                 let table = db.tables.get_mut(&obs.table).ok_or_else(Error::conflict)?;
-                done.affected += j.merge(&cmd.db, table, obs, local, self.index)?;
+                done.affected += j.merge(&cmd.db, table, obs, &mut incoming, self.index)?;
             }
+            j.meta.sql.observed(self.index, incoming);
             self.pending_bytes = self.pending_bytes.saturating_add(size as u64);
             done
         } else {

@@ -2,14 +2,14 @@
 
 [Compare replication modes](replication-modes.md) · [What “Writer + catalog” means](replication-modes.md#the-catalog-owner) · [Active/passive switch](redundancy.md#switch-and-recover)
 
-Use this mode when two sites need to change ordinary SQL rows and record samples during a network outage. Both nodes read and write their own durable data. Each reader can see stale data from its partner. On reconnect the writers exchange missing changes. Ordinary tables keep the newest row or delete per primary key. Measurements merge by field and retain disputed values for review.
+Use this mode when two sites need to change ordinary SQL rows and record samples during a network outage. Both nodes read and write their own durable data. Each reader can see stale data from its partner. On reconnect the writers exchange missing changes. Ordinary tables keep the newest row or delete per primary key. Measurements merge by field and keep the newest value. A table can instead ask for a [review of different values](#choose-how-conflicts-are-handled).
 
 | Operation | Catalog owner | Other writer |
 | --- | --- | --- |
 | Read local data, including joins | Yes | Yes |
-| Line Protocol or autocommit SQL INSERT on a time series with nullable fields | Yes | Yes |
+| Line Protocol or autocommit SQL INSERT on a time series | Yes | Yes |
 | INSERT, UPDATE, DELETE and transactions on ordinary SQL tables | Yes | Yes |
-| Write a time series with required measurement fields | Yes | Read only |
+| Write a time series with `CONFLICTS REVIEW` and required measurement fields | Yes | Read only |
 | Create a database or table | While connected | No |
 | Resolve a field conflict | At a verified common state | No |
 | Pause local delivery | Cluster administrator | Cluster administrator |
@@ -40,9 +40,33 @@ The replicated schema determines write access in **every database**. Existing ta
 
 | Schema | Write access |
 | --- | --- |
-| Native time series with all measurement fields nullable | Both nodes, including when disconnected. Time and tags can be required. |
-| Time series with a required measurement field | Catalog owner only. A disputed field would otherwise violate the required value. |
+| Time series | Both nodes, including when disconnected. Any column can be required. |
+| Time series with `CONFLICTS REVIEW`, all measurement fields nullable | Both nodes, including when disconnected. Time and tags can be required. |
+| Time series with `CONFLICTS REVIEW` and a required measurement field | Catalog owner only. A disputed field reads as `NULL`, which the column does not allow. |
 | Ordinary SQL table | Both nodes, including when disconnected. The primary key defines the merge unit. |
+
+## Choose how conflicts are handled
+
+Two writers can record different values for the same field at the same time and tags. Each time-series table has one rule for this case, chosen when it is created.
+
+| Rule | Result | Use it when |
+| --- | --- | --- |
+| `CONFLICTS LATEST`, the default | The value that was committed last wins. The older one is replaced. | Queries and charts should always show a value, and collectors correct readings by sending them again. |
+| `CONFLICTS REVIEW` | The field reads as `NULL` until an administrator picks one of the recorded values. | A disagreement must be noticed and decided by a person. |
+
+```sql
+CREATE TIMESERIES TABLE billing (
+  time TIMESTAMPTZ NOT NULL,
+  meter TEXT NOT NULL,
+  energy DOUBLE PRECISION
+) TIME time TAGS(meter) CONFLICTS REVIEW
+```
+
+With `LATEST`, the order comes from the servers and never from the sample time. It uses the same commit timestamps as ordinary SQL, so [keep both clocks synchronized](#clock-differences). On an exact tie node 2 wins. The rule applies to each field separately. If one site sends only `watts` and the other only `volts`, both survive. An explicit SQL `NULL` is a value like any other.
+
+The rule cannot be changed later. In the dashboard choose it in **Create table**. In GraphQL set `conflicts` in `createTable` and read it from `Table.conflicts`. Outside active-active mode it has no effect, but the table keeps it for a later [restore into a pair](#backup-and-recovery).
+
+**Tables from earlier builds** have no stored rule. In a running pair they keep the review. When a backup is restored into a new pair they get `LATEST`, except for tables that contain disputes, decisions or explicit `NULL` values. Those keep `REVIEW`. Upgrade both writers together, because a writer refuses to exchange data with an earlier build.
 
 Use the database picker under **Active-active** to review disputed fields in a particular database. Measurements with identical names, tags and times in different databases remain independent.
 
@@ -97,11 +121,13 @@ A pair can continue without steps 3 and 4. Until real time reaches the last comm
 
 ### Timestamp history
 
-Each writer keeps the timestamp of recent SQL commits until both writers have moved past it. A connected writer without its own changes sends an empty batch after 256 such commits, at most once per second. During a disconnect this history grows with the number of commits. Check **SQL commit timestamps kept** on the dashboard or `sqlHistoryEntries` in the API.
+Each writer keeps the timestamp of recent commits until both writers have moved past it. This covers ordinary SQL and time series with `CONFLICTS LATEST`. A connected writer without its own changes sends an empty batch after 256 such commits, at most once per second.
+
+During a disconnect this history grows with the number of commits. It is held in memory. A point whose fields arrive in separate commits needs an entry of its own. To keep the history small during long outages, send larger batches and put all fields of a point in the same batch. Check **Commit timestamps kept** on the dashboard or `sqlHistoryEntries` in the API.
 
 ## Try a split
 
-In the first dashboard's SQL editor, run the following statement once. Or use `psql -h 127.0.0.1 -p 24581 -U lab -d lab`. Wait for the new table on both writers.
+In the first dashboard's SQL editor, run the following statements once, one at a time. Or use `psql -h 127.0.0.1 -p 24581 -U lab -d lab`. Wait for the new tables on both writers.
 
 ```sql
 CREATE TIMESERIES TABLE power (
@@ -110,7 +136,12 @@ CREATE TIMESERIES TABLE power (
   occurrence TEXT,
   watts DOUBLE PRECISION,
   volts DOUBLE PRECISION
-) TIME time TAGS(meter, occurrence)
+) TIME time TAGS(meter, occurrence);
+CREATE TIMESERIES TABLE power_review (
+  time TIMESTAMPTZ NOT NULL,
+  meter TEXT NOT NULL,
+  watts DOUBLE PRECISION
+) TIME time TAGS(meter) CONFLICTS REVIEW;
 ```
 
 On writer 1, open **Active-active** and choose **Pause delivery**. Wait until writer 2 shows the partner disconnected. This stops both directions of data exchange while leaving clients connected. The pause persists across process restarts. On Windows call `curl.exe` if PowerShell maps `curl` to a cmdlet.
@@ -120,29 +151,34 @@ curl -i -H "Idempotency-Key: west-1" --data-binary "power,meter=M7 watts=20.0 17
 curl -i -H "Idempotency-Key: east-1" --data-binary "power,meter=M7 volts=230.0 1735689600" "http://127.0.0.1:24590/write?db=lab&precision=s"
 curl -i -H "Idempotency-Key: west-2" --data-binary "power,meter=M7 watts=16.0 1735689660" "http://127.0.0.1:24580/write?db=lab&precision=s"
 curl -i -H "Idempotency-Key: east-2" --data-binary "power,meter=M7 watts=18.0 1735689660" "http://127.0.0.1:24590/write?db=lab&precision=s"
+curl -i -H "Idempotency-Key: west-3" --data-binary "power_review,meter=M7 watts=16.0 1735689660" "http://127.0.0.1:24580/write?db=lab&precision=s"
+curl -i -H "Idempotency-Key: east-3" --data-binary "power_review,meter=M7 watts=18.0 1735689660" "http://127.0.0.1:24590/write?db=lab&precision=s"
 ```
 
-Read each local table, then choose **Resume delivery** on the node you paused. Wait for both queues to drain and both dashboards to show matching data. Repeat the two queries on either node.
+Read each local table, then choose **Resume delivery** on the node you paused. Wait for both queues to drain and both dashboards to show matching data. Then run these queries on either node.
 
 ```sql
 SELECT time, meter, watts, volts FROM power ORDER BY time;
+SELECT time, meter, watts FROM power_review;
 SELECT table_name, field_name, candidates FROM monsterdb.measurement_conflicts ORDER BY time;
 ```
 
-| UTC | Meter | Watts | Volts | Explanation |
+| Table | UTC | Watts | Volts | Explanation |
 | --- | --- | --- | --- | --- |
-| 2025-01-01 00:00 | M7 | 20 | 230 | Both writers supplied different fields on the same point. |
-| 2025-01-01 00:01 | M7 | NULL | NULL | The two watts values are disputed. Neither side supplied volts here. |
+| `power` | 2025-01-01 00:00 | 20 | 230 | Both writers supplied different fields on the same point. |
+| `power` | 2025-01-01 00:01 | 18 | NULL | Writer 2 stored its value last. Neither side supplied volts here. |
+| `power_review` | 2025-01-01 00:01 | NULL | | The two values are disputed. |
 
-On the catalog owner's dashboard choose **Review** and select 16 or 18. The choice, actor, alternatives and revision remain in the correction history. Retry the original HTTP commands. The chosen value still stands.
+On the catalog owner's dashboard choose **Review** and select 16 or 18 for `power_review`. The choice, actor, alternatives and revision remain in the correction history. Retry the original HTTP commands. The chosen value still stands.
 
 ## Write and query contract
 
 - Create the time-series table on the catalog owner before ingesting. Use explicit sample timestamps. Time in nanoseconds plus all supplied tags identifies a point within its table. Omit missing optional tags. Supply a stable tag such as `occurrence` to preserve multiple independent readings at the same instant.
-- Identical values count once. Missing fields do nothing. An explicit SQL NULL is an observation distinct from JSON null and absence. JSON preserves text and JSONB uses its normalized representation. Stored generated columns are recomputed. Conflicting assignments within one incoming batch reject the whole batch.
-- Different observations for one field produce a disputed field even if both arrive at the same writer. Undisputed fields remain queryable. SQL and InfluxQL aggregates ignore the disputed NULL. Inspect the system view to distinguish missing and disputed samples. Resolution chooses an existing alternative and creates a higher revision. Replayed observations cannot overwrite it.
+- Missing fields do nothing. An explicit SQL NULL is an observation distinct from JSON null and absence. JSON preserves text and JSONB uses its normalized representation. Stored generated columns are recomputed.
+- With `CONFLICTS LATEST`, the last committed value of a field replaces the previous one, no matter which writer received it. Within one batch the last assignment wins. Sending an old reading again without its original `Idempotency-Key` makes it the newest value.
+- With `CONFLICTS REVIEW`, identical values count once. Conflicting assignments within one batch reject the whole batch. Different observations for one field produce a disputed field even if both arrive at the same writer. Undisputed fields remain queryable. SQL and InfluxQL aggregates ignore the disputed NULL. Inspect the system view to distinguish missing and disputed samples. Resolution chooses an existing alternative and creates a higher revision. Replayed observations cannot overwrite it.
 - Keep each ordinary transaction on one connection. Either node can originate it. The receiver applies the decided changes without rerunning SQL predicates. Shared time-series inserts use autocommit. Each node serves its own sessions.
-- Keep schemas stable. Automatic table and column creation during ingest, schema alteration, table drops, new bulk imports and shared measurement updates or deletes are disabled. Prepare historical data before provisioning. Existing bulk time seals stay in force. Plan a coordinated re-provisioning for ownership or policy changes.
+- Keep schemas stable. Automatic table and column creation during ingest, schema alteration, table drops, new bulk imports and measurement updates or deletes are disabled. Prepare historical data before provisioning. Existing bulk time seals stay in force. Plan a coordinated re-provisioning for ownership or policy changes.
 
 ### Acknowledgments and retries
 
@@ -191,8 +227,8 @@ The survivor keeps accepting eligible writes until its queue or disk reserve is 
 
 With `require_two_copies: true` the survivor rejects writes before committing once the peer is declared lost. Catalog changes stay unavailable until the new pair is connected.
 
-Unless a writer was declared lost, only export from an active-active deployment with both nodes connected, queues drained and a verified common state. Pause producers for a final migration backup. Restoring to a fresh active-active deployment preserves conflict and decision metadata. Each restored table gets its write policy from its schema. It starts fresh sequence and retry spaces. Resolve all disputes before moving to a single history. Keep any application-level revision rules when leaving active-active mode.
+Unless a writer was declared lost, only export from an active-active deployment with both nodes connected, queues drained and a verified common state. Pause producers for a final migration backup. Restoring to a fresh active-active deployment preserves conflict and decision metadata. Each restored table keeps its conflict rule. Tables from earlier builds [get one](#choose-how-conflicts-are-handled). It starts fresh sequence and retry spaces. Resolve all disputes before moving to a single history. Keep any application-level revision rules when leaving active-active mode.
 
 This implementation supports two full replicas. Automated divergent range repair, online writer replacement, automatic catalog owner failover and sharding are outside this mode. Test separate failure domains before deploying to independent hosts.
 
-See the [design and acceptance tests](../plans/active-active.md) for the disposable lab and the SCADA trial.
+See the [design and acceptance tests](../plans/active-active.md) for the disposable lab and the SCADA trial, and the [plan for measurement conflicts](../plans/measurement-conflicts.md) for the reasoning behind both rules.

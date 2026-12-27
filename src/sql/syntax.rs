@@ -2,6 +2,7 @@
 //! measurement statements are recognized on tokens, never on string contents.
 use crate::{
     error::{Error, Result},
+    schema::Conflicts,
     value::Kind,
 };
 use sqlparser::{
@@ -17,6 +18,7 @@ use sqlparser::{
 pub struct Series {
     pub time: String,
     pub tags: Vec<String>,
+    pub conflicts: Option<Conflicts>,
 }
 /// A column with an optional table name.
 #[derive(Debug, Clone)]
@@ -237,11 +239,27 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             } else {
                 vec![]
             };
+            let conflicts = if !t.accept("CONFLICTS") {
+                None
+            } else if t.accept("LATEST") {
+                Some(Conflicts::Latest)
+            } else if t.accept("REVIEW") {
+                Some(Conflicts::Review)
+            } else {
+                return Err(Error::syntax("expected CONFLICTS LATEST or REVIEW"));
+            };
             t.end()?;
             let Statement::CreateTable(create) = standard(&def)? else {
                 return Err(Error::syntax("expected CREATE TABLE"));
             };
-            return Ok(Sql::Series(Box::new(create), Series { time, tags }));
+            return Ok(Sql::Series(
+                Box::new(create),
+                Series {
+                    time,
+                    tags,
+                    conflicts,
+                },
+            ));
         }
     } else if t.accept("DROP") && t.measurement()? {
         let name = t.id()?;

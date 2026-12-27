@@ -1,7 +1,9 @@
 //! Observations are sets of supplied typed cells, never replacement rows.
+//! By default the newest value of a cell wins, see `SqlHistory`. The rest of
+//! this comment describes tables with `Conflicts::Review`.
 //! A regular row stores its uncontested non-NULL values. Only explicit NULL,
 //! disputed cells and correction floors need extra durable metadata.
-use super::{Journal, encode};
+use super::{Journal, encode, rows::Incoming};
 use crate::{
     engine::{Change, MAX_COMMAND, Mutation},
     error::{Error, Result},
@@ -145,7 +147,7 @@ pub fn observations(s: &Schema, batch: Vec<Vec<(usize, Value)>>) -> Result<Chang
                 ));
             }
             if c.role == Role::Field {
-                if fields.contains(&i) && row[i] != value {
+                if !s.latest() && fields.contains(&i) && row[i] != value {
                     return Err(Error::invalid(
                         "conflicting field assignments within one observation",
                     ));
@@ -168,7 +170,9 @@ pub fn observations(s: &Schema, batch: Vec<Vec<(usize, Value)>>) -> Result<Chang
         if let Some(old) = points.get_mut(&key) {
             for i in fields {
                 if old.fields.contains(&i) {
-                    if old.row[i] != row[i] {
+                    if s.latest() {
+                        old.row[i] = std::mem::take(&mut row[i]);
+                    } else if old.row[i] != row[i] {
                         return Err(Error::invalid(
                             "conflicting assignments to one field in one batch",
                         ));
@@ -210,7 +214,7 @@ impl Journal {
         database: &str,
         t: &mut Table,
         obs: &Observations,
-        local: bool,
+        incoming: &mut Incoming,
         index: u64,
     ) -> Result<u64> {
         let s = &t.schema;
@@ -228,7 +232,7 @@ impl Journal {
             days: Default::default(),
         };
         for chunk in obs.points.chunks(batch) {
-            self.merge_chunk(t, chunk, local, index, &mut range)?;
+            self.merge_chunk(t, chunk, incoming, index, &mut range)?;
         }
         for day in range.days {
             self.meta
@@ -242,7 +246,7 @@ impl Journal {
         &mut self,
         t: &mut Table,
         points: &[Point],
-        local: bool,
+        incoming: &mut Incoming,
         index: u64,
         range: &mut MergeRange<'_>,
     ) -> Result<()> {
@@ -270,6 +274,13 @@ impl Journal {
             existing.insert(key.clone(), row);
             Ok(())
         })?;
+        if s.latest() {
+            for point in points {
+                self.keep_newest(t, &s, point, &mut existing, incoming, index, range.database)?;
+            }
+            return Ok(());
+        }
+        let local = incoming.local;
         for point in points {
             let key = s.key(&point.row)?;
             let previous = existing.remove(&key);
@@ -339,6 +350,47 @@ impl Journal {
             s.complete(&mut row)?;
             t.put_observation(&key, row.into(), index, &point.fields);
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keep_newest(
+        &mut self,
+        t: &mut Table,
+        s: &Schema,
+        point: &Point,
+        existing: &mut BTreeMap<Key, Row>,
+        incoming: &mut Incoming,
+        index: u64,
+        database: &str,
+    ) -> Result<()> {
+        if point.fields.iter().any(|&i| {
+            s.columns
+                .get(i)
+                .is_none_or(|c| c.role != Role::Field || c.generated.is_some())
+        }) || !point.fields.is_sorted()
+        {
+            return Err(Error::invalid("invalid observation field mask"));
+        }
+        let key = s.key(&point.row)?;
+        let previous = existing.remove(&key);
+        let winners = self.meta.sql.observe(
+            s,
+            (database.to_owned(), s.name.clone(), key.clone()),
+            previous.as_deref().map(|row| (t.version(&key), row)),
+            &point.fields,
+            &point.row,
+            incoming,
+        )?;
+        if winners.is_empty() {
+            return Ok(());
+        }
+        let mut row = previous.unwrap_or_else(|| point.row.clone());
+        for &i in &winners {
+            row[i] = point.row[i].clone();
+        }
+        s.complete(&mut row)?;
+        t.put_observation(&key, row.into(), index, &winners);
         Ok(())
     }
 

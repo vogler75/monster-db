@@ -11,6 +11,7 @@ use crate::{
         log::{Disk, FORMAT, decode, encode},
         machine::Manifest,
     },
+    schema::Conflicts,
     server::App,
     sql::session::Backend,
     storage, value,
@@ -195,6 +196,27 @@ pub fn verify(archive: &Path) -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// A new pair keeps the newest measurement value unless a table asks for a
+/// review or still has disputes or decisions from its previous deployment.
+pub(crate) fn choose_conflicts(image: &mut crate::engine::Image) {
+    let reviewed = image
+        .dual
+        .as_ref()
+        .map(|d| d.reviewed())
+        .unwrap_or_default();
+    for db in &mut image.databases {
+        for t in &mut db.tables {
+            if t.schema.series && t.schema.conflicts.is_none() {
+                let keep = reviewed.contains(&(db.name.clone(), t.schema.name.clone()));
+                std::sync::Arc::make_mut(&mut t.schema).conflicts = Some(if keep {
+                    Conflicts::Review
+                } else {
+                    Conflicts::Latest
+                });
+            }
+        }
+    }
+}
 pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
     config.validate()?;
     ensure!(
@@ -236,6 +258,7 @@ pub fn restore(config: Config, archive: &Path) -> anyhow::Result<()> {
             // The archive image includes every catalog ID, seal and segment digest.
             // Both restored writers start at the same origin-independent cut.
             let seed = storage::hex(&encode(&image)?[..32]);
+            choose_conflicts(&mut image);
             let mut j = if let Some(previous) = image.dual.take() {
                 previous.seed(policy.clone(), seed)?
             } else {

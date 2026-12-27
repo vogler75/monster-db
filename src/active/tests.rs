@@ -2,12 +2,15 @@ use super::*;
 use crate::{
     engine::{REQUEST_RETENTION, Token},
     ingest,
-    schema::{Column, Role, Schema},
+    schema::{Column, Conflicts, Role, Schema},
     value::{Kind, Value},
 };
 
 fn pair() -> (State, State) {
-    let schema = Schema::new(
+    pair_with(Some(Conflicts::Review))
+}
+fn pair_with(conflicts: Option<Conflicts>) -> (State, State) {
+    let mut schema = Schema::new(
         "sensor",
         true,
         vec![
@@ -22,6 +25,7 @@ fn pair() -> (State, State) {
         vec![],
     )
     .unwrap();
+    schema.conflicts = conflicts;
     let mut state = State::initial("plant");
     state
         .apply(
@@ -596,4 +600,239 @@ fn verification_reuses_only_unchanged_hours_and_preserves_a_racing_late_write() 
     row[4] = Value::Int(90);
     t.put(&k, Some(row.into()), a.index);
     assert_ne!(a.active_digest().unwrap(), digest);
+}
+
+fn point(s: &State, time: i64) -> Option<Vec<Value>> {
+    let t = s.table("plant", "sensor").unwrap();
+    let k = t
+        .schema
+        .key(&[Value::Time(time), Value::Text("x".into())])
+        .unwrap();
+    t.get(&k).unwrap()
+}
+fn observe(s: &State, nanos: i64, points: &[(i64, Vec<(usize, Value)>)]) -> Command {
+    let schema = &s.table("plant", "sensor").unwrap().schema;
+    let batch = points
+        .iter()
+        .map(|(time, fields)| {
+            let mut row = vec![(0, Value::Time(*time)), (1, Value::Text("x".into()))];
+            row.extend(fields.iter().cloned());
+            row
+        })
+        .collect();
+    let mut cmd = Command::new("plant", s.index, vec![observations(schema, batch).unwrap()]);
+    cmd.issued = nanos;
+    cmd
+}
+
+#[test]
+fn newest_measurement_wins_and_fields_complement_each_other() {
+    for reverse in [false, true] {
+        let (mut a, mut b) = pair_with(Some(Conflicts::Latest));
+        let early = observe(
+            &a,
+            100,
+            &[(1, vec![(3, Value::Float(16.)), (4, Value::Int(5))])],
+        );
+        let late = observe(&b, 200, &[(1, vec![(3, Value::Float(18.))])]);
+        publish(&mut a, early).unwrap();
+        publish(&mut b, late).unwrap();
+        if reverse {
+            exchange(&mut b, &mut a);
+            exchange(&mut a, &mut b);
+        } else {
+            exchange(&mut a, &mut b);
+            exchange(&mut b, &mut a);
+        }
+        for s in [&a, &b] {
+            assert_eq!(read(s)[3..5], [Value::Float(18.), Value::Int(5)]);
+            assert_eq!((j(s).conflicts, j(s).fields.len()), (0, 0));
+        }
+        assert_eq!(j(&b).sql.skipped_fields, 1);
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+        // A correction from the same or the other node replaces the value,
+        // also with a clock that runs behind.
+        put(&mut a, "sensor,tag=x value=19.0 1");
+        put(&mut a, "sensor,tag=x value=20.0 1");
+        exchange(&mut a, &mut b);
+        assert_eq!(read(&b)[3..5], [Value::Float(20.), Value::Int(5)]);
+        // Within one batch the last value wins.
+        put(&mut b, "sensor,tag=x value=1.0 1\nsensor,tag=x value=2.0 1");
+        exchange(&mut b, &mut a);
+        assert_eq!(read(&a)[3], Value::Float(2.));
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+        // An unrelated later update does not renew the age of a value.
+        let old = observe(&b, 1000, &[(1, vec![(3, Value::Float(3.))])]);
+        publish(&mut b, old).unwrap();
+        let other = observe(&a, 2000, &[(1, vec![(4, Value::Int(6))])]);
+        publish(&mut a, other).unwrap();
+        exchange(&mut b, &mut a);
+        exchange(&mut a, &mut b);
+        for s in [&a, &b] {
+            assert_eq!(read(s)[3..5], [Value::Float(3.), Value::Int(6)]);
+        }
+        assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    }
+}
+
+#[test]
+fn newest_measurements_match_a_full_history_oracle() {
+    // The oracle keeps the stamp of every field forever.
+    let (mut a, mut b) = pair_with(Some(Conflicts::Latest));
+    let mut expected = std::collections::BTreeMap::new();
+    let mut rnd = 98765u64;
+    let mut rand = || {
+        rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rnd >> 32
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut mixed = 0;
+    for i in 1..=1500 {
+        let s = if rand() % 2 == 0 { &mut a } else { &mut b };
+        let points = (0..3)
+            .map(|p| {
+                let mut fields = vec![];
+                for column in [3, 4] {
+                    let value = match rand() % 7 {
+                        0 | 1 => continue,
+                        2 => Value::Null,
+                        _ if column == 3 => Value::Float(i as f64),
+                        _ => Value::Int(i),
+                    };
+                    fields.push((column, value));
+                }
+                if fields.is_empty() {
+                    fields.push((3, Value::Float(i as f64)));
+                }
+                ((rand() % 7) as i64 + 7 * p, fields)
+            })
+            .collect::<Vec<_>>();
+        let cmd = observe(s, (rand() % 40) as i64 + 10 + i / 3, &points);
+        publish(s, cmd).unwrap();
+        let stamp = (j(s).local().clock, j(s).policy.writer);
+        for (time, fields) in points {
+            for (column, value) in fields {
+                if expected
+                    .get(&(time, column))
+                    .is_none_or(|(old, _)| *old < stamp)
+                {
+                    expected.insert((time, column), (stamp, value));
+                }
+            }
+        }
+        match rand() % 13 {
+            0 | 1 => exchange(&mut a, &mut b),
+            2 => exchange(&mut b, &mut a),
+            _ => {}
+        }
+        for s in [&a, &b] {
+            j(s).validate_catalog(s).unwrap();
+        }
+        mixed += j(&a).sql.mixed().count();
+        if i % 90 == 0 {
+            let (_, image) = b.checkpoint(dir.path(), true).unwrap();
+            b = image.load(dir.path()).unwrap();
+        }
+        if i % 25 == 0 {
+            // A checkpointed queue is delivered one pack at a time.
+            while j(&a).queued() + j(&b).queued() != 0 {
+                exchange(&mut a, &mut b);
+                exchange(&mut b, &mut a);
+            }
+            assert_eq!(j(&a).heads, j(&b).heads);
+            assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+            for (&(time, column), (_, value)) in &expected {
+                for s in [&a, &b] {
+                    assert_eq!(&point(s, time).unwrap()[column], value, "{time} {column}");
+                }
+            }
+        }
+    }
+    assert!(mixed > 1000 && j(&a).sql.skipped_fields > 50);
+    // Both histories drain once each writer has seen the other.
+    for _ in 0..2 {
+        let tick = Action::tick("plant", u64::MAX).unwrap();
+        let index = a.index + 1;
+        a.apply(&tick, index).unwrap();
+        exchange(&mut a, &mut b);
+        let index = b.index + 1;
+        b.apply(&tick, index).unwrap();
+        exchange(&mut b, &mut a);
+    }
+    assert_eq!((j(&a).sql.len(), j(&b).sql.len()), (0, 0));
+}
+
+#[test]
+fn tables_choose_their_rule_at_creation_and_keep_it_on_replay() {
+    let (mut a, mut b) = pair_with(None);
+    // A table of an older build keeps the review in an existing pair.
+    assert!(!a.table("plant", "sensor").unwrap().schema.latest());
+    put(&mut a, "sensor,tag=x value=1.0 1");
+    put(&mut b, "sensor,tag=x value=2.0 1");
+    exchange(&mut a, &mut b);
+    exchange(&mut b, &mut a);
+    assert_eq!((j(&a).conflicts, j(&b).conflicts), (1, 1));
+    let schema = |name: &str, conflicts| {
+        let mut s = Schema::new(
+            name,
+            true,
+            vec![
+                Column::new("time", Kind::Time, Role::Time),
+                Column::new("value", Kind::I64, Role::Field).required(),
+                Column::new("other", Kind::I64, Role::Field),
+            ],
+            vec![],
+        )
+        .unwrap();
+        s.conflicts = conflicts;
+        s
+    };
+    for (name, conflicts) in [("latest", None), ("review", Some(Conflicts::Review))] {
+        let cmd = crate::sql::ddl::create(&a, "plant", schema(name, conflicts)).unwrap();
+        publish(&mut a, cmd).unwrap();
+        exchange(&mut a, &mut b);
+    }
+    // Both writers accept required fields when the newest value wins.
+    let s = &b.table("plant", "latest").unwrap().schema;
+    assert_eq!(s.conflicts, Some(Conflicts::Latest));
+    let missing = proposal(&b, "latest other=1i 5");
+    assert_eq!(publish(&mut b, missing).unwrap_err().code, "23502");
+    put(&mut b, "latest value=1i 5");
+    exchange(&mut b, &mut a);
+    put(&mut a, "latest other=3i 5");
+    put(&mut b, "latest value=2i 5");
+    exchange(&mut a, &mut b);
+    exchange(&mut b, &mut a);
+    for s in [&a, &b] {
+        let t = s.table("plant", "latest").unwrap();
+        let key = t.schema.key(&[Value::Time(5)]).unwrap();
+        assert_eq!(
+            t.get(&key).unwrap().unwrap()[1..],
+            [Value::Int(2), Value::Int(3)]
+        );
+    }
+    let review = proposal(&b, "review value=1i 5");
+    assert_eq!(publish(&mut b, review).unwrap_err().code, "25006");
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+}
+
+#[test]
+fn restore_gives_older_tables_a_rule_without_losing_disputes() {
+    for disputed in [false, true] {
+        let (mut a, mut b) = pair_with(None);
+        put(&mut a, "sensor,tag=x value=1.0 1");
+        if disputed {
+            put(&mut b, "sensor,tag=x value=2.0 1");
+        }
+        exchange(&mut a, &mut b);
+        exchange(&mut b, &mut a);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut image) = a.checkpoint(dir.path(), false).unwrap();
+        crate::backup::choose_conflicts(&mut image);
+        let restored = image.load(dir.path()).unwrap();
+        j(&restored).validate_catalog(&restored).unwrap();
+        assert_eq!(j(&restored).conflicts, disputed as u64);
+        let schema = &restored.table("plant", "sensor").unwrap().schema;
+        assert_eq!(schema.latest(), !disputed);
+    }
 }

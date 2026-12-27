@@ -6,6 +6,8 @@
 
 Both writers automatically accept ordinary SQL transactions and observations for native time-series tables with nullable measurement fields. Both serve queries against local copies. Only the catalog owner can create databases and tables, change settings, resolve measurement conflicts and write measurements with required fields. Each session stays on the endpoint where it started.
 
+**Changed since:** the newest value now wins for measurements by default, also with required fields. The review of disputed fields described here applies to tables created with `CONFLICTS REVIEW`. See [newest value wins for measurements](measurement-conflicts.md).
+
 Two endpoints accepting writes can mean several things.
 
 | Design | While connected | If the connection breaks |

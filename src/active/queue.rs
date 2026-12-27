@@ -33,6 +33,7 @@ fn schema() -> Schema {
         name: "active_outbox".into(),
         series: false,
         revision: 1,
+        conflicts: None,
         primary: vec![0],
         columns: vec![Column::new("batch", Kind::Text, Role::Attribute)],
     }
@@ -80,6 +81,15 @@ impl Snapshot {
             },
             queue: Queue::default(),
         })
+    }
+
+    /// Tables with explicit NULLs, disputes or decisions, by database.
+    pub(crate) fn reviewed(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.meta
+            .fields
+            .keys()
+            .map(|c| (c.database.clone(), c.table.clone()))
+            .collect()
     }
 
     pub(crate) fn resolved(&self) -> bool {

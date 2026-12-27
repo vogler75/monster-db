@@ -194,10 +194,10 @@ async function create(a) {
     await c.query("CREATE TABLE aa_assets(id INT PRIMARY KEY,label TEXT,details JSONB)")
     await c.query("CREATE TABLE aa_events(id INT PRIMARY KEY,asset INT)")
     await c.query(
-      "CREATE TIMESERIES TABLE aa_required(time TIMESTAMPTZ NOT NULL,tag TEXT,level BIGINT NOT NULL) TIME time TAGS(tag)"
+      "CREATE TIMESERIES TABLE aa_required(time TIMESTAMPTZ NOT NULL,tag TEXT,level BIGINT NOT NULL) TIME time TAGS(tag) CONFLICTS REVIEW"
     )
     await c.query(
-      "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION,pressure DOUBLE PRECISION,doc JSONB,raw JSON,amps INT GENERATED ALWAYS AS (JSON_VALUE(doc,'$.amps' RETURNING INTEGER NULL ON EMPTY ERROR ON ERROR)) STORED) TIME time TAGS(tag,kind,occurrence)"
+      "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION,pressure DOUBLE PRECISION,doc JSONB,raw JSON,amps INT GENERATED ALWAYS AS (JSON_VALUE(doc,'$.amps' RETURNING INTEGER NULL ON EMPTY ERROR ON ERROR)) STORED) TIME time TAGS(tag,kind,occurrence) CONFLICTS REVIEW"
     )
     await c.query(
       "CREATE TIMESERIES TABLE aa_quality(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,quality BIGINT) TIME time TAGS(tag)"
@@ -218,7 +218,7 @@ async function automaticTables(a, b) {
     const metadata = []
     do {
       const { tables } = await n.data(
-        "query Tables($id:ID!,$after:String){tables(databaseId:$id,first:100,after:$after){items{name kind sharedWrites ownerOnlyReason mergePolicy} pageInfo{endCursor hasNextPage}}}",
+        "query Tables($id:ID!,$after:String){tables(databaseId:$id,first:100,after:$after){items{name kind sharedWrites ownerOnlyReason mergePolicy conflicts} pageInfo{endCursor hasNextPage}}}",
         { id: "db-" + db, after }
       )
       metadata.push(...tables.items)
@@ -229,10 +229,22 @@ async function automaticTables(a, b) {
       assert.equal(t.sharedWrites, !t.ownerOnlyReason)
       assert.equal(
         t.mergePolicy,
-        t.kind === "RELATIONAL" ? "LAST_WRITE_WINS" : t.sharedWrites ? "FIELD_UNION" : "CATALOG_OWNER"
+        t.kind === "RELATIONAL"
+          ? "LAST_WRITE_WINS"
+          : !t.sharedWrites
+            ? "CATALOG_OWNER"
+            : t.conflicts === "LATEST"
+              ? "NEWEST_FIELD_WINS"
+              : "FIELD_UNION"
       )
     }
     assert.match(metadata.find((t) => t.name === "aa_required").ownerOnlyReason, /Required fields/)
+    for (const [name, rule] of [
+      ["aa_power", "REVIEW"],
+      ["aa_quality", "LATEST"],
+      ["aa_assets", null],
+    ])
+      assert.equal(metadata.find((t) => t.name === name).conflicts, rule)
     if (large) {
       const original = metadata.filter((t) => !t.name.startsWith("aa_"))
       assert.equal(original.length, n.lab.inventory.length)
@@ -266,7 +278,7 @@ async function databaseIsolation(a, b) {
   await connected(a, b)
   const x = await connect(a, "east")
   await x.query(
-    "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION) TIME time TAGS(tag,kind,occurrence)"
+    "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION) TIME time TAGS(tag,kind,occurrence) CONFLICTS REVIEW"
   )
   await connected(a, b)
   const y = await connect(b, "east")
@@ -309,6 +321,60 @@ async function databaseIsolation(a, b) {
   console.info(
     "PASS automatic enrollment of a later database, same-name table isolation and scoped correction"
   )
+}
+async function newestWins(a, b) {
+  const [x, y] = await Promise.all([connect(a), connect(b)])
+  const before = (await status(a)).conflictCount
+  // Required fields are writable on both nodes under the default rule.
+  await x.query(
+    "CREATE TIMESERIES TABLE aa_newest(time TIMESTAMPTZ NOT NULL,tag TEXT,level BIGINT NOT NULL,note TEXT) TIME time TAGS(tag)"
+  )
+  await assert.rejects(
+    x.query("CREATE TIMESERIES TABLE aa_bad(time TIMESTAMPTZ NOT NULL,v INT) TIME time CONFLICTS OLDEST"),
+    { code: "42601" }
+  )
+  await connected(a, b)
+  await partition(a, b, true)
+  await put(a, 'aa_newest,tag=M7 level=1i,note="west" 1735689600')
+  await put(b, "aa_newest,tag=M7 level=2i 1735689600")
+  await put(b, "aa_newest,tag=M8 level=5i 1735689600")
+  await y.query("INSERT INTO aa_newest VALUES('2025-01-01T00:00:00Z','M9',7,'east')")
+  await put(a, "aa_newest,tag=M8 level=6i 1735689600")
+  // Both writers restart with an undelivered queue and its order.
+  await a.persist(true)
+  await a.kill()
+  await a.start()
+  await ready(a)
+  await partition(a, b, false)
+  const check = async (expected) => {
+    for (const n of [a, b]) {
+      const c = await connect(n)
+      const { rows } = await c.query("SELECT tag,level::INT AS level,note FROM aa_newest ORDER BY tag")
+      assert.deepEqual(
+        rows.map((r) => [r.tag, r.level, r.note]),
+        expected
+      )
+      await c.end()
+      assert.equal((await status(n)).conflictCount, before)
+    }
+  }
+  await check([
+    ["M7", 2, "west"],
+    ["M8", 6, null],
+    ["M9", 7, "east"],
+  ])
+  // A corrected value replaces the previous one while connected.
+  await put(a, "aa_newest,tag=M7 level=3i 1735689600")
+  await put(b, "aa_newest,tag=M9 level=8i 1735689600")
+  await connected(a, b)
+  await check([
+    ["M7", 3, "west"],
+    ["M8", 6, null],
+    ["M9", 8, "east"],
+  ])
+  assert(Number((await status(b)).olderFieldsSkipped) + Number((await status(a)).olderFieldsSkipped) >= 2)
+  await Promise.all([x.end().catch(() => {}), y.end()])
+  console.info("PASS newest measurement value, required fields on both writers, restart and corrections")
 }
 async function splitWork(a, b) {
   const [x, y] = await Promise.all([connect(a), connect(b)])
@@ -622,7 +688,10 @@ async function run(lab) {
   )
   await correct(a, b)
   await localSnapshot(a, b)
-  if (!large) await databaseIsolation(a, b)
+  if (!large) {
+    await databaseIsolation(a, b)
+    await newestWins(a, b)
+  }
   const before = BigInt((await status(a)).positions[0].sequence)
   const repeated = await Promise.all(
     Array.from({ length: 8 }, () => put(a, "aa_quality,tag=retry quality=9i 1735689799", "parallel-retry"))

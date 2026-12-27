@@ -45,6 +45,7 @@ fn table(db: &Database, t: &Table, dual: bool) -> J {
             "kind":if s.series{"SERIES_TIME"}else{"PRIMARY_KEY"},"columnIds":primary,"state":"READY"}],
         "estimatedRows":t.rows.to_string(),"parquetBytes":t.bytes().to_string(),"partitionCount":t.partitions().to_string(),
     });
+    result["conflicts"] = json!(s.conflicts);
     if dual {
         let reason = crate::active::owner_only_reason(s);
         result["sharedWrites"] = json!(reason.is_none());
@@ -53,6 +54,8 @@ fn table(db: &Database, t: &Table, dual: bool) -> J {
             "LAST_WRITE_WINS"
         } else if reason.is_some() {
             "CATALOG_OWNER"
+        } else if s.latest() {
+            "NEWEST_FIELD_WINS"
         } else {
             "FIELD_UNION"
         });
@@ -260,7 +263,13 @@ fn make_schema(input: &J) -> Result<Schema> {
             "time-series keys are derived from tags and time",
         ));
     }
-    Schema::new(str_field(input, "name")?, series, cols, pk)
+    let mut schema = Schema::new(str_field(input, "name")?, series, cols, pk)?;
+    if !input["conflicts"].is_null() {
+        schema.conflicts = serde_json::from_value(input["conflicts"].clone())
+            .map_err(|_| Error::invalid("conflicts must be LATEST or REVIEW"))?;
+        schema.validate()?;
+    }
+    Ok(schema)
 }
 fn confirm(input: &J, name: &str, rev: u64) -> Result<()> {
     if uint(input, "expectedRevision")? != rev {

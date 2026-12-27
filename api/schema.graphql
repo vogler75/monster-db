@@ -142,7 +142,7 @@ type ActiveActive {
   maxClockDriftMs: Float!
   "Set while a clock difference or a held change needs attention."
   clockWarning: String
-  "Local SQL commits whose timestamps are kept until both writers have passed them."
+  "Timestamps of commits and of points with fields from several commits, kept until both writers have passed them."
   sqlHistoryEntries: UInt64!
   "Tables that accept writes on both nodes, discovered in the default database."
   sharedTables: [String!]!
@@ -164,6 +164,8 @@ type ActiveActive {
   conflictCount: UInt64!
   "Ordinary rows ignored here on replay because a newer value or delete had already won."
   olderSqlRowsSkipped: UInt64!
+  "Measurement values ignored here on replay because a newer value had already won."
+  olderFieldsSkipped: UInt64!
   requestIncidents: UInt64!
   verifiedPositions: [OriginPosition!]
   verifiedDigest: String
@@ -493,8 +495,10 @@ type Table {
   "Derived from the table schema. Null outside active-active mode."
   sharedWrites: Boolean
   ownerOnlyReason: String
-  "LAST_WRITE_WINS by primary key, FIELD_UNION by observation or CATALOG_OWNER for required measurement fields."
+  "LAST_WRITE_WINS by primary key, NEWEST_FIELD_WINS for measurements, FIELD_UNION for measurements under review or CATALOG_OWNER for those with required fields."
   mergePolicy: String
+  "How a time series handles different values for one field in active-active mode. Null if nothing was chosen."
+  conflicts: MeasurementConflicts
   revision: UInt64!
   columns: [Column!]!
   primaryKey: [ID!]!
@@ -551,6 +555,13 @@ input ColumnSpec {
   generatedJson: JsonProjectionSpec
 }
 
+enum MeasurementConflicts {
+  "The value committed last wins."
+  LATEST
+  "Keep every value and return NULL until an administrator chooses one."
+  REVIEW
+}
+
 input CreateTable {
   requestId: ID!
   databaseId: ID!
@@ -560,6 +571,8 @@ input CreateTable {
   columns: [ColumnSpec!]!
   "Relational: non-null key columns by name. Time series: derived from tags and time."
   primaryKey: [String!]! = []
+  "Time series only. Active-active mode uses LATEST by default."
+  conflicts: MeasurementConflicts
 }
 
 input AddColumn {

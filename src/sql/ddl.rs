@@ -2,7 +2,7 @@ use super::syntax::{self, Series, Sql};
 use crate::{
     engine::{Change, Command, MAX_COMMAND, Mutation, State},
     error::{Error, Result},
-    schema::{Column, Join, Mapping, Projection, Role, Schema, View},
+    schema::{Column, Conflicts, Join, Mapping, Projection, Role, Schema, View},
     table::Filter,
     value::{Kind, Output},
 };
@@ -135,11 +135,17 @@ pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<
             "time-series keys are determined by tags and time",
         ));
     }
-    Schema::new(syntax::name(&def.name)?, series.is_some(), cols, primary)
+    let mut schema = Schema::new(syntax::name(&def.name)?, series.is_some(), cols, primary)?;
+    schema.conflicts = series.and_then(|s| s.conflicts);
+    Ok(schema)
 }
 
-pub fn create(state: &State, db: &str, schema: Schema) -> Result<Command> {
+pub fn create(state: &State, db: &str, mut schema: Schema) -> Result<Command> {
     let d = state.database(db)?;
+    // Decide here instead of on replay. Tables of older builds have no choice.
+    if state.dual.is_some() && schema.series {
+        schema.conflicts.get_or_insert(Conflicts::Latest);
+    }
     if d.tables.contains_key(&schema.name) {
         return Err(Error::new(
             "42P07",

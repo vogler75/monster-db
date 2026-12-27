@@ -105,6 +105,7 @@ impl Database {
                 columns,
                 primary: vec![],
                 revision: v.revision,
+                conflicts: None,
             }),
             source,
             join: Some((lookup, origins)),

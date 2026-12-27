@@ -62,7 +62,7 @@ The dashboard labels one node **Writer + catalog** and the other **Writer**. The
 | --- | --- | --- |
 | Read local data, including joins | Yes | Yes |
 | Insert, update, delete and commit transactions on ordinary SQL tables | Yes | Yes |
-| Insert points into a time series with nullable measurement fields | Yes | Yes |
+| Insert points into a time series | Yes | Yes |
 | Write a time series with a required measurement field | Yes | Read only |
 | Create databases and tables | While connected | No |
 | Change managed settings | Yes | No |
@@ -70,7 +70,7 @@ The dashboard labels one node **Writer + catalog** and the other **Writer**. The
 
 If node 1 goes offline, node 2 can still accept shared writes. It cannot take over catalog duties automatically.
 
-MonsterDB detects [eligible tables](active-active.md#automatic-table-selection) from the schema in every database. There is no table list to maintain. Time and tags can be required. All measurement **fields** must allow `NULL` so both writers can represent a dispute. Check `sharedWrites` and `ownerOnlyReason` in the [management API](management.md#active-active-writers). Pre-create time-series tables before ingestion and prepare bulk history before provisioning the pair.
+MonsterDB detects [eligible tables](active-active.md#automatic-table-selection) from the schema in every database. There is no table list to maintain. Both nodes can write all ordinary tables and time series. The exception is a time series created with `CONFLICTS REVIEW` whose measurement **fields** do not all allow `NULL`. Check `sharedWrites` and `ownerOnlyReason` in the [management API](management.md#active-active-writers). Pre-create time-series tables before ingestion and prepare bulk history before provisioning the pair.
 
 ### What merges after a split
 
@@ -88,7 +88,7 @@ For **ordinary SQL**, the newest row or delete wins per primary key. MonsterDB c
 
 Transactions are atomic locally, but concurrent changes can supersede individual keys. If two disconnected sites both increment a counter from 10 to 11, the merged value is **11**. Use a majority cluster for a shared counter that must record both increments.
 
-For **time series**, the database, table, full tag set and timestamp identify the point. Review disputed fields on the catalog owner. SQL and InfluxQL averages skip disputed values. Check `monsterdb.measurement_conflicts` before treating an average as complete. If two readings at one instant are separate events, give them distinct stable tags such as `occurrence`.
+For **time series**, the database, table, full tag set and timestamp identify the point. The newest value of each field wins by the same clock. A table created with [`CONFLICTS REVIEW`](active-active.md#choose-how-conflicts-are-handled) shows `NULL` instead until you review the field on the catalog owner. SQL and InfluxQL averages skip such disputed values. Check `monsterdb.measurement_conflicts` before treating an average as complete. If two readings at one instant are separate events, give them distinct stable tags such as `occurrence`.
 
 ### What an acknowledgment means
 

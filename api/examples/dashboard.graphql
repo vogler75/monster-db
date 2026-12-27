@@ -4,7 +4,7 @@ query Dashboard {
     clockSkewMs clockAheadMs maxClockDriftMs clockWarning sqlHistoryEntries
     sharedTables databaseId requireTwoCopies ackTimeoutMs queueLimitBytes reserveBytes freeBytes
     lastContact lastError lastWriteCopies acknowledged queuedBytes queuedBatches oldestQueuedAt
-    conflictCount olderSqlRowsSkipped requestIncidents sentBytes receivedBytes sendBytesPerSecond applyBytesPerSecond drainBytesPerSecond
+    conflictCount olderSqlRowsSkipped olderFieldsSkipped requestIncidents sentBytes receivedBytes sendBytesPerSecond applyBytesPerSecond drainBytesPerSecond
     positions { sequence digest bytes } peerPositions { sequence digest bytes }
     verifiedPositions { sequence digest bytes } verifiedDigest
   }

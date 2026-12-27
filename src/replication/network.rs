@@ -84,7 +84,7 @@ impl Transport {
             contract: if let Some(policy) = &cfg.active_active {
                 crate::auth::token_hash(
                     &rmp_serde::to_vec(&(
-                        "active-active-v4",
+                        "active-active-v5",
                         env!("CARGO_PKG_VERSION"),
                         &cfg.voters,
                         &cfg.database,

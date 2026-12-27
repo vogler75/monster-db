@@ -384,7 +384,7 @@ async function trial(lab) {
   assert.equal((await status(a)).enrolled, false)
   const client = await a.pg()
   const ddl =
-    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,tag TEXT,value DOUBLE PRECISION) TIME time TAGS(tag)"
+    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,tag TEXT,value DOUBLE PRECISION) TIME time TAGS(tag) CONFLICTS REVIEW"
   await assert.rejects(client.query(ddl), { code: "57P03" })
   await b.start(true)
   await agree(a, b)

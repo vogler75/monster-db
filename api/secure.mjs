@@ -273,7 +273,7 @@ async function secureWriters() {
   await writer.query("INSERT INTO equipment VALUES(1,1)")
   assert.equal((await owner.query("SELECT value FROM equipment")).rows[0].value, 1)
   await owner.query(
-    "CREATE TIMESERIES TABLE power(time TIMESTAMPTZ NOT NULL,unit TEXT,watts DOUBLE PRECISION) TIME time TAGS(unit)"
+    "CREATE TIMESERIES TABLE power(time TIMESTAMPTZ NOT NULL,unit TEXT,watts DOUBLE PRECISION) TIME time TAGS(unit) CONFLICTS REVIEW"
   )
   const query = 'query A {activeActiveConflicts(databaseId:"db-lab"){id field candidates}}'
   assert((await gql(a, "observer", query)).errors)

@@ -36,10 +36,13 @@ try {
   const sql = await a.pg()
   await sql.query("CREATE TABLE machines(id INT PRIMARY KEY, label TEXT NOT NULL)")
   await sql.query(
-    "CREATE TIMESERIES TABLE required(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION NOT NULL) TIME time TAGS(unit)"
+    "CREATE TIMESERIES TABLE required(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION NOT NULL) TIME time TAGS(unit) CONFLICTS REVIEW"
   )
   await sql.query(
-    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION) TIME time TAGS(unit)"
+    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION) TIME time TAGS(unit) CONFLICTS REVIEW"
+  )
+  await sql.query(
+    "CREATE TIMESERIES TABLE newest(time TIMESTAMPTZ NOT NULL,power DOUBLE PRECISION NOT NULL) TIME time"
   )
   await agreed()
   const page = await browser.newPage({ viewport: { width: 1440, height: 1040 } })
@@ -85,6 +88,8 @@ try {
   await second.getByText(/Write on node 1.*Required fields/).waitFor()
   await button("meter", second).click()
   await second.getByText(/Both nodes accept timestamped observations/).waitFor()
+  await button("newest", second).click()
+  await second.getByText(/The newest value wins per field/).waitFor()
   await second.goto(b.admin + "/ui/#query")
   await second.getByLabel("Statement", { exact: true }).fill("INSERT INTO machines VALUES(17,'Pump')")
   await button("Run query", second).click()
