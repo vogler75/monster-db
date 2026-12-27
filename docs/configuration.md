@@ -68,7 +68,7 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
 | `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range) and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
 | `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access`, [`password_access`](#password-logins-without-tls), [`min_password_length`](#passwords-of-your-own) and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
-| `query_log` | Optional `entries`, the size of the [SQL statement log](#sql-statement-log). |
+| `query_log` | Optional `entries`, the size of the [query log](#query-log). |
 | `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
 
 Use separate data directories for each process. Relative paths, including `export_dir` and TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
@@ -171,9 +171,9 @@ security:
 - After five failed logins in a row, an account pauses new attempts for one second. Each further failure doubles the pause, up to 30 seconds. Clients whose password the server has already verified since its start are not affected.
 - If a known account sends a password that is too short, the server log says so. The client only sees `invalid credentials`.
 
-## SQL statement log
+## Query log
 
-Each node keeps its last SQL statements in memory for [`monsterdb.query_log`](operations.md#sql-statement-log).
+Each node keeps its last SQL, InfluxQL and PromQL statements in memory for [`monsterdb.query_log`](operations.md#query-log).
 
 ```yaml
 query_log:

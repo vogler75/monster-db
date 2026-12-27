@@ -53,7 +53,7 @@
       ]
     },
     "query_log": {
-      "description": "Log of the last SQL statements, in memory only.",
+      "description": "Log of the last SQL, InfluxQL and PromQL statements, in memory only.",
       "allOf": [
         {
           "$ref": "#/definitions/QueryLogging"
@@ -436,7 +436,7 @@
       ]
     },
     "QueryLogging": {
-      "description": "SQL statements that `monsterdb.query_log` shows.",
+      "description": "SQL, InfluxQL and PromQL statements that `monsterdb.query_log` shows.",
       "type": "object",
       "properties": {
         "entries": {

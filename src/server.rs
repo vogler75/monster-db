@@ -170,10 +170,83 @@ fn write_response(applied: crate::engine::Applied) -> Result<Response> {
     }
     Ok(response)
 }
+/// Who sent an InfluxQL or PromQL request. The address is unknown with TLS.
+pub(crate) struct Caller {
+    remote: Option<auth::Identity>,
+    headers: HeaderMap,
+    address: Option<String>,
+}
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        Ok(Self {
+            remote: parts.extensions.get::<auth::Identity>().cloned(),
+            headers: parts.headers.clone(),
+            address: parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<HttpConnection>>()
+                .map(|c| c.peer.to_string()),
+        })
+    }
+}
+/// What the query log records of a request.
+pub(crate) struct Logged {
+    pub language: &'static str,
+    pub database: String,
+    pub text: String,
+}
+/// `run` returns its result with the number of rows for the query log.
 pub(crate) async fn series_query<T: Send + 'static>(
     app: &App,
-    headers: &HeaderMap,
-    remote: Option<axum::Extension<auth::Identity>>,
+    caller: Caller,
+    logged: Option<Logged>,
+    run: impl FnOnce(
+        Arc<crate::engine::State>,
+        auth::Identity,
+        tokio_util::sync::CancellationToken,
+    ) -> Result<(T, usize)>
+    + Send
+    + 'static,
+) -> Result<T> {
+    let identity = match caller.remote {
+        Some(id) => id,
+        None => auth::authenticate(&app.node.config, &caller.headers).await?,
+    };
+    if !identity.can_read() {
+        return Err(Error::forbidden());
+    }
+    let running = logged.map(|l| {
+        let agent = caller.headers.get(axum::http::header::USER_AGENT);
+        let origin = crate::query_log::Origin {
+            user: identity.id.clone(),
+            admin: identity.admin(),
+            database: l.database.chars().take(128).collect(),
+            application: agent
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.chars().take(128).collect())
+                .unwrap_or_default(),
+            client: caller.address,
+            language: l.language,
+            source: "http",
+            in_transaction: false,
+        };
+        app.node.queries.begin(origin, &l.text, 0)
+    });
+    let result = evaluate(app, identity, run).await;
+    if let Some(running) = running {
+        match &result {
+            Ok((_, rows)) => running.succeed(*rows),
+            Err(e) => running.fail(e),
+        }
+    }
+    result.map(|(data, _)| data)
+}
+async fn evaluate<T: Send + 'static>(
+    app: &App,
+    identity: auth::Identity,
     run: impl FnOnce(
         Arc<crate::engine::State>,
         auth::Identity,
@@ -182,13 +255,6 @@ pub(crate) async fn series_query<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T> {
-    let identity = match remote {
-        Some(axum::Extension(id)) => id,
-        None => auth::authenticate(&app.node.config, headers).await?,
-    };
-    if !identity.can_read() {
-        return Err(Error::forbidden());
-    }
     let permit = app
         .slots
         .clone()
@@ -212,8 +278,7 @@ pub(crate) async fn series_query<T: Send + 'static>(
 }
 async fn query(
     State(app): State<App>,
-    remote: Option<axum::Extension<auth::Identity>>,
-    headers: HeaderMap,
+    caller: Caller,
     Query(mut params): Query<BTreeMap<String, String>>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>> {
@@ -238,10 +303,20 @@ async fn query(
     if params.get("chunked").is_some_and(|s| s == "true") {
         return Err(Error::unsupported("chunked results are not supported"));
     }
-    series_query(&app, &headers, remote, move |s, id, cancel| {
+    let logged = Logged {
+        language: "INFLUXQL",
+        // Clients can use another name for a database. Access depends on its own.
+        database: match app.node.store.state.load().influx(&db) {
+            Ok((found, _)) => found.name.clone(),
+            Err(_) => db.clone(),
+        },
+        text: sql.clone(),
+    };
+    series_query(&app, caller, Some(logged), move |s, id, cancel| {
         let data = tokio::runtime::Handle::current()
             .block_on(influx::execute(&s, &id, &db, &sql, &cancel))?;
-        Ok(Json(influx::response(data, epoch)))
+        let rows = data.iter().flatten().map(|s| s.data.rows.len()).sum();
+        Ok((Json(influx::response(data, epoch)), rows))
     })
     .await
 }

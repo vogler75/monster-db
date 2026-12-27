@@ -368,7 +368,7 @@ export async function editor(root, reload) {
     root.replaceChildren(title("Query editor"), empty("Create a database to run queries."))
     return
   }
-  // A statement handed over by the SQL log.
+  // A statement handed over by the query log.
   const draft = state.draft
   state.draft = null
   state.db = list.find((d) => d.name === draft?.database) || state.db
@@ -398,11 +398,11 @@ export async function editor(root, reload) {
     PROMQL: view?.fields[0] ? view.measurement + "_" + view.fields[0].alias : "readings_temperature",
   }
   const texts = { ...examples }
-  if (draft) texts.SQL = draft.statement
-  let mode = "SQL",
+  let mode = draft?.language || "SQL",
     job,
     running = false,
     generation = 0
+  if (draft) texts[mode] = draft.statement
   const lang = select(
     state.status.capabilities.languages.map((l) => [l, languages[l]]),
     mode,
@@ -423,7 +423,7 @@ export async function editor(root, reload) {
         }
       },
     },
-    texts.SQL
+    texts[mode]
   )
   const results = div("card results", empty("Run a query to see results here."))
   const params = parameters()
@@ -488,10 +488,14 @@ export async function editor(root, reload) {
     texts[mode] = text.value
     mode = next
     text.value = texts[mode]
-    params.list.hidden = add.hidden = mode !== "SQL"
-    at.hidden = mode !== "PROMQL"
+    showOptions()
     text.focus()
   }
+  function showOptions() {
+    params.list.hidden = add.hidden = mode !== "SQL"
+    at.hidden = mode !== "PROMQL"
+  }
+  showOptions()
   function failed(e) {
     results.replaceChildren(
       div(

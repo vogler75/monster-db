@@ -53,7 +53,7 @@ test("active-active examples use separate storage and the same peer contract", (
   }
 })
 
-test("the SQL statement log has a bounded size", () => {
+test("the query log has a bounded size", () => {
   const node = example("standalone")
   for (const [entries, valid] of [
     [0, true],

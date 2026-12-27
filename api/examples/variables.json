@@ -259,7 +259,7 @@
     }
   },
   "RunningQueries": {},
-  "SqlStatements": { "order": "SLOWEST", "state": "FAILED", "first": 50 },
+  "SqlStatements": { "order": "SLOWEST", "language": "SQL", "state": "FAILED", "first": 50 },
   "Poll": {
     "id": "job-1"
   },

@@ -147,7 +147,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | --- | --- |
 | Start from the Windows ZIP | [Getting started](docs/getting-started.md) |
 | Configure a node | [Configuration](docs/configuration.md) |
-| Find slow or failed SQL statements | [SQL statement log](docs/operations.md#sql-statement-log) |
+| Find slow or failed queries | [Query log](docs/operations.md#query-log) |
 | Write points, batch SQL inserts and retry safely | [Ingestion guide](docs/ingestion.md) |
 | Check SQL, driver, InfluxQL and PromQL support | [Compatibility](docs/compatibility.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |

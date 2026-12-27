@@ -192,7 +192,7 @@ fn reserve_bytes() -> u64 {
     1 << 30
 }
 
-/// SQL statements that `monsterdb.query_log` shows.
+/// SQL, InfluxQL and PromQL statements that `monsterdb.query_log` shows.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct QueryLogging {

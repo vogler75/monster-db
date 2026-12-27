@@ -24,7 +24,7 @@ pub struct NodeFile {
     /// Cross-origin policy for the management API.
     #[serde(default)]
     pub graphql: Graphql,
-    /// Log of the last SQL statements, in memory only.
+    /// Log of the last SQL, InfluxQL and PromQL statements, in memory only.
     #[serde(default, skip_serializing_if = "QueryLogging::is_default")]
     pub query_log: QueryLogging,
 }

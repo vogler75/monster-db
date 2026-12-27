@@ -570,12 +570,12 @@ async fn tables_move_between_running_servers() -> Result<()> {
 
 /// The log shows what other sessions ran, how it ended and what runs now.
 #[tokio::test]
-async fn sql_statement_log() -> Result<()> {
+async fn query_log() -> Result<()> {
     let d = tempfile::tempdir()?;
     let addresses = configure(d.path())?;
     let yaml = d.path().join("node.yaml");
     let config = std::fs::read_to_string(&yaml)?;
-    std::fs::write(&yaml, format!("query_log:\n  entries: 12\n{config}"))?;
+    std::fs::write(&yaml, format!("query_log:\n  entries: 16\n{config}"))?;
     let mut server = spawn(d.path(), true)?;
     let c = wait(&mut server, addresses[3].port()).await?;
     c.batch_execute("SET application_name = 'loader'; CREATE TABLE t (id INT PRIMARY KEY)")
@@ -604,16 +604,38 @@ async fn sql_statement_log() -> Result<()> {
         .json()
         .await?;
     ensure!(sent["errors"].is_null(), "{sent}");
-    let log = "SELECT state, row_count, parameter_count, error_code, application_name, source, \
+    for (path, query, ok) in [
+        ("query", [("db", "lab"), ("q", "SHOW DATABASES")], true),
+        (
+            "api/v1/query",
+            [("db", "lab"), ("query", "absent_metric")],
+            true,
+        ),
+        ("api/v1/query", [("db", "lab"), ("query", "broken{")], false),
+        // Lookups are not queries.
+        ("api/v1/labels", [("db", "lab"), ("start", "0")], true),
+    ] {
+        let answer = http
+            .get(format!("http://{}/{path}", addresses[1]))
+            .query(&query)
+            .header("user-agent", "Grafana/12")
+            .send()
+            .await?;
+        ensure!(answer.status().is_success() == ok, "{path} {answer:?}");
+    }
+    let log = "SELECT state, row_count, parameter_count, error_code, application_name, source, language, \
                in_transaction, sql FROM monsterdb.query_log ORDER BY id";
     let expected = [
-        r#""succeeded"|"2"|"2"|None|"loader"|"postgres"|"f"|"INSERT INTO t VALUES ($1), ($2)"|"#,
-        r#""succeeded"|"2"|"1"|None|"loader"|"postgres"|"f"|"SELECT id FROM t WHERE id > $1"|"#,
-        r#""failed"|None|"0"|"42601"|"loader"|"postgres"|"f"|"SELEC 1"|"#,
-        r#""failed"|None|"0"|"42P01"|"loader"|"postgres"|"f"|"SELECT * FROM missing"|"#,
-        r#""failed"|None|"0"|"23505"|"loader"|"postgres"|"f"|"INSERT INTO t VALUES (1)"|"#,
-        r#""succeeded"|"1"|"0"|None|"loader"|"postgres"|"t"|"SELECT 1"|"#,
-        r#""succeeded"|"1"|"0"|None|None|"api"|"f"|"SELECT count(*) FROM t"|"#,
+        r#""succeeded"|"2"|"2"|None|"loader"|"postgres"|"sql"|"f"|"INSERT INTO t VALUES ($1), ($2)"|"#,
+        r#""succeeded"|"2"|"1"|None|"loader"|"postgres"|"sql"|"f"|"SELECT id FROM t WHERE id > $1"|"#,
+        r#""failed"|None|"0"|"42601"|"loader"|"postgres"|"sql"|"f"|"SELEC 1"|"#,
+        r#""failed"|None|"0"|"42P01"|"loader"|"postgres"|"sql"|"f"|"SELECT * FROM missing"|"#,
+        r#""failed"|None|"0"|"23505"|"loader"|"postgres"|"sql"|"f"|"INSERT INTO t VALUES (1)"|"#,
+        r#""succeeded"|"1"|"0"|None|"loader"|"postgres"|"sql"|"t"|"SELECT 1"|"#,
+        r#""succeeded"|"1"|"0"|None|None|"api"|"sql"|"f"|"SELECT count(*) FROM t"|"#,
+        r#""succeeded"|"1"|"0"|None|"Grafana/12"|"http"|"influxql"|"f"|"SHOW DATABASES"|"#,
+        r#""succeeded"|"0"|"0"|None|"Grafana/12"|"http"|"promql"|"f"|"absent_metric"|"#,
+        r#""failed"|None|"0"|"42601"|"Grafana/12"|"http"|"promql"|"f"|"broken{"|"#,
     ];
     let other = connect(addresses[3].port()).await?;
     let mut seen = vec![];
@@ -639,7 +661,7 @@ async fn sql_statement_log() -> Result<()> {
             &[],
         )
         .await?;
-    ensure!(row.get::<_, i64>(0) == 12, "{row:?}");
+    ensure!(row.get::<_, i64>(0) == 16, "{row:?}");
     ensure!(row.get::<_, bool>(1) && row.get::<_, bool>(2), "{row:?}");
     // Nothing survives a restart.
     drop(server);

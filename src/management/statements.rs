@@ -114,6 +114,7 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
             user: id.id.clone(),
             admin: id.admin(),
             database: db.name.clone(),
+            language: "SQL",
             source: "api",
             ..Default::default()
         },

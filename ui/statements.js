@@ -1,4 +1,4 @@
-// The SQL statement log of one node: recent and slow statements, live.
+// The query log of one node: recent and slow statements, live.
 import {
   el,
   div,
@@ -17,14 +17,17 @@ import {
   number,
   words,
   api,
+  can,
+  signedIn,
   state,
 } from "./core.js"
 
 const PAGE = 50
 const LIMIT = 500
 const tones = { SUCCEEDED: "green", RUNNING: "blue", FAILED: "amber" }
-const sources = { POSTGRES: "PostgreSQL", API: "Console or API" }
-const view = { node: null, order: "NEWEST", state: "", search: "" }
+const languages = { SQL: "SQL", INFLUXQL: "InfluxQL", PROMQL: "PromQL" }
+const sources = { POSTGRES: "PostgreSQL", HTTP: "InfluxDB or Prometheus endpoint", API: "Console or API" }
+const view = { node: null, order: "NEWEST", language: "", state: "", search: "" }
 let load = null
 
 function duration(ms) {
@@ -38,7 +41,8 @@ function details(s) {
   const facts = [
     ["Started (UTC)", stamp(s.startedAt)],
     [s.state === "RUNNING" ? "Running for" : "Duration", duration(s.durationMs)],
-    ["Rows", number(s.rowCount)],
+    ["Language", languages[s.language]],
+    [s.language === "PROMQL" ? "Samples" : "Rows", number(s.rowCount)],
     ["Parameters", number(s.parameterCount)],
     ["User", s.user],
     ["Database", s.database],
@@ -54,7 +58,7 @@ function details(s) {
     toast("Statement copied")
   }
   const open = () => {
-    state.draft = { database: s.database, statement: s.statement }
+    state.draft = { database: s.database, language: s.language, statement: s.statement }
     d.close()
     location.hash = "#query"
   }
@@ -82,6 +86,7 @@ const row = (s) => [
   stamp(s.startedAt),
   span("duration", duration(s.durationMs)),
   pill(words(s.state), tones[s.state]),
+  languages[s.language],
   number(s.rowCount),
   s.user,
   button(s.statement.replace(/\s+/g, " ").slice(0, 300), () => details(s), null, "inline statement", {
@@ -92,7 +97,7 @@ const row = (s) => [
 // Called by the periodic refresh. Keeps the filters and the focus.
 export const refreshStatements = () => load?.()
 
-export async function statements(root) {
+export async function statements(root, signIn) {
   const body = div("")
   const summary = span("muted")
   let first = PAGE,
@@ -103,6 +108,7 @@ export async function statements(root) {
     const { sqlStatements: log } = await api("SqlStatements", {
       node: view.node,
       order: view.order,
+      language: view.language || null,
       state: view.state || null,
       search: view.search || null,
       first,
@@ -123,14 +129,20 @@ export async function statements(root) {
     }
     if (!log.items.length) {
       body.replaceChildren(
-        empty(log.totalCount ? "No statement matches." : "No SQL statements since the start.")
+        empty(
+          log.totalCount
+            ? "No statement matches."
+            : can("QUERY_ADMIN")
+              ? "No statements since the start."
+              : "None of your own statements yet."
+        )
       )
       return
     }
     const more = log.matchCount > log.items.length && first < LIMIT
     body.replaceChildren(
       table(
-        ["Started (UTC)", "Duration", "State", "Rows", "User", "Statement"],
+        ["Started (UTC)", "Duration", "State", "Language", "Rows", "User", "Statement"],
         log.items.map(row),
         "statements"
       ),
@@ -163,7 +175,7 @@ export async function statements(root) {
   const search = input({
     type: "search",
     value: view.search,
-    placeholder: "Find SQL, user, database or application",
+    placeholder: "Find text, user, database or application",
     "aria-label": "Find statements",
     oninput: (e) => {
       clearTimeout(typing)
@@ -174,8 +186,8 @@ export async function statements(root) {
   })
   root.replaceChildren(
     title(
-      "SQL log",
-      "The last SQL statements of this node, kept in memory until it restarts.",
+      "Query log",
+      "The last SQL, InfluxQL and PromQL statements of this node, kept in memory until it restarts.",
       nodes.length > 1 &&
         select(
           nodes.map((n) => [n.id, "Node " + n.id]),
@@ -186,6 +198,14 @@ export async function statements(root) {
     section(
       "Statements",
       [
+        !can("QUERY_ADMIN") &&
+          div(
+            "statement-scope",
+            note("You see only your own statements. Administrators see all of them."),
+            !signedIn() &&
+              state.status.capabilities.passwordAccess &&
+              button("Sign in", signIn, "signin", "small")
+          ),
         div(
           "statement-filters",
           select(
@@ -196,6 +216,10 @@ export async function statements(root) {
             view.order,
             { "aria-label": "Order", onchange: changed("order") }
           ),
+          select([["", "All languages"], ...Object.entries(languages)], view.language, {
+            "aria-label": "Language",
+            onchange: changed("language"),
+          }),
           select(
             [
               ["", "All states"],

@@ -1,4 +1,4 @@
-//! The last SQL statements of this node, in memory only. Entries start when a
+//! The last SQL, InfluxQL and PromQL statements of this node, in memory only. Entries start when a
 //! statement arrives, so the log also shows what is running now. Parameter
 //! values are never recorded.
 use crate::{
@@ -35,6 +35,8 @@ pub struct Origin {
     pub database: String,
     pub application: String,
     pub client: Option<String>,
+    /// `SQL`, `INFLUXQL` or `PROMQL`, as in the management API.
+    pub language: &'static str,
     pub source: &'static str,
     pub in_transaction: bool,
 }
@@ -126,7 +128,10 @@ pub struct Running(Option<Arc<Entry>>);
 impl Running {
     pub fn finish(mut self, result: &Result<Output>) {
         match result {
-            // Command tags end with the number of rows read or changed.
+            Ok(out) if !out.fields.is_empty() => {
+                self.end("succeeded", Some(out.rows.len() as i64), None)
+            }
+            // Command tags end with the number of rows changed.
             Ok(out) => self.end(
                 "succeeded",
                 out.tag.rsplit(' ').next().and_then(|n| n.parse().ok()),
@@ -134,6 +139,9 @@ impl Running {
             ),
             Err(e) => self.end("failed", None, Some(e)),
         }
+    }
+    pub fn succeed(mut self, rows: usize) {
+        self.end("succeeded", Some(rows as i64), None)
     }
     pub fn fail(mut self, error: &Error) {
         self.end("failed", None, Some(error))

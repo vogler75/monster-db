@@ -1260,6 +1260,7 @@ fn query_log(log: Option<&Viewer<'_>>) -> Result<Arc<MemTable>> {
                 text(e.state()),
                 end.and_then(|e| e.rows).map_or(Value::Null, Value::Int),
                 text(&e.sql),
+                text(&o.language.to_lowercase()),
                 Value::Int(e.parameters as i64),
                 text(&o.user),
                 text(&o.database),
@@ -1273,7 +1274,7 @@ fn query_log(log: Option<&Viewer<'_>>) -> Result<Arc<MemTable>> {
         })
         .collect();
     mem(
-        "id:l started_at:t duration_ms:f state row_count:l sql parameter_count:l user_name database_name application_name client_address source in_transaction:b error_code error_message",
+        "id:l started_at:t duration_ms:f state row_count:l sql language parameter_count:l user_name database_name application_name client_address source in_transaction:b error_code error_message",
         rows,
         false,
     )

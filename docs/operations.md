@@ -174,9 +174,9 @@ The two content-free health probes, HTTP `/ping` and console assets are public o
 
 Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including catalog and settings changes. Explicit filters at `warn` or above can suppress these events. Capture the process output, restrict access to logs and monitor available disk, pending data, log flush latency, progress gaps and quorum. The dashboard reads recent per-process metrics. Export externally for a longer audit history. Use the same binary version on all nodes. [Other versions are refused](#one-version-on-all-nodes). Test upgrades and restores on isolated copies before changing production storage.
 
-### SQL statement log
+### Query log
 
-Each node keeps its last 1,000 SQL statements in memory, with their duration and result. Open **SQL log** in the console to see the newest or slowest ones, filter them by state or text, and open one in the query editor. The page updates every five seconds and can show any node of the cluster. API clients call `sqlStatements`.
+Each node keeps its last 1,000 SQL, InfluxQL and PromQL statements in memory, with their duration and result. Open **Query log** in the console to see the newest or slowest ones, filter them by language, state or text, and open one in the query editor. The page updates every five seconds and can show any node of the cluster. API clients call `sqlStatements`.
 
 Or read them with SQL from any client:
 
@@ -191,17 +191,17 @@ ORDER BY duration_ms DESC LIMIT 20;
 | `id` | Number of the statement since the start of the node |
 | `started_at`, `duration_ms` | Start in UTC and time on the server. For a running statement, the time so far |
 | `state` | `running`, `succeeded`, `failed` or `cancelled`. A timeout is `failed` with code `57014`. |
-| `row_count` | Rows returned or changed |
-| `sql`, `parameter_count` | The first 4,096 bytes of the text, and the number of parameters. Parameter values are not recorded. |
-| `user_name`, `database_name`, `application_name`, `client_address` | Who sent the statement. The address is known for PostgreSQL connections only. |
-| `source` | `postgres`, or `api` for the console and GraphQL |
+| `row_count` | Rows returned or changed. For PromQL over HTTP, the number of samples |
+| `sql`, `language`, `parameter_count` | The first 4,096 bytes of the text, its language `sql`, `influxql` or `promql`, and the number of parameters. Parameter values are not recorded. |
+| `user_name`, `database_name`, `application_name`, `client_address` | Who sent the statement. For InfluxQL and PromQL over HTTP, the application is the `User-Agent`. The address is unknown for the console, GraphQL and TLS connections over HTTP. |
+| `source` | `postgres`, `http` for the InfluxDB and Prometheus endpoints, or `api` for the console and GraphQL |
 | `in_transaction` | Whether the statement ran inside an open transaction |
-| `error_code`, `error_message` | SQLSTATE and message of a failed statement |
+| `error_code`, `error_message` | Code and message of a failed statement |
 
-- **Size.** Set [`query_log.entries`](configuration.md#sql-statement-log) from 0 to 10,000. 0 turns the log off.
-- **Access.** Administrators see all statements in their databases. Other accounts see only their own. Constants in the text of a statement are visible, so use parameters for sensitive values.
+- **Size.** Set [`query_log.entries`](configuration.md#query-log) from 0 to 10,000. 0 turns the log off.
+- **Access.** Administrators see all statements in their databases. Other accounts see only their own. A console opened from the network without signing in is an anonymous reader and shows only the queries of that browser's computer. Sign in as an administrator to see everything. Constants in the text of a statement are visible, so use parameters for sensitive values.
 - **Own entries.** Reading `monsterdb.query_log` is a statement too and appears in the log. The console page and `sqlStatements` do not add entries.
-- **Scope.** The log is local to the node that ran the statement and is empty after a restart. InfluxQL, PromQL and Line Protocol are not included.
+- **Scope.** The log is local to the node that ran the statement and is empty after a restart. Line Protocol writes and Prometheus lookups of series and labels are not included. A dashboard that refreshes often can fill the log quickly, so raise `query_log.entries` if needed.
 - **Prepared statements.** Each execution is one entry. Its duration excludes the earlier planning. A statement that fails during planning is logged too.
 
 ### Configuration limits

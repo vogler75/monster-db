@@ -3,14 +3,13 @@
 use crate::{
     engine::Database,
     error::{Error, Result},
-    server::{App, series_query},
+    server::{App, Caller, Logged, series_query},
     value::{self, Field, Kind, Output, Value},
 };
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{OriginalUri, State},
-    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -243,9 +242,8 @@ async fn request(
 }
 async fn handle(
     State(app): State<App>,
-    remote: Option<axum::Extension<crate::auth::Identity>>,
+    caller: Caller,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let result = async {
@@ -267,15 +265,31 @@ async fn handle(
             .strip_prefix("/api/v1")
             .unwrap_or_default()
             .to_owned();
-        series_query(&app, &headers, remote, move |s, id, cancel| {
+        // Lookups of series and labels are not queries.
+        let logged = matches!(path.as_str(), "/query" | "/query_range")
+            .then(|| p.iter().find(|(k, _)| k == "query"))
+            .flatten()
+            .map(|(_, text)| Logged {
+                language: "PROMQL",
+                database: name.clone(),
+                text: text.clone(),
+            });
+        series_query(&app, caller, logged, move |s, id, cancel| {
             id.check(&name)?;
-            tokio::runtime::Handle::current().block_on(request(
+            let data = tokio::runtime::Handle::current().block_on(request(
                 s.database(&name)?,
                 &path,
                 &p,
                 value::now(),
                 &cancel,
-            ))
+            ))?;
+            let samples = data["data"]["result"].as_array().map_or(0, |series| {
+                series
+                    .iter()
+                    .map(|s| s["values"].as_array().map_or(1, Vec::len))
+                    .sum()
+            });
+            Ok((data, samples))
         })
         .await
     }

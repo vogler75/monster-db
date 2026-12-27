@@ -228,6 +228,11 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
     {
         return Err(Error::limit("query limits exceed capabilities"));
     }
+    let language = match str_field(input, "language")? {
+        "INFLUXQL" => "INFLUXQL",
+        "PROMQL" => "PROMQL",
+        _ => "SQL",
+    };
     let node = app.node.config.node_id;
     let job_id = format!("job-{node}-{}", uuid::Uuid::new_v4().simple());
     let cancel = CancellationToken::new();
@@ -271,19 +276,18 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
         list.insert(job_id.clone(), job);
         info
     };
-    let running = (str_field(input, "language")? == "SQL").then(|| {
-        app.node.queries.begin(
-            crate::query_log::Origin {
-                user: id.id.clone(),
-                admin: id.admin(),
-                database: db.name.clone(),
-                source: "api",
-                ..Default::default()
-            },
-            statement,
-            input["parameters"].as_array().map_or(0, Vec::len),
-        )
-    });
+    let running = app.node.queries.begin(
+        crate::query_log::Origin {
+            user: id.id.clone(),
+            admin: id.admin(),
+            database: db.name.clone(),
+            language,
+            source: "api",
+            ..Default::default()
+        },
+        statement,
+        input["parameters"].as_array().map_or(0, Vec::len),
+    );
     let log = app.node.queries.clone();
     let id = id.clone();
     let input = input.clone();
@@ -301,9 +305,7 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
                 Err(_)=>{cancel.cancel();Err(Error::new("57014","query timed out"))}
             },
         };
-        if let Some(running) = running {
-            running.finish(&result)
-        }
+        running.finish(&result);
         jobs.finish(&job_id, result)
     });
     Ok(info)

@@ -1281,6 +1281,14 @@ dialog form {
 .button.document-cell {
   justify-content: start;
 }
+.statement-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+}
 .statement-filters {
   display: flex;
   flex-wrap: wrap;
@@ -1552,7 +1560,7 @@ dialog form {
 }
 @media (max-width: 560px) {
   /* The details show the hidden columns. */
-  .statements :is(th, td):is(:nth-child(1), :nth-child(4), :nth-child(5)) {
+  .statements :is(th, td):is(:nth-child(1), :nth-child(4), :nth-child(5), :nth-child(6)) {
     display: none;
   }
   .statements :is(th, td):nth-child(2) {

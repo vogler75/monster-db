@@ -45,7 +45,12 @@ const routes = {
   overview: { name: "Overview", icon: "grid", render: overview },
   databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ" },
   query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ" },
-  statements: { name: "SQL log", icon: "clock", render: statements, permission: "DATA_READ" },
+  statements: {
+    name: "Query log",
+    icon: "clock",
+    render: (root) => statements(root, () => login("")),
+    permission: "DATA_READ",
+  },
   redundancy: { name: "Redundancy", icon: "network", render: redundancy },
   replication: { name: "Active-active", icon: "network", render: delivery },
   settings: { name: "Settings", icon: "settings", render: settings, permission: "CONFIG_READ" },

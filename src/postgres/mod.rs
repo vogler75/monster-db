@@ -234,6 +234,7 @@ impl Pg {
                 database: s.db.clone(),
                 application: s.application_name().to_owned(),
                 client: Some(self.peer.to_string()),
+                language: "SQL",
                 source: "postgres",
                 in_transaction: s.in_tx(),
             },

@@ -5,6 +5,7 @@ import { request } from "node:http"
 import { networkInterfaces } from "node:os"
 import pg from "pg"
 import { execFileSync } from "node:child_process"
+import { chromium } from "playwright-core"
 import { Lab, binary } from "./lab.mjs"
 
 const address = process.argv[2]
@@ -164,6 +165,31 @@ const accounts = run({}, async (x) => {
     ])
       assert.equal((await x.admin(path, { method, headers: x.bearer(user) })).status, 403, user + path)
 })
+// A console without a login must not look as if nothing had run.
+async function queryLog(x) {
+  const executablePath =
+    process.env.MDB_CHROME ||
+    (process.platform === "win32"
+      ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+      : "/usr/bin/chromium")
+  const browser = await chromium.launch({ executablePath, headless: true })
+  try {
+    const page = await browser.newPage()
+    page.setDefaultTimeout(15000)
+    await page.goto(x.n.admin.replace("127.0.0.1", address) + "/ui/#statements")
+    await page.getByText("You see only your own statements. Administrators see all of them.").waitFor()
+    await page.getByText("None of your own statements yet.").waitFor()
+    if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + "/query-log-reader.png" })
+    await page.locator(".statement-scope").getByRole("button", { name: "Sign in" }).click()
+    await page.getByLabel("Account").fill("root")
+    await page.getByLabel("Password or access token").fill(secret("root"))
+    await page.getByRole("button", { name: "Connect" }).click()
+    await page.getByText("CREATE TABLE prices", { exact: false }).first().waitFor()
+    assert.equal(await page.locator(".statement-scope").count(), 0)
+  } finally {
+    await browser.close()
+  }
+}
 const mixed = run(
   { anonymous_read_access: grant, anonymous_write_access: structuredClone(grant) },
   async (x) => {
@@ -177,6 +203,7 @@ const mixed = run(
     assert.deepEqual(reader.viewer.permissions.sort(), ["CATALOG_READ", "DATA_READ", "MONITOR"])
     assert((await x.viewer(x.bearer("root"))).viewer.permissions.includes("CONFIG_WRITE"))
     assert.equal(await x.named("/graphql", {}), 403)
+    await queryLog(x)
   }
 )
 const short = run(

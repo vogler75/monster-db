@@ -1,4 +1,4 @@
-//! The in-memory SQL statement log of any node. See [`crate::query_log`].
+//! The in-memory query log of any node. See [`crate::query_log`].
 use super::{App, Error, Identity, J, Result, int, json, metrics, pagination::PAGE_LIMIT, remote};
 use crate::{
     query_log::{Entry, Viewer},
@@ -42,6 +42,7 @@ pub fn local(app: &App, id: &Identity, args: &J) -> Result<J> {
     let total = entries.len();
     let found = select(
         entries,
+        args["language"].as_str(),
         args["state"].as_str(),
         args["search"].as_str().unwrap_or_default(),
         args["order"].as_str() == Some("SLOWEST"),
@@ -58,6 +59,7 @@ pub fn local(app: &App, id: &Identity, args: &J) -> Result<J> {
 /// Matching statements with their duration, in the requested order.
 fn select(
     entries: Vec<Arc<Entry>>,
+    language: Option<&str>,
     state: Option<&str>,
     search: &str,
     slowest: bool,
@@ -66,6 +68,7 @@ fn select(
     let mut found = entries
         .into_iter()
         .rev()
+        .filter(|e| language.is_none_or(|l| l == e.origin.language))
         .filter(|e| state.is_none_or(|s| s.eq_ignore_ascii_case(e.state())))
         .filter(|e| {
             let o = &e.origin;
@@ -100,6 +103,7 @@ fn item(ms: f64, e: &Entry) -> J {
         "database": o.database,
         "application": Some(&o.application).filter(|a| !a.is_empty()),
         "clientAddress": o.client,
+        "language": o.language,
         "source": o.source.to_uppercase(),
         "inTransaction": o.in_transaction,
         "errorCode": error.map(|e| &e.0),
@@ -119,8 +123,14 @@ mod tests {
     fn filters_and_orders_statements() {
         let log = QueryLog::new(10);
         let begin = |sql: &str, application: &str| {
+            let language = if application == "Report" {
+                "PROMQL"
+            } else {
+                "SQL"
+            };
             let origin = Origin {
                 application: application.into(),
+                language,
                 ..Default::default()
             };
             log.begin(origin, sql, 0)
@@ -137,16 +147,17 @@ mod tests {
             admin: true,
             databases: &[],
         };
-        let ids = |state, search, slowest| {
-            select(viewer.entries(), state, search, slowest)
+        let ids = |language, state, search, slowest| {
+            select(viewer.entries(), language, state, search, slowest)
                 .iter()
                 .map(|e| e.1.id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(None, "", false), [3, 2, 1]);
-        assert_eq!(ids(None, "", true)[0], 1);
-        assert_eq!(ids(Some("FAILED"), "", false), [3]);
-        assert_eq!(ids(Some("SUCCEEDED"), " slow", false), [1]);
-        assert_eq!(ids(None, "report", false), [2]);
+        assert_eq!(ids(None, None, "", false), [3, 2, 1]);
+        assert_eq!(ids(Some("PROMQL"), None, "", false), [2]);
+        assert_eq!(ids(None, None, "", true)[0], 1);
+        assert_eq!(ids(None, Some("FAILED"), "", false), [3]);
+        assert_eq!(ids(None, Some("SUCCEEDED"), " slow", false), [1]);
+        assert_eq!(ids(None, None, "report", false), [2]);
     }
 }
