@@ -10,6 +10,19 @@ Use debug builds only: `cargo check`, `cargo build` and `cargo test`. A release 
 
 Use the default `target` directory. A new `--target-dir` recompiles every dependency. On Windows, a server running from `target/debug` locks its executable and makes the build fail. Ask the user to stop it, or rename `monsterdb.exe` in `target/debug` and `target/debug/deps` first, which leaves the running server alone. A server running from `target/release` does not block debug builds. Do not run two builds at the same time.
 
+## Tests
+
+After a change, run only the tests that cover it. Run the full set only when the user asks for it, also before a commit or push. Say which tests ran and which did not.
+
+| Changed | Run |
+|---|---|
+| Rust code | `cargo test --lib <module>::`, plus `--test process` or `--test raft` if server or cluster behavior changed |
+| Web console | `node api/ui.mjs` with a [test-controls build](docs/testing.md), and the Prettier check in `api` |
+| GraphQL schema, documents or examples | `npm test` in `api` |
+| Node configuration | The checks under [Node configuration](#node-configuration) |
+
+The full set is all Rust tests, `cargo clippy --all-targets`, `cargo fmt --check`, `node api/ui.mjs`, and `npm test`, `npm run format:check` and `npm run test:release` in `api`.
+
 ## Node configuration
 
 Whenever you add, remove, rename or change a configuration option, its default, constraints or documentation, regenerate [schemas/monsterdb-config.schema.json](schemas/monsterdb-config.schema.json) from the Rust types and include the updated schema in the same change. Never edit generated schema content by hand.
