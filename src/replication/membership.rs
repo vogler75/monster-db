@@ -350,11 +350,17 @@ pub async fn apply(n: &Replica, actor: &Identity, edit: &Edit) -> Result<Outcome
         if id <= n.config.voters.len() as u64 {
             return Err(Error::invalid("use a new node ID"));
         }
-        let actual: Hello = n
-            .net
-            .post(id, &peer, "hello", &(), QUICK)
-            .await
-            .map_err(|_| Error::unavailable("candidate node unreachable or rejected"))?;
+        let actual: Hello =
+            n.net
+                .post(id, &peer, "hello", &(), QUICK)
+                .await
+                .map_err(|_| match n.net.incompatible().get(&id) {
+                    Some(version) => Error::invalid(format!(
+                        "candidate node runs MonsterDB {version}, this cluster runs {}",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    None => Error::unavailable("candidate node unreachable or rejected"),
+                })?;
         if actual
             != (Hello {
                 node_id: id,

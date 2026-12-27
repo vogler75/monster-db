@@ -50,6 +50,9 @@ pub struct Cluster {
     /// Required only in active-active profiles. Table membership follows the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_active: Option<ActiveActive>,
+    /// Heartbeat and election timing of a majority cluster. Raise it for slow or variable links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    election: Option<Election>,
     /// Unique deployment identifier. Keep unchanged across restarts.
     #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._-]+$"))]
     cluster_id: String,
@@ -177,6 +180,7 @@ impl NodeFile {
                 node_id: 1,
                 pair: None,
                 active_active: None,
+                election: None,
                 voters: vec![p.raft],
                 peers: BTreeMap::new(),
             },
@@ -266,6 +270,7 @@ impl From<NodeFile> for Config {
         let Cluster {
             pair,
             active_active,
+            election,
             cluster_id,
             node_id,
             voters,
@@ -311,6 +316,7 @@ impl From<NodeFile> for Config {
             pair_two_copies: pair.as_ref().is_some_and(|p| p.require_two_copies),
             pair_timeout: pair.map(|p| p.ack_timeout_ms),
             active_active,
+            election: election.unwrap_or_default(),
             database,
             graphql,
             cluster_id,

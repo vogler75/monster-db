@@ -7,6 +7,8 @@ use crate::{
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, StoredMembershipOf, VoteOf};
 pub mod cluster;
 pub mod dual;
+pub mod handover;
+pub mod install;
 pub mod log;
 pub mod machine;
 pub mod membership;

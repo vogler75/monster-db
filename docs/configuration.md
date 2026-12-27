@@ -29,6 +29,28 @@ Use the [active-active guide](active-active.md) and the [first](../examples/acti
 
 Writer ID and catalog ownership are bound to the storage identity. To change them, first converge and follow the [backup and recovery procedure](active-active.md#backup-and-recovery). [Table eligibility is automatic](active-active.md#automatic-table-selection) across databases. A `tables` key under `cluster.active_active` fails validation. For two writers on one test host, see [LAN client access](#two-node-test-pairs). Use the secure profile for separate hosts.
 
+## Election timing
+
+A majority cluster detects a failed leader by missing heartbeats. The defaults suit nodes in one location. Set the following keys under `cluster.election`, with the same values on all nodes. Other profiles reject them.
+
+| Key | Default | Meaning |
+| --- | ---: | --- |
+| `heartbeat_ms` | 160 | Interval of the leader's heartbeats, 50 through 2,000. It also limits the time for a single replication request. |
+| `timeout_min_ms` | 650 | Shortest wait without a leader before a node starts an election. At least three heartbeats, up to 30,000. |
+| `timeout_max_ms` | 1,200 | Longest random wait. At least two heartbeats above `timeout_min_ms`, up to 60,000. |
+
+**Between sites**, measure the round trip under load. Set `heartbeat_ms` above the slowest regular round trip plus the time a follower needs to sync its log. Keep `timeout_min_ms` at four heartbeats or more. For a 150 ms link, for example, use 400, 2,000 and 4,000.
+
+```yaml
+cluster:
+  election:
+    heartbeat_ms: 400
+    timeout_min_ms: 2000
+    timeout_max_ms: 4000
+```
+
+Longer timeouts prevent needless elections but delay recovery. Writes wait or fail for up to `timeout_max_ms` plus the election after the leader is lost. If the log shows repeated elections while all nodes are running, raise the values. To change them, stop all nodes, edit every file and start the nodes again. A node with short timeouts would otherwise challenge a leader with a long heartbeat.
+
 ## New standalone node
 
 ```sh
@@ -42,7 +64,7 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | Location | Settings |
 | --- | --- |
 | Root | `profile` selects the deployment mode. `database` names the initial database. |
-| `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters` and optional `peers` keyed by integer IDs. |
+| `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters`, optional `peers` keyed by integer IDs and optional [`election` timing](#election-timing). |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
 | `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range) and optional [checkpoint, retention, snapshot and scrub settings](operations.md). |
 | `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access` and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |

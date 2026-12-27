@@ -172,6 +172,38 @@ impl Segment {
     }
 }
 
+/// Files that this process has already checksummed during a transfer. An
+/// unchanged length and modification time allows reuse, as for open files.
+#[derive(Default)]
+pub struct Checked(parking_lot::Mutex<std::collections::HashMap<String, SystemTime>>);
+impl Checked {
+    fn stamp(path: &Path, size: u64) -> Option<SystemTime> {
+        let file = std::fs::metadata(path).ok()?;
+        (file.len() == size).then(|| file.modified().ok()).flatten()
+    }
+    pub fn verify(&self, part: &Segment, dir: &Path) -> Result<PathBuf> {
+        let path = part.path(dir)?;
+        let stamp = Self::stamp(&path, part.size);
+        if stamp.is_some() && self.0.lock().get(&part.hash) == stamp.as_ref() {
+            return Ok(path);
+        }
+        let path = part.verify(dir)?;
+        if let Some(stamp) = stamp {
+            self.0.lock().insert(part.hash.clone(), stamp);
+        }
+        Ok(path)
+    }
+    /// The caller has just verified and published this file.
+    pub fn note(&self, part: &Segment, path: &Path) {
+        if let Some(stamp) = Self::stamp(path, part.size) {
+            self.0.lock().insert(part.hash.clone(), stamp);
+        }
+    }
+    pub fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
 impl Block {
     pub fn write(
         dir: &Path,

@@ -9,6 +9,11 @@ cluster:
     - 127.0.0.1:8088
     - 127.0.0.1:8098
     - 127.0.0.1:8108
+  # Defaults. Raise all three for slow or variable links, on every node.
+  # election:
+  #   heartbeat_ms: 160
+  #   timeout_min_ms: 650
+  #   timeout_max_ms: 1200
 network:
   http: 127.0.0.1:8086
   postgres: 127.0.0.1:8087

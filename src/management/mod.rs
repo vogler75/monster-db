@@ -185,6 +185,21 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
             return jobs::route(app, id, op, args).await;
         }
         "exportJob" | "cancelExport" => return exports::route(app, id, op, args).await,
+        "transferLeadership" => {
+            use crate::replication::handover;
+            let input = &args["input"];
+            let request = handover::Request {
+                cluster_id: str_field(input, "clusterId")?.into(),
+                expected_leader: uint(input, "expectedLeaderId")?,
+                target: uint(input, "targetNodeId")?,
+            };
+            let result = handover::request(&app.node, id, &request).await?;
+            return Ok(json!({
+                "leaderId":result.leader.to_string(),
+                "previousLeaderId":result.previous.to_string(),
+                "term":result.term.to_string()
+            }));
+        }
         "startExport" => {
             app.node.allow_write().map_err(Error::public_write_gate)?;
             return exports::start(app, id, &args["input"]).await;

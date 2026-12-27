@@ -301,13 +301,14 @@ impl Image {
             .chain(self.dual.iter().flat_map(|d| d.files()))
     }
     pub fn load(&self, dir: &Path) -> Result<State> {
-        self.load_with(dir, &|_| {})
+        self.load_with(dir, &|part| part.verify(dir))
     }
-    /// Report each verified table segment, so that a caller can show progress.
+    /// The caller verifies each table segment, so that it can show progress or
+    /// reuse an earlier checksum of the same file.
     pub(crate) fn load_with(
         &self,
         dir: &Path,
-        loaded: &(dyn Fn(&Segment) + Sync),
+        verify: &(dyn Fn(&Segment) -> Result<std::path::PathBuf> + Sync),
     ) -> Result<State> {
         use rayon::prelude::*;
         let mut state = State {
@@ -340,7 +341,7 @@ impl Image {
                 db.tables
                     .par_iter()
                     .map(|t| {
-                        let table = Table::load(dir, t, self.index, loaded)?;
+                        let table = Table::load(t, self.index, verify)?;
                         Ok((t.schema.name.clone(), table))
                     })
                     .collect::<Result<_>>()

@@ -201,6 +201,7 @@ pub struct Config {
     pub pair_timeout: Option<u64>,
     pub pair_two_copies: bool,
     pub active_active: Option<ActiveActive>,
+    pub election: Election,
     pub peers: BTreeMap<u64, Peer>,
     pub tls: Option<Tls>,
     pub accounts: Vec<Account>,
@@ -211,6 +212,45 @@ pub struct Config {
     pub snapshot_bytes_per_second: u64,
     pub scrub_seconds: u64,
     pub test_controls: bool,
+}
+/// Failure detection between the voters of a majority cluster. Use the same
+/// values on all nodes.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Election {
+    /// Interval of the leader's heartbeats, also the time limit for a single replication
+    /// request. Keep it above the round trip plus the time to sync the log.
+    #[schemars(range(min = 50, max = 2000))]
+    pub heartbeat_ms: u64,
+    /// Shortest wait without a leader before an election. At least three heartbeats.
+    #[schemars(range(min = 150, max = 30000))]
+    pub timeout_min_ms: u64,
+    /// Longest random wait. At least two heartbeats above timeout_min_ms.
+    #[schemars(range(min = 250, max = 60000))]
+    pub timeout_max_ms: u64,
+}
+impl Default for Election {
+    fn default() -> Self {
+        Self {
+            heartbeat_ms: 160,
+            timeout_min_ms: 650,
+            timeout_max_ms: 1200,
+        }
+    }
+}
+impl Election {
+    fn validate(&self) -> Result<()> {
+        let beat = self.heartbeat_ms;
+        if !(50..=2000).contains(&beat)
+            || !(beat * 3..=30_000).contains(&self.timeout_min_ms)
+            || !(self.timeout_min_ms + beat * 2..=60_000).contains(&self.timeout_max_ms)
+        {
+            return Err(Error::invalid(
+                "cluster.election needs heartbeat_ms within 50..2000, timeout_min_ms of at least 3 heartbeats up to 30000, and timeout_max_ms at least 2 heartbeats above it up to 60000",
+            ));
+        }
+        Ok(())
+    }
 }
 fn snapshot_rate() -> u64 {
     32 << 20
@@ -409,6 +449,12 @@ impl Config {
                 "cluster.pair needs pair mode and ack_timeout_ms within 100..60000",
             ));
         }
+        self.election.validate()?;
+        if self.election != Election::default() && (self.pair() || self.dual() || self.single()) {
+            return Err(Error::invalid(
+                "cluster.election applies to majority clusters only",
+            ));
+        }
         if self.dual() != self.active_active.is_some() {
             return Err(Error::invalid(
                 "cluster.active_active is required exclusively for active-active profiles",
@@ -597,6 +643,32 @@ mod tests {
         ] {
             std::fs::write(&path, &bad).unwrap();
             assert!(Config::load(&path).is_err(), "unexpectedly accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn election_timeouts_stay_above_the_heartbeat() {
+        let check = |heartbeat_ms, timeout_min_ms, timeout_max_ms| {
+            Election {
+                heartbeat_ms,
+                timeout_min_ms,
+                timeout_max_ms,
+            }
+            .validate()
+            .is_ok()
+        };
+        assert!(Election::default().validate().is_ok());
+        assert!(check(400, 2000, 4000) && check(50, 150, 250) && check(2000, 30_000, 60_000));
+        for (beat, min, max) in [
+            (49, 650, 1200),
+            (2001, 30_000, 60_000),
+            (400, 1199, 4000),
+            (160, 650, 969),
+            (160, 30_001, 60_000),
+            (160, 650, 60_001),
+            (u64::MAX, u64::MAX, u64::MAX),
+        ] {
+            assert!(!check(beat, min, max), "{beat} {min} {max}");
         }
     }
 

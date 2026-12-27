@@ -30,7 +30,7 @@ cargo build --locked --features test-controls
 npm --prefix api run test:server
 ```
 
-The `test-controls` feature compiles the fault injection and scan instrumentation. A lab must separately enable the controls in a loopback-only configuration. Omit this feature from deployable builds. The integration harness resolves the absolute path in `MONSTERDB_BIN`, or defaults to `target/debug/monsterdb` with the platform suffix. Use `node api/suite.mjs all` from `mdb` with the additional tools below to run all fourteen integration suites sequentially.
+The `test-controls` feature compiles the fault injection and scan instrumentation. A lab must separately enable the controls in a loopback-only configuration. Omit this feature from deployable builds. The integration harness resolves the absolute path in `MONSTERDB_BIN`, or defaults to `target/debug/monsterdb` with the platform suffix. Use `node api/suite.mjs all` from `mdb` with the additional tools below to run all fifteen integration suites sequentially.
 
 | Command from the repository root | Scope |
 |---|---|
@@ -38,6 +38,7 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/data.mjs` | Types, document edge cases and projections, client protocol behavior, Influx mapping, sparse updates, scan parity |
 | `node api/recovery.mjs` | Durability gates, partition, crash points, corruption, checkpoint and snapshot restart |
 | `node api/membership.mjs` | Abort an offline learner, verify a new replica, promote it and replace a failed member |
+| `node api/cluster-faults.mjs` | Leader handover under write load, a slow snapshot installation with an interruption, refused versions and custom election timing |
 | `node api/backup.mjs` | Backup inspection, integrity failures and isolated recovery |
 | `node api/secure.mjs` | HTTPS, PostgreSQL TLS, identities, access by database, peer certificate checks |
 | `node api/consistency.mjs` | Independent seeded model of transfers, write conflicts, sparse point merges, rollback, compaction and leader failures |

@@ -12,6 +12,20 @@ pub fn slow_hash() {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
+/// Spend a second on every file of a snapshot installation, one at a time.
+static SLOW_VERIFY: AtomicBool = AtomicBool::new(false);
+static VERIFYING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub fn slow_verify() {
+    if SLOW_VERIFY.load(Ordering::Acquire) {
+        let _one = VERIFYING.lock();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+/// Pretend to be another build.
+static OTHER_VERSION: AtomicBool = AtomicBool::new(false);
+pub fn other_version() -> bool {
+    OTHER_VERSION.load(Ordering::Acquire)
+}
 pub fn clock_offset() -> i64 {
     CLOCK.load(Ordering::Acquire)
 }
@@ -29,9 +43,15 @@ pub const PAIR_ARCHIVE: u8 = 11;
 pub const ACTIVE_RECEIVE: u8 = 12;
 pub const ACTIVE_RESERVE: u8 = 13;
 pub fn arm(action: &str) -> bool {
-    if matches!(action, "slow-hash" | "fast-hash") {
-        SLOW_HASH.store(action == "slow-hash", Ordering::Release);
-        return true;
+    for (flag, on, off) in [
+        (&SLOW_HASH, "slow-hash", "fast-hash"),
+        (&SLOW_VERIFY, "slow-verify", "fast-verify"),
+        (&OTHER_VERSION, "other-version", "own-version"),
+    ] {
+        if action == on || action == off {
+            flag.store(action == on, Ordering::Release);
+            return true;
+        }
     }
     let offset = match action {
         "clock-forward" => Some(3_600_000_000_000),

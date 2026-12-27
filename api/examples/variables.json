@@ -271,5 +271,12 @@
   "WatchQuery": {
     "id": "job-1"
   },
-  "WatchCluster": {}
+  "WatchCluster": {},
+  "TransferLeadership": {
+    "input": {
+      "clusterId": "example-cluster",
+      "expectedLeaderId": "1",
+      "targetNodeId": "2"
+    }
+  }
 }

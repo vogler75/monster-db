@@ -18,7 +18,7 @@ query Dashboard {
   cluster {
     id observedAt leaderId term quorum requiredDurableCopies
     nodes {
-      id role voter health lastSeenAt ready
+      id role voter health version lastSeenAt ready
       durableIndex commitIndex appliedIndex checkpointIndex
       snapshot { lastIncludedIndex transferredBytes totalBytes }
       logicalCpus backgroundTasks
@@ -227,6 +227,7 @@ mutation SetActiveActivePaused($paused: Boolean!) { setActiveActivePaused(paused
 mutation DeclareWriterLost($input: DeclareWriterLost!) { declareWriterLost(input: $input) { nodeId state peerLost } }
 mutation ResolveActiveActive($input: ResolveObservation!) { resolveActiveActive(input: $input) { requestId conflictId actor table time field revision alternatives chosen } }
 subscription PairChanged { redundancyChanged { pairId localNodeId activeNodeId role state epoch writable requireTwoCopies lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } } }
+mutation TransferLeadership($input: TransferLeadership!) { transferLeadership(input: $input) { leaderId previousLeaderId term } }
 query PairOperation($id: ID!) { redundancyOperation(requestId: $id) { requestId phase epoch activeNodeId errorCode } }
 mutation SwitchActive($input: SwitchActiveInput!) { switchActive(input: $input) { requestId phase epoch activeNodeId errorCode } }
 mutation PromotePassive($input: PromotePassiveInput!) { promotePassive(input: $input) { requestId phase epoch activeNodeId errorCode } }

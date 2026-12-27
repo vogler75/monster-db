@@ -250,9 +250,13 @@ pub async fn cluster(n: &Replica, id: &Identity) -> Result<J> {
         remote(n, target, id, "localNode", &J::Null)
             .await
             .unwrap_or_else(|_| {
+                let status = n.status();
+                let version = status.incompatible_peers.get(&target);
                 json!({
                     "id":target.to_string(),"role":"UNKNOWN",
-                    "voter":n.status().voters.contains(&target),"health":"UNREACHABLE"
+                    "voter":status.voters.contains(&target),
+                    "health":if version.is_some(){"INCOMPATIBLE"}else{"UNREACHABLE"},
+                    "version":version
                 })
             })
     }));

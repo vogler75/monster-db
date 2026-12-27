@@ -166,12 +166,13 @@ The probe descriptions below apply to **majority clusters**. For [active/passive
 | `GET /cluster/status` | Local identity, role, term, leader, membership and log, apply, checkpoint and transfer progress. A fast diagnostics snapshot can be stale during partitions. |
 | `POST /graphql` | [Management contract](management.md) with cluster diagnostics, schema, settings, query execution and paging |
 | `GET /ui/` | Embedded browser application |
+| `POST /graphql` with `transferLeadership` | [Move the leader](#move-the-leader-before-maintenance) before maintenance, by a cluster administrator |
 | `POST /cluster/membership` | Explicit membership operations by a cluster administrator |
 | `POST /cluster/backup` | Binary backup stream by a cluster administrator |
 
 The two content-free health probes, HTTP `/ping` and console assets are public on their respective listeners. The load balancer checks the management port independently for every backend. An isolated leader fails its quorum check. Existing sessions can be closed during failover. Reconnect using the stable address, re-establish session settings and resolve ambiguous outcomes before retrying. Never transparently replay a SQL transaction after a lost commit response. The [compatibility guide](compatibility.md) describes idempotent request handling.
 
-Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including catalog and settings changes. Explicit filters at `warn` or above can suppress these events. Capture the process output, restrict access to logs and monitor available disk, pending data, log flush latency, progress gaps and quorum. The dashboard reads recent per-process metrics. Export externally for a longer audit history. Use the same binary version across voters. Test upgrades and restores on isolated copies before changing production storage.
+Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including catalog and settings changes. Explicit filters at `warn` or above can suppress these events. Capture the process output, restrict access to logs and monitor available disk, pending data, log flush latency, progress gaps and quorum. The dashboard reads recent per-process metrics. Export externally for a longer audit history. Use the same binary version on all nodes. [Other versions are refused](#one-version-on-all-nodes). Test upgrades and restores on isolated copies before changing production storage.
 
 ### Configuration limits
 
@@ -207,11 +208,40 @@ Checkpoints need pending writes. An idle node merges finished days after the nex
 
 **In a cluster** each node merges its own files at its own time. Merging keeps every key, version and deletion marker and adds nothing to the Raft log. File names, counts and sizes can differ between nodes while the logical contents are equal. A node that has fallen too far behind installs the files of the leader.
 
+## One version on all nodes
+
+Nodes name their MonsterDB version in every internal request and answer, and refuse a peer with another version. A mixed cluster could otherwise interpret the same log entry differently. This applies to majority clusters and to both two-node modes. Releases before this check do not name a version. They are refused as `unknown`.
+
+- The log contains one error with both versions, and a message once the versions match again.
+- `/cluster/status` lists refused peers with their version in `incompatible_peers`. GraphQL and the console show the node as `INCOMPATIBLE`.
+- A refused node keeps its data. Install the matching version, start it without `--bootstrap` and it catches up.
+
+Upgrade with a coordinated restart as described [above](#keep-a-standalone-server-or-majority-cluster). Replacing the version on one node at a time leaves that node outside the cluster. A cluster of three stops accepting writes once two versions split it without a majority.
+
+## Move the leader before maintenance
+
+Move the leadership away before stopping the leader of a majority cluster. Clients then see a short pause instead of an election after a failure. Open **Overview → Move leadership** in the console or send this mutation to any voter as a cluster administrator.
+
+```graphql
+mutation {
+  transferLeadership(input: { clusterId: "plant-a", expectedLeaderId: "1", targetNodeId: "2" }) {
+    leaderId
+    term
+  }
+}
+```
+
+1. The leader waits until the selected voter has caught up. Then it holds new writes, transfers the last entries and hands over. Waiting writes continue on the new leader.
+2. Check `leaderId` in the answer. Then stop the old leader and do the maintenance.
+3. Start it without `--bootstrap` and wait until it is ready before you continue with the next node.
+
+Acknowledged writes are never lost. Statements normally just wait. Open transactions can fail and have to be retried. If the selected voter fails, the remaining nodes elect a leader as usual. After an unclear answer check `cluster.leaderId`. A repeated request succeeds once the selected node leads.
+
 ## Return or replace a member
 
 This procedure applies to **majority clusters**. For two nodes follow [active/passive recovery](redundancy.md#switch-and-recover) or [active/active recovery](active-active.md#backup-and-recovery). A returning active/active writer may hold the only copy of changes made offline.
 
-Restart a healthy, previously active member with its original directory. It catches up through log replication or a snapshot and subsequent replay. A snapshot pins the manifest and files at a specific index. Transfers validate file length and SHA-256, reuse already verified files and protect active readers. Local compaction can produce different files on different members. Compare logical contents at a common index.
+Restart a healthy, previously active member with its original directory. It catches up through log replication or a snapshot and subsequent replay. A snapshot pins the manifest and files at a specific index. Transfers validate file length and SHA-256, reuse already verified files and protect active readers. Verification can take as long as it needs while files are being completed. A retry continues with the files that were already checked. Local compaction can produce different files on different members. Compare logical contents at a common index.
 
 If the process reports a damaged segment, a damaged log, a missing metadata store or an identity error, remove it from traffic and preserve its directory. Do not copy live Raft metadata between nodes or edit the data files. Verify the majority's state before replacing a member. With fewer than a majority of healthy original voters, prioritize recovering the original disks. Restore a verified external backup to a separate cluster if necessary.
 

@@ -415,10 +415,28 @@ async function secureCluster() {
     (await http(a, "/internal/status", { method: "POST", headers, port: "raft", peer: b.id })).status,
     403
   )
-  assert.equal(
-    (await http(a, "/internal/status", { method: "POST", headers, port: "raft", peer: leader.id })).status,
-    200
-  )
+  // A certified peer must also name its version. Repeat it from the public status.
+  const status = () => http(a, "/internal/status", { method: "POST", headers, port: "raft", peer: leader.id })
+  assert.equal((await status()).status, 409)
+  headers["x-monster-version"] = (
+    await gql(a, "root", "{capabilities{serverVersion}}")
+  ).data.capabilities.serverVersion
+  assert.equal((await status()).status, 200)
+  // Only an unrestricted administrator can move the leader, through any voter.
+  const move =
+    "mutation Move($input:TransferLeadership!){transferLeadership(input:$input){leaderId previousLeaderId}}"
+  const handover = (n, user, from, to) =>
+    gql(n, user, move, {
+      input: {
+        clusterId: a.config.cluster_id,
+        expectedLeaderId: String(from.id),
+        targetNodeId: String(to.id),
+      },
+    })
+  for (const user of ["observer", "reader", "tenant", "ingest"])
+    assert.equal((await handover(a, user, leader, a)).errors[0].extensions.code, "FORBIDDEN")
+  assert.equal((await handover(a, "root", leader, a)).data?.transferLeadership.leaderId, String(a.id))
+  assert.equal((await handover(b, "root", a, leader)).data?.transferLeadership.leaderId, String(leader.id))
   // The release omits the route. An instrumented build rejects the same
   // request because secure nodes cannot enable fault injection.
   const expectedControlStatus = process.env.MDB_PACKAGE_TEST === "1" ? 404 : 403

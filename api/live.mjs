@@ -476,6 +476,16 @@ await testLab(async (lab, leader) => {
   }
   await lab.ready()
   assert.deepEqual(await call(a, "CheckOperation", { requestId: "valid" }), settings)
+  const from = await lab.ready()
+  const to = lab.live().find((n) => n !== from)
+  const moved = await call(to, "TransferLeadership", {
+    input: {
+      clusterId: from.config.cluster_id,
+      expectedLeaderId: String(from.id),
+      targetNodeId: String(to.id),
+    },
+  })
+  assert.equal(moved.leaderId, String(to.id))
   assert.deepEqual([...used].sort(), Object.keys(operations).sort())
   console.info("PASS all", used.size, "operations, owner failure, isolation and replicated receipts")
 })

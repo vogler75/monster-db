@@ -10,6 +10,7 @@ const server = [
   "data",
   "recovery",
   "membership",
+  "cluster-faults",
   "backup",
   "secure",
   "consistency",

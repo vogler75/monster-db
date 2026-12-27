@@ -55,7 +55,7 @@ use imbl::{OrdMap, OrdSet};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -873,10 +873,9 @@ impl Table {
         }
     }
     pub fn load(
-        dir: &Path,
         image: &TableImage,
         height: u64,
-        loaded: &(dyn Fn(&Segment) + Sync),
+        verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
     ) -> Result<Self> {
         use rayon::prelude::*;
         let mut s = (*image.schema).clone();
@@ -909,7 +908,7 @@ impl Table {
         let load_part = |part: i64, segments: &[Segment]| -> Result<(Partition, u64)> {
             let mut p = Partition::default();
             for meta in segments {
-                let b = Block::open(dir, meta.clone())?;
+                let b = Block::verified_block(verify(meta)?, meta.clone())?;
                 b.index(&table.schema, |key, version, deleted, offset| {
                     if version == 0
                         || version > height
@@ -938,7 +937,6 @@ impl Table {
                     p.index.insert(key, Entry { version, location });
                     Ok(())
                 })?;
-                loaded(meta);
                 p.blocks.push(b);
             }
             let rows = p
@@ -966,9 +964,7 @@ impl Table {
                 if r.version == 0 || r.version > image.last_write || r.version > height {
                     return Err(Error::internal("bad segment version"));
                 }
-                let block = Block::open(dir, r.segment.clone())?;
-                loaded(&r.segment);
-                Ok(block)
+                Block::verified_block(verify(&r.segment)?, r.segment.clone())
             })
             .collect::<Result<Vec<_>>>()?;
         for (r, block) in image.runs.iter().zip(blocks) {

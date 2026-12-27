@@ -216,6 +216,17 @@
           "minLength": 1,
           "pattern": "^[A-Za-z0-9._-]+$"
         },
+        "election": {
+          "description": "Heartbeat and election timing of a majority cluster. Raise it for slow or variable links.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Election"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "node_id": {
           "description": "One-based node ID. A standalone node always uses 1.",
           "type": "integer",
@@ -248,6 +259,37 @@
           },
           "maxItems": 31,
           "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "Election": {
+      "description": "Failure detection between the voters of a majority cluster. Use the same values on all nodes.",
+      "type": "object",
+      "properties": {
+        "heartbeat_ms": {
+          "description": "Interval of the leader's heartbeats, also the time limit for a single replication request. Keep it above the round trip plus the time to sync the log.",
+          "default": 160,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 2000.0,
+          "minimum": 50.0
+        },
+        "timeout_max_ms": {
+          "description": "Longest random wait. At least two heartbeats above timeout_min_ms.",
+          "default": 1200,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 250.0
+        },
+        "timeout_min_ms": {
+          "description": "Shortest wait without a leader before an election. At least three heartbeats.",
+          "default": 650,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 30000.0,
+          "minimum": 150.0
         }
       },
       "additionalProperties": false

@@ -1,9 +1,9 @@
 use super::{
-    Types, Vote,
+    Types,
     cluster::Replica,
+    install,
     log::{decode, encode, err},
-    machine::Manifest,
-    network::AppendWire,
+    network::{AppendWire, VERSION, version},
 };
 use axum::{
     Router,
@@ -14,13 +14,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use futures::StreamExt;
-use openraft::{
-    Snapshot,
-    raft::{AppendEntriesRequest, VoteRequest},
-};
+use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
 use std::{io, sync::atomic::Ordering};
-use tokio::io::AsyncWriteExt;
 
 pub fn router(replica: Replica) -> Router {
     Router::new()
@@ -59,6 +54,22 @@ pub async fn authorize(State(node): State<Replica>, req: Request, next: Next) ->
     if node.net.isolated.load(Ordering::Acquire) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    // Different builds may interpret the same log entry differently. Tell the
+    // sender which version runs here, and refuse everything else.
+    let seen = h.get(VERSION).and_then(|v| v.to_str().ok());
+    let accepted = node.net.accept_version(source.unwrap(), seen).is_ok();
+    let mut response = if accepted {
+        admit(node, source, req, next).await
+    } else {
+        StatusCode::CONFLICT.into_response()
+    };
+    if let Ok(own) = version().parse() {
+        response.headers_mut().insert(VERSION, own);
+    }
+    response
+}
+async fn admit(node: Replica, source: Option<u64>, req: Request, next: Next) -> Response {
+    let h = req.headers();
     if node.config.dual() {
         // Two separate single-voter journals. A partner can never append,
         // vote, install a snapshot or submit an unsequenced command here.
@@ -85,7 +96,11 @@ pub async fn authorize(State(node): State<Replica>, req: Request, next: Next) ->
         let path = req.uri().path();
         if matches!(
             path,
-            "/internal/submit" | "/internal/barrier" | "/internal/membership"
+            "/internal/submit"
+                | "/internal/barrier"
+                | "/internal/membership"
+                | "/internal/handover"
+                | "/internal/transfer-leader"
         ) {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -105,7 +120,12 @@ pub async fn authorize(State(node): State<Replica>, req: Request, next: Next) ->
     // /observe. Keep the general management channel voter-only.
     if matches!(
         req.uri().path(),
-        "/internal/submit" | "/internal/barrier" | "/internal/control" | "/internal/membership"
+        "/internal/submit"
+            | "/internal/barrier"
+            | "/internal/control"
+            | "/internal/membership"
+            | "/internal/handover"
+            | "/internal/transfer-leader"
     ) && !node
         .metrics()
         .committed_membership_config
@@ -150,6 +170,14 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
             .map_err(err)?;
             encode(&result)
         }
+        "transfer-leader" => {
+            let req: TransferLeaderRequest<Types> = decode(body)?;
+            encode(&n.raft.handle_transfer_leader(req).await.map_err(err)?)
+        }
+        "handover" => {
+            let (id, request) = decode(body)?;
+            encode(&super::handover::transfer(n, &id, &request).await)
+        }
         "barrier" => encode(&n.barrier().await),
         "submit" => encode(&n.submit(decode(body)?).await),
         "pair" => n.pair_rpc(body),
@@ -185,133 +213,23 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
 }
 async fn snapshot(State(n): State<Replica>, Path(method): Path<String>, body: Bytes) -> Response {
     let result = match method.as_str() {
-        "start" => start(n, &body).await,
-        "finish" => finish(n, &body).await,
+        "start" => install::start(n, &body).await,
+        "check" => install::check(n, &body).await,
+        "finish" => install::finish(n, &body).await,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     reply(result)
-}
-async fn start(n: Replica, body: &[u8]) -> io::Result<Vec<u8>> {
-    let (vote, manifest): (Vote, Manifest) = decode(body)?;
-    manifest.check(&n.store.disk)?;
-    if manifest.id.len() != 32 || !manifest.id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(err("bad snapshot ID"));
-    }
-    let mut slot = n.receiving.lock().await;
-    let dir = n.store.disk.tables();
-    let parts = manifest.image.files().cloned().collect::<Vec<_>>();
-    // Install the pin set before checking existing files, under the same lock
-    // used for garbage collection. An interrupted attempt is replaced on retry.
-    let pins = parts
-        .iter()
-        .map(|p| p.path(&dir).map_err(err))
-        .collect::<io::Result<_>>()?;
-    n.store.pin_incoming(pins);
-    *slot = None;
-    let (total, done, missing) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-        let mut total = 0u64;
-        let mut done = 0;
-        let mut missing = vec![];
-        for part in parts {
-            total = total
-                .checked_add(part.size)
-                .ok_or_else(|| err("invalid snapshot size"))?;
-            if part.path(&dir).map_err(err)?.exists() {
-                part.verify(&dir).map_err(err)?;
-                done += part.size
-            } else {
-                missing.push(part.hash)
-            }
-        }
-        Ok((total, done, missing))
-    })
-    .await
-    .map_err(err)??;
-    n.store.transfer_bytes.store(done, Ordering::Release);
-    n.store.transfer_total.store(total, Ordering::Release);
-    n.store
-        .transfer_index
-        .store(manifest.image.index, Ordering::Release);
-    *slot = Some((vote, manifest));
-    encode(&missing)
 }
 async fn receive(
     State(n): State<Replica>,
     Path((id, hash)): Path<(String, String)>,
     body: Body,
 ) -> Response {
-    match file(&n, &id, &hash, body).await {
+    match install::file(&n, &id, &hash, body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             tracing::warn!("snapshot segment rejected: {e}");
             StatusCode::BAD_REQUEST.into_response()
         }
     }
-}
-async fn file(n: &Replica, id: &str, hash: &str, body: Body) -> io::Result<()> {
-    let part = {
-        let guard = n.receiving.lock().await;
-        let (_, m) = guard
-            .as_ref()
-            .filter(|(_, m)| m.id == id)
-            .ok_or_else(|| err("inactive snapshot"))?;
-        m.image
-            .files()
-            .find(|p| p.hash == hash)
-            .cloned()
-            .ok_or_else(|| err("unknown snapshot file"))?
-    };
-    let dir = n.store.disk.tables();
-    let tmp = crate::storage::stage(&dir)?;
-    let mut dest = tokio::fs::File::from_std(tmp.reopen()?);
-    let mut stream = body.into_data_stream();
-    let mut left = part.size;
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(err)?;
-        left = left
-            .checked_sub(bytes.len() as u64)
-            .ok_or_else(|| err("oversize segment"))?;
-        dest.write_all(&bytes).await?;
-        #[cfg(feature = "test-controls")]
-        if left > 0 || n.store.transfer_bytes.load(Ordering::Acquire) > 0 {
-            crate::faults::crash(crate::faults::SNAPSHOT);
-        }
-        if n.net.isolated.load(Ordering::Acquire) {
-            return Err(err("network isolated"));
-        }
-    }
-    if left != 0 {
-        return Err(err("incomplete segment"));
-    }
-    dest.flush().await?;
-    drop(dest);
-    let size = part.size;
-    tokio::task::spawn_blocking(move || part.publish(tmp, &dir))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
-    n.store.transfer_bytes.fetch_add(size, Ordering::Release);
-    Ok(())
-}
-async fn finish(n: Replica, body: &[u8]) -> io::Result<Vec<u8>> {
-    let id: String = decode(body)?;
-    let mut slot = n.receiving.lock().await;
-    if slot.as_ref().is_none_or(|(_, m)| id != m.id) {
-        return Err(err("inactive snapshot"));
-    }
-    let (vote, manifest) = slot.take().unwrap();
-    let _install = n.store.work.install.start();
-    let disk = n.store.disk.clone();
-    let meta = manifest.meta.clone();
-    let snapshot = tokio::task::spawn_blocking(move || manifest.load(&disk))
-        .await
-        .map_err(err)??;
-    let response = n
-        .raft
-        .install_full_snapshot(vote, Snapshot { meta, snapshot })
-        .await
-        .map_err(err)?;
-    n.store.transfer_total.store(0, Ordering::Release);
-    n.store.incoming.lock().clear();
-    encode(&response)
 }

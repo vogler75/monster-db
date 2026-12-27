@@ -1,8 +1,9 @@
 use super::{
-    Types, Vote,
+    Types,
+    install::Incoming,
     log::{Disk, Log},
-    machine::{Machine, Manifest, Store},
-    network::Transport,
+    machine::{Machine, Store},
+    network::{SNAPSHOT_STALL, Transport},
 };
 use crate::{
     config::{Config, Peer},
@@ -14,7 +15,7 @@ use openraft::{Raft, RaftMetrics, ReadPolicy, SnapshotPolicy};
 use serde::Serialize;
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
 
@@ -24,6 +25,14 @@ const CLIENT_BYTES: u64 = 256 << 20;
 const PEER_BYTES: u64 = 64 << 20;
 const READ_TIME: Duration = Duration::from_secs(2);
 const WRITE_TIME: Duration = Duration::from_secs(5);
+/// Wait this long for a new leader before a request fails. This covers a
+/// planned handover. Nothing has been proposed at that point.
+const LEADER_TIME: Duration = Duration::from_millis(700);
+
+/// Rejected before the proposal, so the same command can go to the new leader.
+fn moved() -> Error {
+    Error::new("53300", "nothing was committed, leadership changed, retry")
+}
 
 #[derive(Clone)]
 pub struct Replica {
@@ -37,7 +46,7 @@ pub struct Replica {
     pub store: Arc<Store>,
     pub raft: Raft<Types, Machine>,
     pub net: Transport,
-    pub receiving: Arc<tokio::sync::Mutex<Option<(Vote, Manifest)>>>,
+    pub receiving: Arc<tokio::sync::Mutex<Option<Incoming>>>,
     pub writes: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
@@ -58,6 +67,8 @@ pub struct Status {
     pub snapshot_bytes: u64,
     pub snapshot_total: u64,
     pub snapshot_index: u64,
+    /// Peers refused because they run another version.
+    pub incompatible_peers: std::collections::BTreeMap<u64, String>,
 }
 impl Replica {
     pub async fn new(
@@ -87,10 +98,15 @@ impl Replica {
         }
         let options = openraft::Config {
             cluster_name: config.cluster_id.clone(),
-            heartbeat_interval: 160,
-            election_timeout_min: 650,
-            election_timeout_max: 1200,
-            install_snapshot_timeout: if config.pair() { 3_600_000 } else { 120_000 },
+            heartbeat_interval: config.election.heartbeat_ms,
+            election_timeout_min: config.election.timeout_min_ms,
+            election_timeout_max: config.election.timeout_max_ms,
+            // Per file, in addition to the time for its contents.
+            install_snapshot_timeout: if config.pair() {
+                3_600_000
+            } else {
+                SNAPSHOT_STALL.as_millis() as u64
+            },
             max_payload_entries: 64,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(config.checkpoint_interval),
             replication_lag_threshold: config.checkpoint_interval.max(64),
@@ -200,6 +216,7 @@ impl Replica {
             snapshot_bytes: s.transfer_bytes.load(Ordering::Acquire),
             snapshot_total: s.transfer_total.load(Ordering::Acquire),
             snapshot_index: s.transfer_index.load(Ordering::Acquire),
+            incompatible_peers: self.net.incompatible(),
         }
     }
     pub fn leader(&self) -> Result<u64> {
@@ -228,6 +245,36 @@ impl Replica {
         m.current_leader
             .ok_or_else(|| Error::unavailable("leader election in progress"))
     }
+    /// Whether to repeat a step without side effects while the leader changes.
+    async fn unsettled<T: Sync>(&self, result: &Result<T>, since: Instant) -> bool {
+        let wait = matches!(result, Err(e) if e.code == "57P03")
+            && !self.config.single()
+            && !self.config.pair()
+            && !self.config.dual()
+            && !self.net.isolated.load(Ordering::Acquire)
+            && since.elapsed() < LEADER_TIME;
+        if wait {
+            sleep(Duration::from_millis(20)).await;
+        }
+        wait
+    }
+    /// Current position of the log, confirmed by the leader.
+    async fn read_index(&self) -> Result<u64> {
+        let id = self.leader()?;
+        if id == self.config.node_id {
+            return self.barrier().await;
+        }
+        self.net
+            .post::<_, Result<u64>>(
+                id,
+                &self.peer(id)?,
+                "barrier",
+                &(),
+                READ_TIME + Duration::from_millis(300),
+            )
+            .await
+            .map_err(|_| Error::unavailable("leader unreachable"))?
+    }
     pub async fn barrier(&self) -> Result<u64> {
         self.allow_write()?;
         if self.leader()? != self.config.node_id {
@@ -243,7 +290,14 @@ impl Replica {
         Ok(self.store.state.load().index)
     }
     pub async fn submit(&self, command: Command) -> Result<Applied> {
-        let _proposal = self.proposals.read().await;
+        let proposal = self.proposals.read().await;
+        self.propose(proposal, command).await
+    }
+    async fn propose(
+        &self,
+        _proposal: tokio::sync::RwLockReadGuard<'_, ()>,
+        command: Command,
+    ) -> Result<Applied> {
         self.allow_write()?;
         if self.dual.is_some() {
             let cmd = self.prepare_publish(command)?;
@@ -256,7 +310,7 @@ impl Replica {
     }
     pub(super) async fn local_commit(&self, command: Command) -> Result<Applied> {
         if self.leader()? != self.config.node_id {
-            return Err(Error::unavailable("leadership changed"));
+            return Err(moved());
         }
         // Startup, backups and connections without a database name rely on it.
         if command.db == self.config.database
@@ -362,20 +416,12 @@ impl Backend for Replica {
             }
             return Ok(s);
         }
-        let id = self.leader()?;
-        let height = if id == self.config.node_id {
-            self.barrier().await?
-        } else {
-            self.net
-                .post::<_, Result<u64>>(
-                    id,
-                    &self.peer(id)?,
-                    "barrier",
-                    &(),
-                    READ_TIME + Duration::from_millis(300),
-                )
-                .await
-                .map_err(|_| Error::unavailable("leader unreachable"))??
+        let begun = Instant::now();
+        let height = loop {
+            let result = self.read_index().await;
+            if !self.unsettled(&result, begun).await {
+                break result?;
+            }
         };
         timeout(READ_TIME, async {
             loop {
@@ -391,25 +437,44 @@ impl Backend for Replica {
     }
     async fn commit(&self, command: Command) -> Result<Applied> {
         self.allow_write()?;
-        let id = self.leader()?;
-        if id == self.config.node_id {
-            return self.submit(command).await;
+        let begun = Instant::now();
+        while self.unsettled(&self.leader(), begun).await {}
+        let mut retry = !self.config.pair() && !self.config.dual();
+        loop {
+            let id = self.leader()?;
+            if id == self.config.node_id {
+                // A planned handover may finish while this write waits.
+                let proposal = self.proposals.read().await;
+                if retry && self.leader()? != id {
+                    retry = false;
+                    continue;
+                }
+                return self.propose(proposal, command).await;
+            }
+            if self.config.pair() {
+                return Err(Error::new("25006", "pair writes are never forwarded"));
+            }
+            command.check_size()?;
+            let result: Result<Applied> = self
+                .net
+                .post(
+                    id,
+                    &self.peer(id)?,
+                    "submit",
+                    &command,
+                    WRITE_TIME + Duration::from_millis(500),
+                )
+                .await
+                .map_err(|_| {
+                    Error::unavailable("commit outcome unknown after leader connection failure")
+                })?;
+            if retry && result.as_ref().is_err_and(|e| *e == moved()) {
+                retry = false;
+                // The old leader has already seen the new one.
+                sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            return result;
         }
-        if self.config.pair() {
-            return Err(Error::new("25006", "pair writes are never forwarded"));
-        }
-        command.check_size()?;
-        self.net
-            .post(
-                id,
-                &self.peer(id)?,
-                "submit",
-                &command,
-                WRITE_TIME + Duration::from_millis(500),
-            )
-            .await
-            .map_err(|_| {
-                Error::unavailable("commit outcome unknown after leader connection failure")
-            })?
     }
 }

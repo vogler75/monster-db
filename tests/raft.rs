@@ -78,6 +78,7 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
             pair_timeout: None,
             pair_two_copies: false,
             active_active: None,
+            election: Default::default(),
             graphql: Default::default(),
             cluster_id: "internal-test".into(),
             node_id: id,

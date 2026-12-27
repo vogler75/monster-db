@@ -50,7 +50,8 @@ impl Manifest {
         Ok(())
     }
     pub fn load(self, disk: &Disk) -> io::Result<Package> {
-        self.load_with(disk, &|_| {})
+        let dir = disk.tables();
+        self.load_with(disk, &|part| part.verify(&dir))
     }
     /// Load at server start. This checksums every file and can take minutes,
     /// so report progress at regular intervals.
@@ -64,7 +65,9 @@ impl Manifest {
             mib(size)
         );
         let progress = Mutex::new((0u64, 0u64, Instant::now()));
+        let dir = disk.tables();
         self.load_with(disk, &|f| {
+            let path = f.verify(&dir)?;
             let mut progress = progress.lock();
             let (files, bytes, last) = &mut *progress;
             *files += 1;
@@ -78,15 +81,16 @@ impl Manifest {
                     *bytes as f64 * 100. / size.max(1) as f64
                 );
             }
+            Ok(path)
         })
     }
-    fn load_with(
+    pub(super) fn load_with(
         self,
         disk: &Disk,
-        loaded: &(dyn Fn(&crate::storage::Segment) + Sync),
+        verify: &(dyn Fn(&crate::storage::Segment) -> crate::error::Result<PathBuf> + Sync),
     ) -> io::Result<Package> {
         self.check(disk)?;
-        let state = self.image.load_with(&disk.tables(), loaded).map_err(err)?;
+        let state = self.image.load_with(&disk.tables(), verify).map_err(err)?;
         Ok(Package {
             manifest: Arc::new(self),
             state: Arc::new(state),
@@ -126,6 +130,7 @@ pub struct Store {
     /// Also protect already verified segments on the receiving side until
     /// OpenRaft has finished accepting the snapshot.
     pub incoming: Mutex<HashSet<PathBuf>>,
+    pub checked: crate::storage::Checked,
     pub checkpoint: AtomicU64,
     pub points: AtomicU64,
     pub transfer_bytes: AtomicU64,
@@ -207,6 +212,7 @@ impl Store {
             compaction_requested: AtomicU64::new(0),
             compaction_published: AtomicU64::new(0),
             incoming: Mutex::new(HashSet::new()),
+            checked: Default::default(),
             checkpoint: AtomicU64::new(height),
             points: AtomicU64::new(0),
             transfer_bytes: AtomicU64::new(0),

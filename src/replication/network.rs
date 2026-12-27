@@ -2,6 +2,7 @@
 //! Snapshots use a manifest, streamed Parquet files and a final installation.
 use super::{
     LogId, Types, Vote,
+    install::Reply,
     log::{decode, encode, err},
     machine::{Manifest, Package},
 };
@@ -14,8 +15,8 @@ use openraft::{
     errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::RPCOption,
     raft::{
-        AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendError, VoteRequest,
-        VoteResponse,
+        AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendError,
+        TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
     },
 };
 use reqwest::RequestBuilder;
@@ -30,6 +31,25 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::io::ReaderStream;
+
+/// Every internal request and response names the build of its sender.
+pub const VERSION: &str = "x-monster-version";
+pub fn version() -> &'static str {
+    #[cfg(feature = "test-controls")]
+    if crate::faults::other_version() {
+        return "0.0.0-test";
+    }
+    env!("CARGO_PKG_VERSION")
+}
+/// Limit for one step of a snapshot transfer without progress. The time for
+/// file contents is added separately.
+#[cfg(not(feature = "test-controls"))]
+pub const SNAPSHOT_STALL: Duration = Duration::from_secs(120);
+#[cfg(feature = "test-controls")]
+pub const SNAPSHOT_STALL: Duration = Duration::from_secs(4);
+/// Assume at least this rate when a receiver reads a single large file.
+const CHECK_RATE: u64 = 8 << 20;
+const POLL: Duration = Duration::from_secs(5);
 
 pub type AppendWire = Result<Option<LogId>, StreamAppendError<Types>>;
 
@@ -46,6 +66,8 @@ pub struct Transport {
     pub contract: String,
     pub pair_epoch: Arc<AtomicU64>,
     pub isolated: Arc<AtomicBool>,
+    /// Peers that run another build, with their version.
+    incompatible: Arc<parking_lot::Mutex<BTreeMap<u64, String>>>,
     // Heartbeats and replication use distinct Links, which Raft may recreate.
     reachability: Arc<parking_lot::Mutex<BTreeMap<u64, Reachability>>>,
     next_snapshot_chunk: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
@@ -89,6 +111,7 @@ impl Transport {
             config: cfg,
             pair_epoch: Arc::new(AtomicU64::new(0)),
             isolated: Arc::new(AtomicBool::new(false)),
+            incompatible: Default::default(),
             reachability: Default::default(),
             next_snapshot_chunk: Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())),
         }
@@ -116,6 +139,66 @@ impl Transport {
             }
         }
     }
+    /// Compare the peer's build with this one. Log each change once.
+    pub fn accept_version(&self, id: u64, seen: Option<&str>) -> io::Result<()> {
+        let own = version();
+        let node = self.config.node_id;
+        let mut peers = self.incompatible.lock();
+        if seen == Some(own) {
+            if peers.remove(&id).is_some() {
+                tracing::info!(
+                    node,
+                    peer = id,
+                    version = own,
+                    "peer runs the same version again"
+                );
+            }
+            return Ok(());
+        }
+        // Releases before this check do not name their version. Quote only
+        // plain text in logs and status.
+        let seen = seen
+            .filter(|v| {
+                v.len() <= 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+            })
+            .unwrap_or("unknown");
+        if peers.get(&id).is_none_or(|v| v != seen) {
+            tracing::error!(
+                node,
+                peer = id,
+                version = own,
+                peer_version = seen,
+                "refusing a peer with another MonsterDB version, install the same version on all nodes"
+            );
+            peers.insert(id, seen.into());
+        }
+        Err(err(format!(
+            "node {id} runs MonsterDB {seen}, this node runs {own}"
+        )))
+    }
+    pub fn incompatible(&self) -> BTreeMap<u64, String> {
+        self.incompatible.lock().clone()
+    }
+    /// Send a request and accept only a successful answer of the same build.
+    async fn send(&self, id: u64, request: RequestBuilder) -> io::Result<reqwest::Response> {
+        let response = request.send().await.map_err(|e| {
+            // The process is gone, possibly for its upgrade.
+            if e.is_connect() {
+                self.incompatible.lock().remove(&id);
+            }
+            err(e)
+        })?;
+        let seen = response
+            .headers()
+            .get(VERSION)
+            .and_then(|v| v.to_str().ok());
+        if seen.is_some() || response.status().is_success() {
+            self.accept_version(id, seen)?;
+        }
+        response.error_for_status().map_err(err)
+    }
     pub fn request(&self, id: u64, p: &Peer, path: &str) -> io::Result<RequestBuilder> {
         if self.isolated.load(Ordering::Acquire) {
             return Err(err("network isolated"));
@@ -129,6 +212,7 @@ impl Transport {
             .for_node(id, self.config.local())?
             .post(format!("{scheme}://{}/internal/{path}", p.raft))
             .header("x-monster-cluster", &self.config.cluster_id)
+            .header(VERSION, version())
             .header("x-monster-pair", &self.contract)
             .header("x-monster-source", self.config.node_id)
             .header("x-monster-epoch", self.pair_epoch.load(Ordering::Acquire))
@@ -142,15 +226,11 @@ impl Transport {
         value: &T,
         timeout: Duration,
     ) -> io::Result<R> {
-        let res = self
+        let request = self
             .request(id, p, path)?
             .timeout(timeout)
-            .body(encode(value)?)
-            .send()
-            .await
-            .map_err(err)?
-            .error_for_status()
-            .map_err(err)?;
+            .body(encode(value)?);
+        let res = self.send(id, request).await?;
         let bytes = res.bytes().await.map_err(err)?;
         decode(&bytes)
     }
@@ -186,10 +266,17 @@ impl Link {
         timeout: Duration,
     ) -> io::Result<SnapshotResponse<Types>> {
         let m: &Manifest = &p.manifest;
-        let need: Vec<String> = self
+        let largest = p.state.files().map(|b| b.meta.size).max().unwrap_or(0);
+        let stall = SNAPSHOT_STALL + Duration::from_secs(largest / CHECK_RATE);
+        // Send the manifest once. It can be large.
+        let first: Reply<Vec<String>> = self
             .net
             .post(self.id, &self.peer, "snapshot/start", &(vote, m), timeout)
             .await?;
+        let need = match first.map_err(err)?.result {
+            Some(need) => need,
+            None => self.staged("snapshot/check", &m.id, stall).await?,
+        };
         let pieces = p
             .state
             .files()
@@ -218,7 +305,8 @@ impl Link {
                 }
             });
             let body = reqwest::Body::wrap_stream(stream);
-            self.net
+            let request = self
+                .net
                 .request(
                     self.id,
                     &self.peer,
@@ -226,17 +314,49 @@ impl Link {
                 )?
                 .timeout(timeout.saturating_add(Duration::from_secs(b.meta.size.div_ceil(rate))))
                 .header("content-length", b.meta.size)
-                .body(body)
-                .send()
-                .await
-                .map_err(err)?
-                .error_for_status()
-                .map_err(err)?;
+                .body(body);
+            self.net.send(self.id, request).await?;
             tokio::task::yield_now().await;
         }
-        self.net
-            .post(self.id, &self.peer, "snapshot/finish", &m.id, timeout)
-            .await
+        self.staged("snapshot/finish", &m.id, stall).await
+    }
+    /// Poll one step of the receiver. It can take any time while it advances.
+    /// After an error Raft starts over and the receiver reuses finished work.
+    async fn staged<R: DeserializeOwned>(
+        &self,
+        path: &str,
+        id: &String,
+        stall: Duration,
+    ) -> io::Result<R> {
+        let mut progress = (Instant::now(), 0);
+        let mut failing = None;
+        loop {
+            let reply = self
+                .net
+                .post::<_, Reply<R>>(self.id, &self.peer, path, id, POLL)
+                .await;
+            match reply {
+                Ok(reply) => {
+                    let step = reply.map_err(err)?;
+                    if let Some(result) = step.result {
+                        return Ok(result);
+                    }
+                    failing = None;
+                    if step.files > progress.1 {
+                        progress = (Instant::now(), step.files);
+                    }
+                }
+                Err(e) => {
+                    if failing.get_or_insert_with(Instant::now).elapsed() > POLL {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            if progress.0.elapsed() > stall {
+                return Err(err("the receiver of the snapshot makes no progress"));
+            }
+        }
     }
 }
 impl RaftNetworkV2<Types> for Link {
@@ -279,6 +399,19 @@ impl RaftNetworkV2<Types> for Link {
         opt: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
         self.send("pre-vote", &rpc, opt.hard_ttl()).await
+    }
+    async fn transfer_leader(
+        &mut self,
+        rpc: TransferLeaderRequest<Types>,
+        opt: RPCOption,
+    ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        // A pair moves its vote through its own switch.
+        if self.net.config.pair() {
+            return Err(RPCError::Unreachable(Unreachable::new(&err(
+                "not used in pair mode",
+            ))));
+        }
+        self.send("transfer-leader", &rpc, opt.hard_ttl()).await
     }
     async fn full_snapshot(
         &mut self,

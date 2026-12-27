@@ -152,6 +152,12 @@ function statusNotice(cluster, pair, localNode) {
       return "Checking the active node. The latest replication status could not be confirmed."
     return null
   }
+  const other = cluster.nodes.filter((n) => n.health === "INCOMPATIBLE")
+  if (other.length)
+    return (
+      other.map((n) => "Node " + n.id + " runs MonsterDB " + (n.version || "unknown")).join(". ") +
+      ". Replication is refused until all nodes run the same version."
+    )
   if (cluster.quorum === "AVAILABLE") return null
   if (cluster.quorum === "UNKNOWN" && cluster.term === "0") return uninitialized(cluster)
   return (
@@ -481,13 +487,15 @@ function nodeWork(n) {
       pill(role, role === "Active" || role === "Leader" ? "blue" : ""),
       local && span("muted", "Local")
     ),
-    n.health !== "UNREACHABLE" &&
+    !["UNREACHABLE", "INCOMPATIBLE"].includes(n.health) &&
       el(
         "span",
         { class: "cpu", title: "Process CPU in busy cores and share of available logical CPUs" },
         cpuUsage(n)
       )
   )
+  if (n.health === "INCOMPATIBLE")
+    return div("node-work", heading, note("Refused · runs MonsterDB " + (n.version || "unknown")))
   if (n.health === "UNREACHABLE") return div("node-work", heading, note("Unreachable · activity unknown"))
   const tags = n.tagIndexes
   const job = tags?.current
@@ -564,6 +572,40 @@ function nodeTable(cluster) {
       )
     )
   }
+  const majority = !state.status.redundancy && cluster.nodes.length > 1
+  const movable =
+    majority &&
+    !disconnected &&
+    cluster.quorum === "AVAILABLE" &&
+    state.status.viewer.permissions.includes("CONFIG_WRITE")
+  const handOver = () => {
+    const targets = cluster.nodes.filter((n) => n.voter && n.ready && n.id !== cluster.leaderId)
+    const target = select(targets.map((n) => [n.id, "Node " + n.id]))
+    dialog(
+      "Move leadership",
+      [
+        note(
+          "Node " +
+            cluster.leaderId +
+            " leads now. Writes wait briefly and continue on the new leader. Open transactions may have to be retried."
+        ),
+        field("New leader", target),
+      ],
+      {
+        ok: "Move leadership",
+        submit: async () => {
+          const input = {
+            clusterId: cluster.id,
+            expectedLeaderId: cluster.leaderId,
+            targetNodeId: target.value,
+          }
+          const { transferLeadership: result } = await api("TransferLeadership", { input })
+          toast("Node " + result.leaderId + " leads the cluster")
+          await refresh(true)
+        },
+      }
+    )
+  }
   const latest = cluster.nodes.find((n) => n.id === cluster.leaderId)?.commitIndex
   const rows = cluster.nodes.map((n) => {
     const lag = latest != null && n.appliedIndex != null ? BigInt(latest) - BigInt(n.appliedIndex) : null
@@ -604,6 +646,9 @@ function nodeTable(cluster) {
       ],
       rows
     ),
+    movable &&
+      cluster.nodes.some((n) => n.voter && n.ready && n.id !== cluster.leaderId) &&
+      button("Move leadership", handOver, "network"),
     span(
       "muted",
       "Term " +

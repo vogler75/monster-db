@@ -77,6 +77,12 @@ type Mutation {
   promotePassive(input: PromotePassiveInput!): RedundancyOperation!
   confirmActive(input: ConfirmActiveInput!): RedundancyOperation!
 
+  """
+  Moves the leadership of a majority cluster to another voter, for example before maintenance.
+  Any voter accepts the request. Requires a cluster administrator.
+  """
+  transferLeadership(input: TransferLeadership!): LeadershipTransfer!
+
   createDatabase(input: CreateDatabase!): Receipt!
   createTable(input: CreateTable!): Receipt!
   addColumn(input: AddColumn!): Receipt!
@@ -250,8 +256,28 @@ type Capabilities {
 }
 
 enum NodeRole { LEADER FOLLOWER LEARNER CANDIDATE UNKNOWN }
-enum Health { HEALTHY DEGRADED UNREACHABLE UNKNOWN }
+enum Health {
+  HEALTHY
+  DEGRADED
+  UNREACHABLE
+  "Refused because the node runs another MonsterDB version. See Node.version."
+  INCOMPATIBLE
+  UNKNOWN
+}
 enum Quorum { AVAILABLE UNAVAILABLE UNKNOWN }
+
+input TransferLeadership {
+  clusterId: ID!
+  "The request fails with REVISION_CONFLICT if another node leads. It succeeds if the target already does."
+  expectedLeaderId: ID!
+  "A reachable voter. It first has to catch up."
+  targetNodeId: ID!
+}
+type LeadershipTransfer {
+  leaderId: ID!
+  previousLeaderId: ID!
+  term: UInt64!
+}
 
 type Cluster {
   id: ID!

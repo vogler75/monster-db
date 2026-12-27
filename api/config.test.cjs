@@ -52,6 +52,22 @@ test("active-active examples use separate storage and the same peer contract", (
   }
 })
 
+test("a cluster can set its election timing", () => {
+  const node = example("cluster")
+  node.cluster.election = { heartbeat_ms: 400, timeout_min_ms: 2000, timeout_max_ms: 4000 }
+  assert(check(node), JSON.stringify(check.errors))
+  for (const [key, value] of [
+    ["heartbeat_ms", 49],
+    ["timeout_min_ms", 30001],
+    ["timeout_max_ms", 60001],
+    ["timeout_ms", 1000],
+  ]) {
+    const wrong = example("cluster")
+    wrong.cluster.election = { [key]: value }
+    assert.equal(check(wrong), false, key)
+  }
+})
+
 test("a pair can require two copies", () => {
   const node = example("pair")
   node.cluster.pair.require_two_copies = true
