@@ -2,15 +2,13 @@ use super::*;
 use crate::{
     engine::{REQUEST_RETENTION, Token},
     ingest,
-    schema::{Column, Conflicts, Role, Schema},
+    schema::{Column, Role, Schema},
     value::{Kind, Value},
 };
+use std::sync::Arc;
 
 fn pair() -> (State, State) {
-    pair_with(Some(Conflicts::Review))
-}
-fn pair_with(conflicts: Option<Conflicts>) -> (State, State) {
-    let mut schema = Schema::new(
+    let schema = Schema::new(
         "sensor",
         true,
         vec![
@@ -25,7 +23,6 @@ fn pair_with(conflicts: Option<Conflicts>) -> (State, State) {
         vec![],
     )
     .unwrap();
-    schema.conflicts = conflicts;
     let mut state = State::initial("plant");
     state
         .apply(
@@ -257,7 +254,7 @@ fn sql_tombstones_survive_checkpoint_partial_delivery_and_stale_transactions() {
     assert!(deliver(&mut a, &forged).is_err());
 }
 #[test]
-fn union_independent_of_order_and_late_duplicate() {
+fn last_commit_wins_at_equal_clocks_and_late_duplicates_are_rejected() {
     for order in [
         [1, 2, 3],
         [1, 3, 2],
@@ -276,31 +273,17 @@ fn union_independent_of_order_and_late_duplicate() {
         exchange(&mut b, &mut a);
         exchange(&mut a, &mut b);
         assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
-        assert_eq!(read(&a)[3..5], [Value::Null, Value::Int(17)]);
-        assert_eq!(a.table("plant", "sensor").unwrap().rows, 2);
-        let (cell, field) = j(&a).disputed().next().unwrap();
+        // All clocks are equal, so the writer with more commits is newer.
         assert_eq!(
-            field.candidates,
-            vec![Value::Float(1.), Value::Float(2.), Value::Float(3.)]
+            read(&a)[3..5],
+            [Value::Float(order[2] as f64), Value::Int(17)]
         );
-        let decision = Resolution {
-            request: "resolution".into(),
-            actor: "admin".into(),
-            cell: cell.clone(),
-            expected: field.fingerprint(cell).unwrap(),
-            revision: 1,
-            alternatives: field.candidates.clone(),
-            chosen: Value::Float(2.),
-            candidate_index: 1,
-        };
-        let cmd = Command::new("plant", a.index, vec![Change::Resolve(Box::new(decision))]);
-        publish(&mut a, cmd).unwrap();
+        assert_eq!(a.table("plant", "sensor").unwrap().rows, 2);
         put(&mut b, "sensor,tag=x value=3.0 1");
         exchange(&mut a, &mut b);
         exchange(&mut b, &mut a);
         assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
-        assert_eq!(read(&a)[3], Value::Float(2.));
-        assert_eq!(j(&a).conflicts, 0);
+        assert_eq!(read(&a)[3], Value::Float(3.));
         assert!(deliver(&mut b, &before[0]).is_err());
     }
 }
@@ -320,7 +303,8 @@ fn explicit_null_json_null_raw_text_and_generated_identity() {
         ]],
     )
     .unwrap();
-    let cmd = Command::new("plant", a.index, vec![obs]);
+    let mut cmd = Command::new("plant", a.index, vec![obs]);
+    cmd.issued = 50;
     publish(&mut a, cmd).unwrap();
     put(
         &mut b,
@@ -328,10 +312,10 @@ fn explicit_null_json_null_raw_text_and_generated_identity() {
     );
     exchange(&mut a, &mut b);
     exchange(&mut b, &mut a);
-    assert_eq!(j(&a).conflicts, 3);
-    assert_eq!(read(&a)[4], Value::Int(7));
+    // Node 2 committed last, so its values replace both kinds of null.
+    assert_eq!(read(&a)[3..5], [Value::Float(1.), Value::Int(7)]);
+    assert_eq!(read(&a)[6].text(), Some("null"));
     assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
-    assert_eq!(j(&b).fields.len(), 3);
 }
 
 #[test]
@@ -365,7 +349,6 @@ fn packs_survive_partial_delivery_crash_checkpoint_races_and_corruption() {
     for t in 0..310 {
         put(&mut a, &format!("sensor,tag=x value=0.0 {t}"));
     }
-    assert_eq!(j(&a).fields.len(), 0);
     let (saved, image) = a.checkpoint(dir, true).unwrap();
     assert_eq!(j(&saved).files().count(), 2);
     let first = j(&a).window(1).unwrap();
@@ -473,7 +456,7 @@ fn survivor_exports_undelivered_changes_without_the_lost_peer() {
     exchange(&mut b, &mut a);
     let c = sql_write(&a, 90, &[(5, Some(55))]);
     publish(&mut a, c).unwrap();
-    assert!(j(&a).queued() > 0 && j(&a).conflicts == 1);
+    assert!(j(&a).queued() > 0);
     let dir = tempfile::tempdir().unwrap();
     let (_, mut image) = a.checkpoint(dir.path(), false).unwrap();
     let mut dual = image.dual.take().unwrap();
@@ -481,7 +464,7 @@ fn survivor_exports_undelivered_changes_without_the_lost_peer() {
     let cut = j(&a).heads.clone();
     assert!(dual.clone().for_export(Some(&cut)).is_err());
     dual.for_export(None).unwrap();
-    assert!(dual.files().next().is_none() && !dual.resolved());
+    assert!(dual.files().next().is_none() && dual.delivered());
     let writers = [1, 2].map(|writer| {
         let policy = Policy { writer, owner: 1 };
         let mut journal = dual.clone().seed(policy, "next".into()).unwrap();
@@ -491,28 +474,13 @@ fn survivor_exports_undelivered_changes_without_the_lost_peer() {
     let [mut x, mut y] = writers;
     j(&x).validate_catalog(&x).unwrap();
     assert_eq!(scalar(&y, 5), Some(Value::Int(55)));
-    assert_eq!(j(&y).conflicts, 1);
+    assert_eq!(read(&y)[3], Value::Float(2.));
     assert_eq!(x.active_digest().unwrap(), y.active_digest().unwrap());
     let c = sql_write(&y, 95, &[(5, Some(56))]);
     publish(&mut y, c).unwrap();
     exchange(&mut y, &mut x);
     assert_eq!(scalar(&x, 5), Some(Value::Int(56)));
     assert_eq!(x.active_digest().unwrap(), y.active_digest().unwrap());
-}
-
-#[test]
-fn cap_new_candidates_without_losing_the_partner_stream() {
-    let (mut a, mut b) = pair();
-    for i in 0..64 {
-        put(&mut a, &format!("sensor,tag=x value={i}.0 1"));
-    }
-    let cmd = proposal(&a, "sensor,tag=x value=64.0 1");
-    assert!(publish(&mut a, cmd).is_err());
-    put(&mut b, "sensor,tag=x value=65.0 1");
-    exchange(&mut a, &mut b);
-    exchange(&mut b, &mut a);
-    assert_eq!(j(&b).disputed().next().unwrap().1.candidates.len(), 65);
-    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
 }
 
 #[test]
@@ -628,7 +596,7 @@ fn observe(s: &State, nanos: i64, points: &[(i64, Vec<(usize, Value)>)]) -> Comm
 #[test]
 fn newest_measurement_wins_and_fields_complement_each_other() {
     for reverse in [false, true] {
-        let (mut a, mut b) = pair_with(Some(Conflicts::Latest));
+        let (mut a, mut b) = pair();
         let early = observe(
             &a,
             100,
@@ -646,7 +614,6 @@ fn newest_measurement_wins_and_fields_complement_each_other() {
         }
         for s in [&a, &b] {
             assert_eq!(read(s)[3..5], [Value::Float(18.), Value::Int(5)]);
-            assert_eq!((j(s).conflicts, j(s).fields.len()), (0, 0));
         }
         assert_eq!(j(&b).sql.skipped_fields, 1);
         assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
@@ -678,7 +645,7 @@ fn newest_measurement_wins_and_fields_complement_each_other() {
 #[test]
 fn newest_measurements_match_a_full_history_oracle() {
     // The oracle keeps the stamp of every field forever.
-    let (mut a, mut b) = pair_with(Some(Conflicts::Latest));
+    let (mut a, mut b) = pair();
     let mut expected = std::collections::BTreeMap::new();
     let mut rnd = 98765u64;
     let mut rand = || {
@@ -763,76 +730,97 @@ fn newest_measurements_match_a_full_history_oracle() {
 }
 
 #[test]
-fn tables_choose_their_rule_at_creation_and_keep_it_on_replay() {
-    let (mut a, mut b) = pair_with(None);
-    // A table of an older build keeps the review in an existing pair.
-    assert!(!a.table("plant", "sensor").unwrap().schema.latest());
-    put(&mut a, "sensor,tag=x value=1.0 1");
-    put(&mut b, "sensor,tag=x value=2.0 1");
+fn required_fields_are_writable_on_both_nodes() {
+    let (mut a, mut b) = pair();
+    let schema = Schema::new(
+        "level",
+        true,
+        vec![
+            Column::new("time", Kind::Time, Role::Time),
+            Column::new("value", Kind::I64, Role::Field).required(),
+            Column::new("other", Kind::I64, Role::Field),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let cmd = crate::sql::ddl::create(&a, "plant", schema).unwrap();
+    publish(&mut a, cmd).unwrap();
     exchange(&mut a, &mut b);
-    exchange(&mut b, &mut a);
-    assert_eq!((j(&a).conflicts, j(&b).conflicts), (1, 1));
-    let schema = |name: &str, conflicts| {
-        let mut s = Schema::new(
-            name,
-            true,
-            vec![
-                Column::new("time", Kind::Time, Role::Time),
-                Column::new("value", Kind::I64, Role::Field).required(),
-                Column::new("other", Kind::I64, Role::Field),
-            ],
-            vec![],
-        )
-        .unwrap();
-        s.conflicts = conflicts;
-        s
-    };
-    for (name, conflicts) in [("latest", None), ("review", Some(Conflicts::Review))] {
-        let cmd = crate::sql::ddl::create(&a, "plant", schema(name, conflicts)).unwrap();
-        publish(&mut a, cmd).unwrap();
-        exchange(&mut a, &mut b);
-    }
-    // Both writers accept required fields when the newest value wins.
-    let s = &b.table("plant", "latest").unwrap().schema;
-    assert_eq!(s.conflicts, Some(Conflicts::Latest));
-    let missing = proposal(&b, "latest other=1i 5");
+    let missing = proposal(&b, "level other=1i 5");
     assert_eq!(publish(&mut b, missing).unwrap_err().code, "23502");
-    put(&mut b, "latest value=1i 5");
+    put(&mut b, "level value=1i 5");
     exchange(&mut b, &mut a);
-    put(&mut a, "latest other=3i 5");
-    put(&mut b, "latest value=2i 5");
+    put(&mut a, "level other=3i 5");
+    put(&mut b, "level value=2i 5");
     exchange(&mut a, &mut b);
     exchange(&mut b, &mut a);
     for s in [&a, &b] {
-        let t = s.table("plant", "latest").unwrap();
+        let t = s.table("plant", "level").unwrap();
         let key = t.schema.key(&[Value::Time(5)]).unwrap();
         assert_eq!(
             t.get(&key).unwrap().unwrap()[1..],
             [Value::Int(2), Value::Int(3)]
         );
     }
-    let review = proposal(&b, "review value=1i 5");
-    assert_eq!(publish(&mut b, review).unwrap_err().code, "25006");
     assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
 }
 
+/// Metadata as 0.4 wrote it. Records are positional.
 #[test]
-fn restore_gives_older_tables_a_rule_without_losing_disputes() {
-    for disputed in [false, true] {
-        let (mut a, mut b) = pair_with(None);
-        put(&mut a, "sensor,tag=x value=1.0 1");
-        if disputed {
-            put(&mut b, "sensor,tag=x value=2.0 1");
+fn archives_of_the_former_review_load_once_every_dispute_is_decided() {
+    let (mut a, _) = pair();
+    put(&mut a, "sensor,tag=x value=1.0 1");
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut image) = a.checkpoint(dir.path(), false).unwrap();
+    let mut dual = image.dual.take().unwrap();
+    dual.for_export(None).unwrap();
+    let key = a
+        .table("plant", "sensor")
+        .unwrap()
+        .schema
+        .key(&[Value::Time(1), Value::Text("x".into())])
+        .unwrap();
+    let cell = ("plant", "sensor", key, 3usize);
+    let zero = Position::default();
+    for disputes in [0u64, 1] {
+        let field = (0u64, vec![Value::Float(1.), Value::Float(2.)]);
+        let old = (
+            Policy {
+                writer: 1,
+                owner: 1,
+            },
+            "seed",
+            [&zero, &zero],
+            &zero,
+            vec![(&cell, &field)]
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            disputes,
+            std::collections::BTreeMap::<String, u8>::new(),
+            std::collections::BTreeMap::from([("request", ("admin", &cell, 1u64))]),
+            Vec::<(String, String, i64)>::new(),
+            None::<i64>,
+            (std::collections::BTreeMap::<u64, u8>::new(), 0u64),
+        );
+        let bytes = encode(&(old, Vec::<u8>::new())).unwrap();
+        let snapshot: Snapshot = decode(&bytes).unwrap();
+        assert!(snapshot.delivered());
+        let policy = Policy {
+            writer: 2,
+            owner: 1,
+        };
+        let seeded = snapshot
+            .seed(policy, "next".into())
+            .unwrap()
+            .checkpoint(dir.path())
+            .unwrap();
+        image.dual = Some(seeded);
+        let loaded = image.load(dir.path());
+        if disputes == 0 {
+            assert_eq!(read(&loaded.unwrap())[3], Value::Float(1.));
+        } else {
+            let e = loaded.unwrap_err().to_string();
+            assert!(e.contains("1 disputed measurement fields"), "{e}");
         }
-        exchange(&mut a, &mut b);
-        exchange(&mut b, &mut a);
-        let dir = tempfile::tempdir().unwrap();
-        let (_, mut image) = a.checkpoint(dir.path(), false).unwrap();
-        crate::backup::choose_conflicts(&mut image);
-        let restored = image.load(dir.path()).unwrap();
-        j(&restored).validate_catalog(&restored).unwrap();
-        assert_eq!(j(&restored).conflicts, disputed as u64);
-        let schema = &restored.table("plant", "sensor").unwrap().schema;
-        assert_eq!(schema.latest(), !disputed);
     }
 }

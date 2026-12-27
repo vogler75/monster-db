@@ -185,7 +185,7 @@ function chrome() {
   const pair = state.status.redundancy
   const healthy =
     valid &&
-    (!dual || (dual.connected && dual.acceptingWrites && dual.conflictCount === "0")) &&
+    (!dual || (dual.connected && dual.acceptingWrites)) &&
     (!pair || pair.state === "IN_SYNC") &&
     cluster.nodes.every((n) => n.health === "HEALTHY")
   const label = disconnected ? "Disconnected" : healthy ? "Healthy" : valid ? "Degraded" : "No quorum"

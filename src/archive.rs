@@ -179,7 +179,6 @@ impl Archive {
             columns,
             primary: vec![],
             revision: 1,
-            conflicts: None,
         });
         catalog.rows = rows;
         Ok(Self {

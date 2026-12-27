@@ -1,8 +1,8 @@
 # Newest value wins for measurements
 
-**Status** — Implemented. The [operator guide](../docs/active-active.md#choose-how-conflicts-are-handled) covers its use.
+**Status** — Implemented. The [operator guide](../docs/active-active.md#different-values-for-one-measurement) covers its use.
 
-**Goal** — When both writers of an active/active pair record a different value for the same measurement field, keep the value that was processed last. Showing `NULL` until someone decides becomes a choice made when a table is created.
+**Goal** — When both writers of an active/active pair record a different value for the same measurement field, keep the value that was processed last. This is the only rule.
 
 This changes the conflict rule of the [active/active design](active-active.md). Delivery, verification, catalog ownership and ordinary SQL tables stay as they are.
 
@@ -19,32 +19,22 @@ Until now every different value for one point made the field `NULL` until an adm
 
 | Decision | Choice |
 | --- | --- |
-| Default for new time-series tables | `CONFLICTS LATEST`. The newest value wins per field. |
-| Previous behavior | `CONFLICTS REVIEW`, named explicitly in `CREATE TIMESERIES TABLE`. |
+| Rule | The newest value wins per field, for every time series. |
+| Review | Removed, without an option to turn it on. A first version offered `CONFLICTS REVIEW` per table. Nobody is expected to review such collisions, and the option kept a second merge rule, an API and a dashboard page alive. |
 | Meaning of newest | The order in which the writers committed the values, by the same transaction timestamp that ordinary tables use. The sample time does not matter. On an exact tie node 2 wins. |
 | Unit of a conflict | One field. Different fields of one point still complement each other. |
 | Omitted field | Changes nothing. |
 | Explicit `NULL` | A value like any other. The newest one wins. |
-| Same field twice in one batch | The last one wins with `LATEST`. With `REVIEW` the batch is rejected, as before. |
-| Required measurement fields | Writable on both nodes with `LATEST`. Catalog owner only with `REVIEW`. |
-| Changing the rule later | Not possible yet, because active/active mode has no schema changes. |
+| Same field twice in one batch | The last one wins. |
+| Required measurement fields | Writable on both nodes. |
 
-```sql
-CREATE TIMESERIES TABLE power (
-  time TIMESTAMPTZ NOT NULL,
-  meter TEXT NOT NULL,
-  watts DOUBLE PRECISION
-) TIME time TAGS(meter) CONFLICTS REVIEW
-```
+## Existing pairs
 
-## Existing tables
+Pairs from 0.4.0 and 0.4.1 used the review rule. Their writers can have applied different batches when they stop. Replaying the rest by another rule on one side would make them diverge, so an upgrade in place is refused before anything is changed. A [verified backup restored into a new pair](../docs/active-active.md#upgrade-a-pair-from-040-or-041) works, because both writers then start from the same values.
 
-The rule is part of the table schema. Tables from earlier builds do not have it.
+A backup with undecided fields is rejected. They are stored as `NULL` and the archive has no timestamps for the alternatives, so picking one would be a guess. Decide them with the old version first.
 
-- **In a running pair** they keep the review rule. Batches that are still queued during an upgrade were accepted under that rule. Applying another one on one side would make the writers diverge.
-- **When a backup is restored into a new pair** they get `LATEST`. A table with recorded disputes, decisions or explicit `NULL` values keeps `REVIEW`, so nothing gets lost.
-
-Upgrade both writers together. The peers compare a protocol tag and refuse to exchange data with a build that does not know the rule.
+New writers record the rule next to their identity. The peers compare a protocol tag and refuse to exchange data with a build that uses another rule.
 
 ## Ordering
 
@@ -66,13 +56,12 @@ Verification compares the remaining timestamps in addition to the values. Both a
 
 ## Work
 
-1. Table option in the schema, SQL parser and catalog API. Restore rule for older backups.
+1. Remove the review: merge rule, correction protocol, system view, API and dashboard page. Refuse older data directories.
 2. Field ordering in [the SQL history](../src/active/rows.rs) and [the merge](../src/active/merge.rs). Verification digest and checkpoint validation.
 3. Randomized delivery test against a full-history oracle, with checkpoints, equal clocks, clock rollback, explicit `NULL` and required fields.
-4. Live tests of both rules on two servers.
+4. Live tests on two servers.
 5. Dashboard texts, API descriptions and guides.
 
 ## Later
 
-- `ALTER TABLE` to change the rule of an existing table. It needs a verified common state and empty queues.
 - A smaller history for long outages with many commits.

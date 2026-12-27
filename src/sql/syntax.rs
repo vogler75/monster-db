@@ -2,7 +2,6 @@
 //! measurement and Influx statements are recognized on tokens, never on string contents.
 use crate::{
     error::{Error, Result},
-    schema::Conflicts,
     value::Kind,
 };
 use sqlparser::{
@@ -20,7 +19,6 @@ use std::ops::ControlFlow;
 pub struct Series {
     pub time: String,
     pub tags: Vec<String>,
-    pub conflicts: Option<Conflicts>,
 }
 /// A column with an optional table name.
 #[derive(Debug, Clone)]
@@ -292,27 +290,11 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             } else {
                 vec![]
             };
-            let conflicts = if !t.accept("CONFLICTS") {
-                None
-            } else if t.accept("LATEST") {
-                Some(Conflicts::Latest)
-            } else if t.accept("REVIEW") {
-                Some(Conflicts::Review)
-            } else {
-                return Err(Error::syntax("expected CONFLICTS LATEST or REVIEW"));
-            };
             t.end()?;
             let Statement::CreateTable(create) = standard(&def)? else {
                 return Err(Error::syntax("expected CREATE TABLE"));
             };
-            return Ok(Sql::Series(
-                Box::new(create),
-                Series {
-                    time,
-                    tags,
-                    conflicts,
-                },
-            ));
+            return Ok(Sql::Series(Box::new(create), Series { time, tags }));
         }
     } else if t.tag_column() {
         t.0 = &t.0[2..];

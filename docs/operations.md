@@ -76,13 +76,13 @@ Update all nodes of a cluster before the first use. Version 0.2.0 and earlier ca
 
 ## Upgrading to 0.4
 
-MonsterDB **0.4.1** lets both local active-active writers accept anonymous LAN reads and writes scoped to a database and allowed network ranges. Access remains disabled by default. Upgrade both writers before enabling LAN grants and validate each configuration.
+MonsterDB **0.4.1** lets both local active-active writers accept anonymous LAN reads and writes scoped to a database and allowed network ranges. Access remains disabled by default. Active/active pairs from 0.4.0 or 0.4.1 need a [backup and restore](active-active.md#upgrade-a-pair-from-040-or-041) for later versions. Upgrade both writers before enabling LAN grants and validate each configuration.
 
 MonsterDB **0.4.0** adds two ways to replicate data between two machines. [Compare the replication modes](replication-modes.md) to choose which sites can keep writing during a network outage.
 
 - **[Active/passive](redundancy.md)** gives one writer a readable standby. Switch roles while synchronized or recover manually after fencing a failed writer. The passive rejects writes and can serve stale reads. The active can acknowledge a single durable copy during an outage unless you [require two](redundancy.md#require-two-copies).
-- **[Active/active](active-active.md)** lets both sites write ordinary SQL rows and eligible time series while disconnected. Tables qualify automatically from their schema. After reconnection, the newest row or delete wins per primary key. Complementary measurements merge and the newest value wins per field. Tables created with `CONFLICTS REVIEW` show disputed fields as `NULL` until reviewed. One writer owns the catalog.
-- **[Dashboard and GraphQL](management.md)** show node activity, replication lag, pending deliveries and conflicts. Operators can switch the active node, pause or resume active/active delivery and resolve disputed values. Peer outages and recoveries are logged once per transition.
+- **[Active/active](active-active.md)** lets both sites write ordinary SQL rows and eligible time series while disconnected. Tables qualify automatically from their schema. After reconnection, the newest row or delete wins per primary key. Complementary measurements merge and the newest value wins per field. One writer owns the catalog.
+- **[Dashboard and GraphQL](management.md)** show node activity, replication lag, pending deliveries and skipped older values. Operators can switch the active node and pause or resume active/active delivery. Peer outages and recoveries are logged once per transition.
 
 ### Keep a standalone server or majority cluster
 

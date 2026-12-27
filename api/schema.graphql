@@ -16,9 +16,7 @@ scalar Cell
 type Query {
   "Local deployment state, including both independent writer positions. Null outside active-active."
   activeActive: ActiveActive
-  activeActiveConflicts(databaseId: ID!, first: Int! = 50, after: ID): [MeasurementConflict!]!
   activeActiveIncidents(first: Int! = 50, after: ID): [RequestIncident!]!
-  activeActiveResolutions(databaseId: ID!, first: Int! = 50, after: ID): [ConflictResolution!]!
   "Wait for a local read snapshot to include a batch returned by the writer."
   activeActiveBatch(token: ID!, waitMs: Int! = 0): Boolean!
   "Null outside pair mode. Return local state even when the partner is unavailable."
@@ -83,7 +81,6 @@ type Mutation {
   unreachable. This node can then export a backup that seeds two fresh writers. No undo.
   """
   declareWriterLost(input: DeclareWriterLost!): ActiveActive!
-  resolveActiveActive(input: ResolveObservation!): ConflictResolution!
   updateRedundancySettings(input: RedundancySettingsInput!): RedundancyOperation!
   switchActive(input: SwitchActiveInput!): RedundancyOperation!
   "Emergency promotion. Also recovers either survivor of an interrupted switch."
@@ -174,7 +171,6 @@ type ActiveActive {
   queuedBytes: UInt64!
   queuedBatches: UInt64!
   oldestQueuedAt: Instant
-  conflictCount: UInt64!
   "Ordinary rows ignored here on replay because a newer value or delete had already won."
   olderSqlRowsSkipped: UInt64!
   "Measurement values ignored here on replay because a newer value had already won."
@@ -206,36 +202,6 @@ type RequestVersion {
   sequence: UInt64!
   fingerprint: String!
 }
-type MeasurementConflict {
-  "Identifies the point, field, revision and complete ordered candidate set."
-  id: ID!
-  table: String!
-  time: Instant!
-  tags: [ObservationTag!]!
-  field: String!
-  revision: UInt64!
-  candidates: [Cell]!
-}
-type ObservationTag { name: String! value: String! }
-input ResolveObservation {
-  databaseId: ID!
-  requestId: ID!
-  conflictId: ID!
-  "Zero-based index into the candidates returned for this conflict ID."
-  candidateIndex: Int!
-}
-type ConflictResolution {
-  requestId: ID!
-  conflictId: ID!
-  actor: String!
-  table: String!
-  field: String!
-  time: Instant!
-  revision: UInt64!
-  alternatives: [Cell]!
-  chosen: Cell
-}
-
 enum Permission {
   MONITOR
   CATALOG_READ
@@ -507,13 +473,10 @@ type Table {
   databaseId: ID!
   name: String!
   kind: TableKind!
-  "Derived from the table schema. Null outside active-active mode."
+  "Whether both nodes accept writes. Null outside active-active mode."
   sharedWrites: Boolean
-  ownerOnlyReason: String
-  "LAST_WRITE_WINS by primary key, NEWEST_FIELD_WINS for measurements, FIELD_UNION for measurements under review or CATALOG_OWNER for those with required fields."
+  "LAST_WRITE_WINS by primary key or NEWEST_FIELD_WINS for measurements. Null outside active-active mode."
   mergePolicy: String
-  "How a time series handles different values for one field in active-active mode. Null if nothing was chosen."
-  conflicts: MeasurementConflicts
   revision: UInt64!
   columns: [Column!]!
   primaryKey: [ID!]!
@@ -570,13 +533,6 @@ input ColumnSpec {
   generatedJson: JsonProjectionSpec
 }
 
-enum MeasurementConflicts {
-  "The value committed last wins."
-  LATEST
-  "Keep every value and return NULL until an administrator chooses one."
-  REVIEW
-}
-
 input CreateTable {
   requestId: ID!
   databaseId: ID!
@@ -586,8 +542,6 @@ input CreateTable {
   columns: [ColumnSpec!]!
   "Relational: non-null key columns by name. Time series: derived from tags and time."
   primaryKey: [String!]! = []
-  "Time series only. Active-active mode uses LATEST by default."
-  conflicts: MeasurementConflicts
 }
 
 input AddColumn {

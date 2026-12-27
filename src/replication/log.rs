@@ -150,6 +150,14 @@ impl Disk {
                         "data directory belongs to another cluster, node or database",
                     ));
                 }
+                // Earlier writers kept different measurement values for a
+                // review. They can have applied different batches by now, so
+                // replaying the rest by another rule would make them diverge.
+                if cfg.dual() && meta.get("active_rule").map_err(err)?.is_none() {
+                    return Err(invalid(
+                        "active-active data of an earlier version cannot be upgraded in place, export a backup with that version and restore it into two fresh writers",
+                    ));
+                }
             } else {
                 if initialized || !log.is_empty().map_err(err)? || !meta.is_empty().map_err(err)? {
                     return Err(invalid("consensus metadata missing its storage identity"));
@@ -162,6 +170,8 @@ impl Disk {
                         encode(&super::dual::Identity::fresh())?.as_slice(),
                     )
                     .map_err(err)?;
+                    meta.insert("active_rule", encode(&"newest")?.as_slice())
+                        .map_err(err)?;
                 }
             }
             let purged = meta
@@ -617,5 +627,25 @@ mod tests {
         assert!(decode::<Vec<i32>>(&data[..data.len() - 1]).is_err());
         data[37] ^= 1;
         assert!(decode::<Vec<i32>>(&data).is_err());
+    }
+
+    #[test]
+    fn refuses_active_active_data_of_the_former_conflict_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.yaml");
+        fs::write(&path, include_str!("../../examples/active-active-1.yaml")).unwrap();
+        let config = Config::load(&path).unwrap();
+        drop(Disk::open(&config).unwrap());
+        drop(Disk::open(&config).unwrap());
+        // Writers of 0.4 have no such record.
+        let db = Database::create(config.data_dir.join("raft.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(META).unwrap().remove("active_rule").unwrap();
+        tx.commit().unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let e = Disk::open(&config).err().unwrap().to_string();
+            assert!(e.contains("cannot be upgraded in place"), "{e}");
+        }
     }
 }

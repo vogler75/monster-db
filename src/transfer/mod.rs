@@ -93,10 +93,7 @@ impl Definition {
         {
             return Err(Error::invalid("invalid DECIMAL precision or scale"));
         }
-        let mut schema = Schema::new(name, t.series, t.columns, t.primary)?;
-        schema.conflicts = t.conflicts;
-        schema.validate()?;
-        Ok(schema)
+        Schema::new(name, t.series, t.columns, t.primary)
     }
 }
 
@@ -483,7 +480,7 @@ fn change(
     if count == 0 {
         return Ok(None);
     }
-    if policy.is_some() && active::shared_measurement(s) {
+    if policy.is_some() && s.series {
         return Ok(Some((count, active::observations(s, kept)?)));
     }
     let rows = if s.series {

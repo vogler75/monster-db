@@ -74,7 +74,6 @@ impl Shared {
                     columns: q.columns.clone(),
                     primary: vec![],
                     revision: 0,
-                    conflicts: None,
                 };
                 (Arc::new(schema), None, Some(query::stored(db, q).await?))
             }

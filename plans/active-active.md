@@ -6,7 +6,7 @@
 
 Both writers automatically accept ordinary SQL transactions and observations for native time-series tables with nullable measurement fields. Both serve queries against local copies. Only the catalog owner can create databases and tables, change settings, resolve measurement conflicts and write measurements with required fields. Each session stays on the endpoint where it started.
 
-**Changed since:** the newest value now wins for measurements by default, also with required fields. The review of disputed fields described here applies to tables created with `CONFLICTS REVIEW`. See [newest value wins for measurements](measurement-conflicts.md).
+**Changed since:** the newest value now always wins for measurements, also with required fields. The review of disputed fields, correction revisions and decisions described here were removed. See [newest value wins for measurements](measurement-conflicts.md).
 
 Two endpoints accepting writes can mean several things.
 
@@ -156,9 +156,9 @@ npm --prefix api run test:active-active-ui
 | [Merge and storage](../src/active/tests.rs) | Delivery permutations, late and repeated observations, omitted and explicit nulls, JSON and JSONB, bounded alternatives, wide complementary documents, cache invalidation, damaged partial packs, invalid ACKs and receipt expiry. |
 | [Two live writers](../api/active-active.mjs) | Both endpoints accept observations and SQL transactions during isolation. Verify same-key winners, deletes, rollback, automatic discovery and database isolation. Checkpoint, restart, merge, compare SQL, InfluxQL, PromQL and GraphQL, then reject stale corrections and preserve prior decisions. |
 | [Clocks, strict mode and load](../api/active-faults.mjs) | Shift one writer's clock by an hour while connected and during a split, hold and then accept its changes, reset clocks with a restore, reject strict writes before commit, block every client write permit, run 400 producers and keep one writer idle. |
-| [Failures](../api/active-faults.mjs) | Crash on both sides of manifest publication, lose a reply, fill the queue, interrupt incoming replay, interrupt a correction, inspect a producer incident, restore a new pair and reject incompatible seeds. |
+| [Failures](../api/active-faults.mjs) | Crash on both sides of manifest publication, lose a reply, fill the queue, interrupt incoming replay, inspect a producer incident, restore a new pair and reject incompatible seeds. |
 | [Permissions](../api/secure.mjs) | Authenticated peers, catalog owner 2, strict two-copy policy, correct role checks, timeout retry, no foreign log append. |
-| [Browser](../api/active-ui.mjs) | Dashboard pause and reconnect, conflict review, corrected SQL value and history on the other writer at mobile width. |
+| [Browser](../api/active-ui.mjs) | Dashboard pause and reconnect, the newest value on both writers and the other writer at mobile width. |
 | [Load](../api/active-load.mjs) | Live writes from both sides while a previous backlog drains. Verify a common cut before writes stop. Compare every replayed timestamp and value with the source in bounded pages. Separate the floating-point SUM tolerance from exact sample equality. |
 
 ### Local SCADA results

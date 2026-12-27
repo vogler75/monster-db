@@ -99,17 +99,6 @@ impl Column {
     }
 }
 
-/// What both writers of an active-active pair do with different values for one
-/// measurement field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum Conflicts {
-    /// The value committed last wins.
-    Latest,
-    /// Keep every value and read NULL until an administrator chooses one.
-    Review,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     pub id: String,
@@ -118,11 +107,6 @@ pub struct Schema {
     pub columns: Vec<Column>,
     pub primary: Vec<usize>,
     pub revision: u64,
-    /// Only for time series. Missing in tables created outside active-active
-    /// mode without a choice, and in tables of builds before this option. An
-    /// active-active pair reviews conflicts in the latter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conflicts: Option<Conflicts>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -171,7 +155,6 @@ impl Schema {
             columns,
             primary,
             revision: 1,
-            conflicts: None,
         };
         if !s.series {
             for &i in &s.primary {
@@ -182,10 +165,6 @@ impl Schema {
         }
         s.validate()?;
         Ok(s)
-    }
-    /// Whether the newest value of a measurement field wins.
-    pub fn latest(&self) -> bool {
-        self.series && self.conflicts == Some(Conflicts::Latest)
     }
     pub fn column_id(&self, i: usize) -> String {
         format!("{}:{i}", self.id)
@@ -267,11 +246,6 @@ impl Schema {
                 .chain(self.indices(Role::Time))
                 .collect();
         } else {
-            if self.conflicts.is_some() {
-                return Err(Error::invalid(
-                    "only time series can choose how to handle conflicts",
-                ));
-            }
             if self.primary.is_empty() {
                 return Err(Error::invalid("a primary key is required"));
             }

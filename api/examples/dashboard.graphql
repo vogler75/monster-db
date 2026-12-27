@@ -4,7 +4,7 @@ query Dashboard {
     clockSkewMs clockAheadMs maxClockDriftMs clockWarning sqlHistoryEntries
     sharedTables databaseId requireTwoCopies ackTimeoutMs queueLimitBytes reserveBytes freeBytes
     lastContact lastError lastWriteCopies acknowledged queuedBytes queuedBatches oldestQueuedAt
-    conflictCount olderSqlRowsSkipped olderFieldsSkipped requestIncidents sentBytes receivedBytes sendBytesPerSecond applyBytesPerSecond drainBytesPerSecond
+    olderSqlRowsSkipped olderFieldsSkipped requestIncidents sentBytes receivedBytes sendBytesPerSecond applyBytesPerSecond drainBytesPerSecond
     positions { sequence digest bytes } peerPositions { sequence digest bytes }
     verifiedPositions { sequence digest bytes } verifiedDigest
   }
@@ -46,7 +46,7 @@ query DatabaseList($after: String) {
 
 query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
   tables(databaseId: $db, after: $tablesAfter) {
-    items { id name kind revision estimatedRows parquetBytes sharedWrites ownerOnlyReason mergePolicy }
+    items { id name kind revision estimatedRows parquetBytes sharedWrites mergePolicy }
     pageInfo { endCursor hasNextPage }
   }
   measurements(databaseId: $db, after: $viewsAfter) {
@@ -228,14 +228,11 @@ subscription WatchCluster {
   }
 }
 
-subscription ActiveActiveChanged { activeActiveChanged { nodeId state connected conflictCount queuedBytes positions { sequence } } }
+subscription ActiveActiveChanged { activeActiveChanged { nodeId state connected queuedBytes positions { sequence } } }
 query ActiveActiveIncidents($after: ID) { activeActiveIncidents(first: 50, after: $after) { id producer requestId versions { writer sequence fingerprint } } }
-query ActiveActiveConflicts($database: ID!, $after: ID) { activeActiveConflicts(databaseId: $database, first: 50, after: $after) { id table time tags { name value } field revision candidates } }
-query ActiveActiveResolutions($database: ID!, $after: ID) { activeActiveResolutions(databaseId: $database, first: 50, after: $after) { requestId conflictId actor table time field revision alternatives chosen } }
 query ActiveActiveBatch($token: ID!, $wait: Int!) { activeActiveBatch(token: $token, waitMs: $wait) }
 mutation SetActiveActivePaused($paused: Boolean!) { setActiveActivePaused(paused: $paused) { nodeId state paused } }
 mutation DeclareWriterLost($input: DeclareWriterLost!) { declareWriterLost(input: $input) { nodeId state peerLost } }
-mutation ResolveActiveActive($input: ResolveObservation!) { resolveActiveActive(input: $input) { requestId conflictId actor table time field revision alternatives chosen } }
 subscription PairChanged { redundancyChanged { pairId localNodeId activeNodeId role state epoch writable requireTwoCopies lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } } }
 mutation TransferLeadership($input: TransferLeadership!) { transferLeadership(input: $input) { leaderId previousLeaderId term } }
 query PairOperation($id: ID!) { redundancyOperation(requestId: $id) { requestId phase epoch activeNodeId errorCode } }

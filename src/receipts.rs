@@ -41,7 +41,6 @@ fn schema() -> Schema {
         name: "receipts".into(),
         series: false,
         revision: 1,
-        conflicts: None,
         primary: vec![0],
         columns: vec![
             Column::new("request", Kind::Text, Role::Attribute),

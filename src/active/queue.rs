@@ -33,7 +33,6 @@ fn schema() -> Schema {
         name: "active_outbox".into(),
         series: false,
         revision: 1,
-        conflicts: None,
         primary: vec![0],
         columns: vec![Column::new("batch", Kind::Text, Role::Attribute)],
     }
@@ -42,8 +41,8 @@ impl Snapshot {
     /// Only a mutually verified cut can become a new active-active seed, or
     /// the complete local state of a survivor whose peer was declared lost.
     /// Its undelivered frames are already part of the exported tables.
-    /// Keep disputed values and correction floors, never the source writer's
-    /// delivery obligations, sequence space or retry receipts.
+    /// Never keep the source writer's delivery obligations, sequence space or
+    /// retry receipts.
     pub(crate) fn for_export(&mut self, verified: Option<&super::Cut>) -> Result<()> {
         if let Some(verified) = verified
             && (self.meta.heads != *verified
@@ -83,20 +82,8 @@ impl Snapshot {
         })
     }
 
-    /// Tables with explicit NULLs, disputes or decisions, by database.
-    pub(crate) fn reviewed(&self) -> std::collections::BTreeSet<(String, String)> {
-        self.meta
-            .fields
-            .keys()
-            .map(|c| (c.database.clone(), c.table.clone()))
-            .collect()
-    }
-
-    pub(crate) fn resolved(&self) -> bool {
-        self.meta.conflicts == 0
-            && self.meta.fields.values().all(|f| !f.disputed())
-            && self.packs.is_empty()
-            && self.meta.heads.iter().all(|p| p.sequence == 0)
+    pub(crate) fn delivered(&self) -> bool {
+        self.packs.is_empty() && self.meta.heads.iter().all(|p| p.sequence == 0)
     }
 
     pub fn files(&self) -> impl Iterator<Item = &Segment> {
@@ -106,6 +93,13 @@ impl Snapshot {
         let p = &self.meta.policy;
         if !(1..=2).contains(&p.writer) || !(1..=2).contains(&p.owner) {
             return Err(Error::invalid("invalid active-active checkpoint identity"));
+        }
+        // They read as NULL. Without a decision their values would be lost.
+        if self.meta.disputes != 0 {
+            return Err(Error::invalid(format!(
+                "{} disputed measurement fields from an earlier version, resolve them there and export a new backup",
+                self.meta.disputes
+            )));
         }
         let mut j = Journal {
             meta: self.meta.clone(),
@@ -135,7 +129,6 @@ impl Snapshot {
         if next != j.local().sequence + 1
             || j.ack.bytes > j.local().bytes
             || j.local().sequence == j.ack.sequence && j.local() != &j.ack
-            || j.disputed().count() as u64 != j.conflicts
         {
             return Err(Error::invalid(
                 "inconsistent active-active journal metadata",

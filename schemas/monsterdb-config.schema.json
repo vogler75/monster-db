@@ -132,7 +132,7 @@
           "minimum": 100.0
         },
         "catalog_owner": {
-          "description": "Node that creates databases and tables, applies settings and resolves measurement disputes. Both nodes can change ordinary SQL rows.",
+          "description": "Node that creates databases and tables and applies settings. Both nodes can change ordinary SQL rows and measurements.",
           "type": "integer",
           "format": "uint64",
           "maximum": 2.0,

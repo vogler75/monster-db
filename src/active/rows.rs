@@ -50,7 +50,7 @@ struct Version {
 /// Reuse the local version already stored for every row (including deletes).
 /// Store one stamp per live commit that can still see an older message.
 /// A multi-row INSERT need not duplicate a version map for all of its keys.
-/// Measurements with `Conflicts::Latest` share this history. All fields of a
+/// Measurements share this history. All fields of a
 /// point normally come from the commit in its row version. Only a point whose
 /// fields come from different commits needs a stamp for each field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

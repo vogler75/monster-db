@@ -273,10 +273,9 @@ async function secureWriters() {
   await writer.query("INSERT INTO equipment VALUES(1,1)")
   assert.equal((await owner.query("SELECT value FROM equipment")).rows[0].value, 1)
   await owner.query(
-    "CREATE TIMESERIES TABLE power(time TIMESTAMPTZ NOT NULL,unit TEXT,watts DOUBLE PRECISION) TIME time TAGS(unit) CONFLICTS REVIEW"
+    "CREATE TIMESERIES TABLE power(time TIMESTAMPTZ NOT NULL,unit TEXT,watts DOUBLE PRECISION) TIME time TAGS(unit)"
   )
-  const query = 'query A {activeActiveConflicts(databaseId:"db-lab"){id field candidates}}'
-  assert((await gql(a, "observer", query)).errors)
+  assert((await gql(a, "observer", "{activeActiveIncidents{id}}")).errors)
   assert((await gql(a, "root", pause, { paused: true })).data.setActiveActivePaused.paused)
   await assert.rejects(writer.query("UPDATE equipment SET value=2 WHERE id=1"), /nothing was committed/)
   assert.equal((await reader.query("SELECT value FROM equipment")).rows[0].value, 1)
@@ -319,13 +318,11 @@ async function secureWriters() {
     { value: 7 },
   ])
   await converged()
-  const [row] = (await gql(b, "reader", query)).data.activeActiveConflicts
-  assert.deepEqual(row.candidates, [10, 20])
-  const mutation =
-    'mutation Correct($id:ID!){ resolveActiveActive(input:{databaseId:"db-lab",requestId:"choose",conflictId:$id,candidateIndex:1}){chosen} }'
-  assert((await gql(b, "ingest", mutation, { id: row.id })).errors)
-  assert.equal((await gql(b, "root", mutation, { id: row.id })).data.resolveActiveActive.chosen, 20)
-  await converged()
+  for (const n of [a, b]) {
+    const c = await connect(n, "reader")
+    assert.deepEqual((await c.query("SELECT watts FROM power")).rows, [{ watts: 20 }])
+    await c.end()
+  }
   assert.equal((await http(b, "/cluster/status", { user: null })).status, 401)
   const response = await http(b, "/internal/append", {
     port: "raft",

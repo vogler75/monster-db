@@ -41,7 +41,6 @@ pub const PAIR_SETTLED: u8 = 9;
 pub const PAIR_PROMOTE: u8 = 10;
 pub const PAIR_ARCHIVE: u8 = 11;
 pub const ACTIVE_RECEIVE: u8 = 12;
-pub const ACTIVE_RESERVE: u8 = 13;
 pub fn arm(action: &str) -> bool {
     for (flag, on, off) in [
         (&SLOW_HASH, "slow-hash", "fast-hash"),
@@ -75,7 +74,6 @@ pub fn arm(action: &str) -> bool {
         "crash-pair-promote" => PAIR_PROMOTE,
         "crash-pair-archive" => PAIR_ARCHIVE,
         "crash-active-receive" => ACTIVE_RECEIVE,
-        "crash-active-reserve" => ACTIVE_RESERVE,
         "disarm" => 0,
         _ => return false,
     };

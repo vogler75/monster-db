@@ -63,14 +63,12 @@ The dashboard labels one node **Writer + catalog** and the other **Writer**. The
 | Read local data, including joins | Yes | Yes |
 | Insert, update, delete and commit transactions on ordinary SQL tables | Yes | Yes |
 | Insert points into a time series | Yes | Yes |
-| Write a time series with a required measurement field | Yes | Read only |
 | Create databases and tables | While connected | No |
 | Change managed settings | Yes | No |
-| Resolve a disputed measurement field | At a verified common position | No |
 
 If node 1 goes offline, node 2 can still accept shared writes. It cannot take over catalog duties automatically.
 
-MonsterDB detects [eligible tables](active-active.md#automatic-table-selection) from the schema in every database. There is no table list to maintain. Both nodes can write all ordinary tables and time series. The exception is a time series created with `CONFLICTS REVIEW` whose measurement **fields** do not all allow `NULL`. Check `sharedWrites` and `ownerOnlyReason` in the [management API](management.md#active-active-writers). Pre-create time-series tables before ingestion and prepare bulk history before provisioning the pair.
+MonsterDB detects [eligible tables](active-active.md#automatic-table-selection) from the schema in every database. There is no table list to maintain. Both nodes can write all ordinary tables and time series. Check `sharedWrites` in the [management API](management.md#active-active-writers). Pre-create time-series tables before ingestion and prepare bulk history before provisioning the pair.
 
 ### What merges after a split
 
@@ -82,13 +80,13 @@ Suppose both sites start with machine M7 in Hall A. Both record data while disco
 | A renames M7. B moves M7 to Hall B using the original name. B has the newer commit stamp. | B's **whole row** wins, including the original name. |
 | A updates M7. B deletes it with a newer stamp. | M7 stays deleted. Replaying the older update cannot bring it back. |
 | At the same timestamp and tags, A supplies 20 watts and B supplies 230 volts. | One point contains both fields. Equal observations count once. |
-| At another timestamp, A reports 16 watts and B reports 18 watts for the same point. | Both alternatives are retained. The watts field reads as `NULL` until reviewed. Other fields remain available. |
+| At another timestamp, A reports 16 watts and B reports 18 watts for the same point. B has the newer commit stamp. | The watts field reads 18. Other fields keep their values. |
 
 For **ordinary SQL**, the newest row or delete wins per primary key. MonsterDB compares the server's UTC time, then a logical counter. Writer 2 wins an exact tie. Keep clocks synchronized because [clock skew](active-active.md#clock-differences) can change the winner during a split. The order of delivery and timestamps supplied in SQL columns have no effect.
 
 Transactions are atomic locally, but concurrent changes can supersede individual keys. If two disconnected sites both increment a counter from 10 to 11, the merged value is **11**. Use a majority cluster for a shared counter that must record both increments.
 
-For **time series**, the database, table, full tag set and timestamp identify the point. The newest value of each field wins by the same clock. A table created with [`CONFLICTS REVIEW`](active-active.md#choose-how-conflicts-are-handled) shows `NULL` instead until you review the field on the catalog owner. SQL and InfluxQL averages skip such disputed values. Check `monsterdb.measurement_conflicts` before treating an average as complete. If two readings at one instant are separate events, give them distinct stable tags such as `occurrence`.
+For **time series**, the database, table, full tag set and timestamp identify the point. The newest value of each field wins by the same clock. [Each field counts separately](active-active.md#different-values-for-one-measurement) and the older value is not kept. If two readings at one instant are separate events, give them distinct stable tags such as `occurrence`.
 
 ### What an acknowledgment means
 
@@ -109,7 +107,7 @@ query ReplicationCheck {
   redundancy { role state activeNodeId writable lagEntries }
   activeActive {
     state catalogOwnerId acceptingWrites connected
-    queuedBatches lastWriteCopies conflictCount
+    queuedBatches lastWriteCopies
   }
 }
 ```
@@ -117,7 +115,7 @@ query ReplicationCheck {
 | What to inspect | How to interpret it |
 | --- | --- |
 | `redundancy` has a value | Active/passive. Check `writable` before sending writes. `ALONE` warns that the peer is unreachable. `CATCHING_UP` may include a data comparison. |
-| `activeActive` has a value | Active/active. Check **Local queue** on both nodes, then **Applied batches by origin** and **Disputed fields**. `VERIFIED` means both agree at the displayed positions. They can agree that a field is disputed. |
+| `activeActive` has a value | Active/active. Check **Local queue** on both nodes, then **Applied batches by origin**. `VERIFIED` means both agree at the displayed positions. |
 | Both are `null` | Check the configured profile and voters. In a majority cluster, inspect the leader and quorum. A standalone node has one voter. |
 
 Both active/active nodes can pass `/health/leader` because each leads its own log. During a split, node 2 can report `leaderId: "2"`, `catalogOwnerId: "1"` and `connected: false` at the same time. It can commit locally while the catalog owner is unreachable. **Ready nodes** counts readable nodes and cannot tell you how many copies exist for a particular write.
@@ -132,6 +130,6 @@ Choose the [deployment profile](operations.md#deployment-choices) on each node b
 | [Active/passive](redundancy.md) | Bootstrap node 1 once. Start node 2 without bootstrap. | Restore node 1 only. Start the passive with empty storage. |
 | [Active/active](active-active.md#start-two-fresh-writers) | Bootstrap **each** writer once. Wait for enrollment and verification. | Restore the **same archive** separately into both new writers. |
 
-Start restored nodes and normal restarts **without** `--bootstrap`. To change modes, use a [verified backup and a fresh cluster identity](operations.md#backup-and-restore). For an active/active source, stop producers, drain both queues and verify agreement. If a writer is gone for good, [recover from the survivor](active-active.md#recover-after-losing-a-writer-for-good). Resolve all disputes before moving to a single history.
+Start restored nodes and normal restarts **without** `--bootstrap`. To change modes, use a [verified backup and a fresh cluster identity](operations.md#backup-and-restore). For an active/active source, stop producers, drain both queues and verify agreement. If a writer is gone for good, [recover from the survivor](active-active.md#recover-after-losing-a-writer-for-good).
 
 Each node needs its own directory and space for the full dataset. Nodes write and compact their own Parquet files. Different file counts can represent identical data. Never copy a live directory over its peer or select a winner by file timestamp. Use separate hosts and disks to survive hardware failure. Keep independent backups. Replication also propagates accidental deletes.

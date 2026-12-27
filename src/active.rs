@@ -1,5 +1,5 @@
 //! Two independently sequenced streams. Only the local Raft state machine
-//! may advance a stream, its outbox, its SQL clock or a correction floor.
+//! may advance a stream, its outbox, or its SQL clock.
 mod merge;
 mod queue;
 mod rows;
@@ -15,12 +15,11 @@ use crate::{
 };
 use bytes::Bytes;
 use imbl::OrdMap;
-pub use merge::{Cell, Field, Observations, Resolution, eligible, observations};
+pub use merge::{Observations, eligible, observations};
 pub use queue::Snapshot;
 pub(crate) use rows::{Clock, SqlHistory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct Policy {
@@ -34,27 +33,6 @@ impl Policy {
             owner: a.catalog_owner,
         })
     }
-}
-
-/// One rule for SQL, ingestion, WAL replay, backup restoration and the UI.
-/// A measurement under review projects to NULL. Everything else is replaced by
-/// the newest value or row, so those columns may have any nullability.
-pub fn owner_only_reason(s: &crate::schema::Schema) -> Option<&'static str> {
-    if s.series
-        && !s.latest()
-        && s.indices(crate::schema::Role::Field)
-            .any(|i| !s.columns[i].nullable)
-    {
-        Some("Required fields cannot display a disputed value as NULL.")
-    } else {
-        None
-    }
-}
-pub fn shared(s: &crate::schema::Schema) -> bool {
-    owner_only_reason(s).is_none()
-}
-pub fn shared_measurement(s: &crate::schema::Schema) -> bool {
-    s.series && shared(s)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,16 +179,33 @@ pub struct Incident {
     pub versions: Vec<RequestVersion>,
 }
 
+/// Accepts whatever an earlier build stored in this place and drops it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Retired;
+impl Serialize for Retired {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_unit()
+    }
+}
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| Self)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub policy: Policy,
     pub seed: String,
     pub heads: Cut,
     pub ack: Position,
-    pub fields: OrdMap<Cell, Arc<Field>>,
-    pub conflicts: u64,
+    /// Field metadata of the former conflict review. Records are positional,
+    /// so keep its place to read archives of 0.4 deployments.
+    fields: Retired,
+    /// Undecided fields of the former conflict review, always 0 here.
+    disputes: u64,
     pub incidents: OrdMap<String, Incident>,
-    pub decisions: OrdMap<String, Arc<Resolution>>,
+    decisions: Retired,
     pub touched: imbl::OrdSet<(String, String, i64)>,
     #[serde(default)]
     pub oldest: Option<i64>,
@@ -239,7 +234,7 @@ impl Journal {
                 heads: Default::default(),
                 ack: Default::default(),
                 fields: Default::default(),
-                conflicts: 0,
+                disputes: 0,
                 incidents: Default::default(),
                 decisions: Default::default(),
                 touched: Default::default(),
@@ -265,22 +260,9 @@ impl Journal {
     }
     pub fn validate_catalog(&self, state: &State) -> Result<()> {
         self.sql.validate(&self.heads, state.index)?;
-        for cell in self.fields.keys() {
-            let t = state.table(&cell.database, &cell.table)?;
-            eligible(&t.schema)?;
-            if t.schema.latest()
-                || t.schema
-                    .columns
-                    .get(cell.column)
-                    .is_none_or(|c| c.role != crate::schema::Role::Field)
-                || !t.exists(&cell.key)
-            {
-                return Err(Error::invalid("orphaned active-active field metadata"));
-            }
-        }
         for (database, table, key) in self.sql.mixed() {
             let t = state.table(database, table)?;
-            if !t.schema.latest() || !t.exists(key) {
+            if !t.schema.series || !t.exists(key) {
                 return Err(Error::invalid("orphaned active-active field history"));
             }
         }
@@ -288,11 +270,7 @@ impl Journal {
     }
     pub fn validate(&self, state: &State, cmd: &Command, origin: u64) -> Result<()> {
         let p = &self.policy;
-        let accepts = |table: &str| {
-            state
-                .table(&cmd.db, table)
-                .map(|t| shared_measurement(&t.schema))
-        };
+        let accepts = |table: &str| state.table(&cmd.db, table).map(|t| t.schema.series);
         if cmd.changes.is_empty() {
             return Err(Error::invalid("empty active-active command"));
         }
@@ -325,12 +303,6 @@ impl Journal {
                         &cmd.changes[..],
                         [Change::Schema { .. }, Change::CreateInflux(_)]
                     ) => {}
-                Change::Write { table, .. } if !accepts(table)? => (),
-                Change::Resolve(r)
-                    if cmd.changes.len() == 1
-                        && r.cell.database == cmd.db
-                        && accepts(&r.cell.table)?
-                        && !state.table(&cmd.db, &r.cell.table)?.schema.latest() => {}
                 Change::Configure { .. } | Change::Reject(_) if cmd.changes.len() == 1 => (),
                 _ => {
                     return Err(Error::unsupported(
@@ -353,8 +325,7 @@ impl State {
             .ok_or_else(|| Error::invalid("not active-active"))?;
         let mut hash = Sha256::new();
         hash.update(
-            rmp_serde::to_vec(&(&j.seed, &j.heads, &j.fields, &j.decisions, &self.settings))
-                .map_err(Error::internal)?,
+            rmp_serde::to_vec(&(&j.seed, &j.heads, &self.settings)).map_err(Error::internal)?,
         );
         hash.update(rmp_serde::to_vec(&j.sql.order(&j.heads)).map_err(Error::internal)?);
         for db in self.databases.values() {
@@ -430,12 +401,7 @@ impl State {
         let size = cmd.check_size()?;
         // The origin already performed local snapshot checks. Its MVCC
         // indexes have no meaning here. Compare only portable row clocks.
-        if !local
-            || matches!(
-                cmd.changes.first(),
-                Some(Change::Observe(_) | Change::Resolve(_))
-            )
-        {
+        if !local || matches!(cmd.changes.first(), Some(Change::Observe(_))) {
             cmd.base = self.index - 1;
             cmd.catalog = None;
         }
@@ -461,10 +427,7 @@ impl State {
         } else {
             let other = j.head(3 - frame.writer).clock;
             j.meta.sql.merge(self, &mut cmd, &frame, local, other)?;
-            for change in &mut cmd.changes {
-                if let Change::Resolve(r) = change {
-                    *change = j.resolve(self.table(&cmd.db, &r.cell.table)?, r)?;
-                }
+            for change in &cmd.changes {
                 if let Change::Write { table, rows, .. } = change {
                     for day in rows
                         .iter()
@@ -477,9 +440,6 @@ impl State {
             }
             self.execute(&cmd)?
         };
-        if let Some(db) = self.databases.get_mut(&cmd.db) {
-            db.observation_fields = j.fields.clone();
-        }
         applied.batch = Some(frame.id(local));
         if !local && let Some(t) = &cmd.token {
             if let Some(prior) = self.receipts.get(&t.key) {

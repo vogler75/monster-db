@@ -19,7 +19,7 @@ Use the [active-active guide](active-active.md) and the [first](../examples/acti
 
 | Key under `cluster.active_active` | Required or default | Meaning |
 | --- | --- | --- |
-| `catalog_owner` | Required, 1 or 2 | This node creates databases and tables, applies settings and resolves measurement conflicts. Both nodes can commit ordinary SQL transactions. |
+| `catalog_owner` | Required, 1 or 2 | This node creates databases and tables and applies settings. Both nodes can commit ordinary SQL transactions and measurements. |
 | `require_two_copies` | `false` | With `true`, writes are rejected before committing while the other writer is known to be unavailable. If it fails during a commit, the result is uncertain until the second copy is confirmed. Both nodes must agree. |
 | `ack_timeout_ms` | 1,000 | Maximum wait for the other writer, 100 through 60,000 milliseconds. |
 | `max_queue_bytes` | 68,719,476,736 | Local admission limit on unacknowledged encoded payload, minimum 1,024. Includes changes still in the WAL. |

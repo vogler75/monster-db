@@ -147,8 +147,8 @@ impl Graphql {
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveActive {
-    /// Node that creates databases and tables, applies settings and resolves
-    /// measurement disputes. Both nodes can change ordinary SQL rows.
+    /// Node that creates databases and tables and applies settings. Both nodes
+    /// can change ordinary SQL rows and measurements.
     #[schemars(range(min = 1, max = 2))]
     pub catalog_owner: u64,
     /// Wait for both copies before reporting success. On timeout a local commit may have succeeded.

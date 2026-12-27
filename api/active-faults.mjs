@@ -384,7 +384,7 @@ async function trial(lab) {
   assert.equal((await status(a)).enrolled, false)
   const client = await a.pg()
   const ddl =
-    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,tag TEXT,value DOUBLE PRECISION) TIME time TAGS(tag) CONFLICTS REVIEW"
+    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,tag TEXT,value DOUBLE PRECISION) TIME time TAGS(tag)"
   await assert.rejects(client.query(ddl), { code: "57P03" })
   await b.start(true)
   await agree(a, b)
@@ -460,32 +460,11 @@ async function trial(lab) {
     ["1", "2"]
   )
   assert.notEqual(incident.versions[0].fingerprint, incident.versions[1].fingerprint)
-  const query = '{activeActiveConflicts(databaseId:"db-lab"){id candidates}}'
-  const [dispute] = (await a.data(query)).activeActiveConflicts
-  const correction =
-    'mutation Decide($id:ID!){resolveActiveActive(input:{requestId:"operation-1",databaseId:"db-lab",conflictId:$id,candidateIndex:1}){chosen}}'
-  await a.control("crash-active-reserve")
-  await a.graphql(correction, { id: dispute.id }).catch(() => {})
-  await until(async () => a.child.exitCode === 86)
-  assert.equal((await send(b, "during-fence", line(500))).status, 503)
   await sendOk(b, 501)
-  await recover(a)
   await agree(a, b)
-  assert.deepEqual(await a.data(incidents), conflictReport)
-  await until(
-    async () => {
-      const response = await a.graphql(correction, { id: dispute.id })
-      return response.data?.resolveActiveActive?.chosen === 135
-    },
-    15000,
-    "resumed correction after owner crash",
-    300
-  )
-  await agree(a, b)
-  assert.equal((await rows(b)).at(-2), 135)
-  console.info(
-    "PASS cross-endpoint ID incident, crash after peer reservation, unaffected writes and correction retry"
-  )
+  // Both payloads count. The later value wins.
+  for (const n of [a, b]) assert.equal((await rows(n)).at(-2), 135)
+  console.info("PASS cross-endpoint ID incident and the newest value on both writers")
 
   const backup = await fetch(a.admin + "/cluster/backup", { method: "POST" })
   assert.equal(backup.status, 200)
@@ -558,9 +537,10 @@ async function trial(lab) {
         assert.match(staleToken.errors[0].message, /invalid active-active batch token/)
         assert.deepEqual(await y.data(incidents), conflictReport)
         assert.deepEqual(await rows(y), expected)
+        // The restored pair starts new clocks. A later value still wins.
         await sendOk(y, 500, 130, "delayed")
         await agree(x, y)
-        assert.deepEqual(await rows(x), expected)
+        for (const n of [x, y]) assert.equal((await rows(n)).at(-2), 130)
         await y.kill()
         y.config.active_active = { ...settings.active_active, catalog_owner: 2 }
         await y.start()
@@ -571,9 +551,7 @@ async function trial(lab) {
       await next.close()
     }
   }
-  console.info(
-    "PASS backup, restore, correction floors, mismatched baseline and catalog owner change refusal"
-  )
+  console.info("PASS backup, restore, later values, mismatched baseline and catalog owner change refusal")
 }
 
 const only = process.argv[2]?.slice(2)

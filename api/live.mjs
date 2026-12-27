@@ -73,13 +73,10 @@ await testLab(async (lab, leader) => {
   assert.equal(dash.activeActive, null)
   await assert.rejects(subscribe(a, "ActiveActiveChanged"), /not in active-active mode/)
   for (const name of [
-    "ActiveActiveConflicts",
     "ActiveActiveIncidents",
-    "ActiveActiveResolutions",
     "ActiveActiveBatch",
     "SetActiveActivePaused",
     "DeclareWriterLost",
-    "ResolveActiveActive",
   ]) {
     const rejected = await a.graphql(operation(name), variables[name], name)
     assert.match(rejected.errors[0].message, /not in active-active mode/)

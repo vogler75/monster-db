@@ -123,10 +123,10 @@ Ordinary SQL tables support snapshot transactions across multiple tables in one 
 | --- | --- |
 | [Standalone](docs/configuration.md) | The single node keeps one copy. |
 | [Active/passive](docs/redundancy.md) | The active can continue with one copy. The passive serves local reads. Switch writers explicitly. |
-| [Active/active](docs/active-active.md) | Both writers accept ordinary SQL transactions and eligible measurements. The newest row or delete wins per primary key. The newest value wins per measurement field, or a table can ask for a review. |
+| [Active/active](docs/active-active.md) | Both writers accept ordinary SQL transactions and eligible measurements. The newest row or delete wins per primary key. The newest value wins per measurement field. |
 | [Majority cluster](docs/operations.md) | The side with a majority elects a leader. A three-voter cluster needs two durable copies to acknowledge a write. |
 
-Try [SQL writes on both nodes](docs/active-active.md#try-ordinary-sql-on-both-writers) or the [disconnected write example](docs/active-active.md#try-a-split). It covers duplicate points, complementary fields and conflicting values, which the newest one wins or you resolve in the dashboard. During an outage, one-copy acknowledgments leave the latest points at risk if that disk is lost.
+Try [SQL writes on both nodes](docs/active-active.md#try-ordinary-sql-on-both-writers) or the [disconnected write example](docs/active-active.md#try-a-split). It covers duplicate points, complementary fields and conflicting values, where the newest one wins. During an outage, one-copy acknowledgments leave the latest points at risk if that disk is lost.
 
 ### Test a failover
 

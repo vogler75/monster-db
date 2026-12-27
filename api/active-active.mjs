@@ -194,10 +194,10 @@ async function create(a) {
     await c.query("CREATE TABLE aa_assets(id INT PRIMARY KEY,label TEXT,details JSONB)")
     await c.query("CREATE TABLE aa_events(id INT PRIMARY KEY,asset INT)")
     await c.query(
-      "CREATE TIMESERIES TABLE aa_required(time TIMESTAMPTZ NOT NULL,tag TEXT,level BIGINT NOT NULL) TIME time TAGS(tag) CONFLICTS REVIEW"
+      "CREATE TIMESERIES TABLE aa_required(time TIMESTAMPTZ NOT NULL,tag TEXT,level BIGINT NOT NULL) TIME time TAGS(tag)"
     )
     await c.query(
-      "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION,pressure DOUBLE PRECISION,doc JSONB,raw JSON,amps INT GENERATED ALWAYS AS (JSON_VALUE(doc,'$.amps' RETURNING INTEGER NULL ON EMPTY ERROR ON ERROR)) STORED) TIME time TAGS(tag,kind,occurrence) CONFLICTS REVIEW"
+      "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION,pressure DOUBLE PRECISION,doc JSONB,raw JSON,amps INT GENERATED ALWAYS AS (JSON_VALUE(doc,'$.amps' RETURNING INTEGER NULL ON EMPTY ERROR ON ERROR)) STORED) TIME time TAGS(tag,kind,occurrence)"
     )
     await c.query(
       "CREATE TIMESERIES TABLE aa_quality(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,quality BIGINT) TIME time TAGS(tag)"
@@ -211,40 +211,23 @@ async function create(a) {
 async function automaticTables(a, b) {
   for (const n of [a, b]) {
     const policy = (await n.data("{activeActive{sharedTables}}")).activeActive
-    for (const table of ["aa_power", "aa_quality", "aa_assets", "aa_events"])
+    for (const table of ["aa_power", "aa_quality", "aa_required", "aa_assets", "aa_events"])
       assert(policy.sharedTables.includes(table))
-    assert(!policy.sharedTables.includes("aa_required"))
     let after = null
     const metadata = []
     do {
       const { tables } = await n.data(
-        "query Tables($id:ID!,$after:String){tables(databaseId:$id,first:100,after:$after){items{name kind sharedWrites ownerOnlyReason mergePolicy conflicts} pageInfo{endCursor hasNextPage}}}",
+        "query Tables($id:ID!,$after:String){tables(databaseId:$id,first:100,after:$after){items{name kind sharedWrites mergePolicy} pageInfo{endCursor hasNextPage}}}",
         { id: "db-" + db, after }
       )
       metadata.push(...tables.items)
       after = tables.pageInfo.hasNextPage ? tables.pageInfo.endCursor : null
     } while (after)
     for (const t of metadata) {
-      assert.equal(t.sharedWrites, policy.sharedTables.includes(t.name))
-      assert.equal(t.sharedWrites, !t.ownerOnlyReason)
-      assert.equal(
-        t.mergePolicy,
-        t.kind === "RELATIONAL"
-          ? "LAST_WRITE_WINS"
-          : !t.sharedWrites
-            ? "CATALOG_OWNER"
-            : t.conflicts === "LATEST"
-              ? "NEWEST_FIELD_WINS"
-              : "FIELD_UNION"
-      )
+      assert.equal(t.sharedWrites, true)
+      assert(policy.sharedTables.includes(t.name))
+      assert.equal(t.mergePolicy, t.kind === "RELATIONAL" ? "LAST_WRITE_WINS" : "NEWEST_FIELD_WINS")
     }
-    assert.match(metadata.find((t) => t.name === "aa_required").ownerOnlyReason, /Required fields/)
-    for (const [name, rule] of [
-      ["aa_power", "REVIEW"],
-      ["aa_quality", "LATEST"],
-      ["aa_assets", null],
-    ])
-      assert.equal(metadata.find((t) => t.name === name).conflicts, rule)
     if (large) {
       const original = metadata.filter((t) => !t.name.startsWith("aa_"))
       assert.equal(original.length, n.lab.inventory.length)
@@ -260,16 +243,13 @@ async function automaticTables(a, b) {
   }
   const c = await connect(b)
   await assert.rejects(c.query("CREATE TABLE aa_unauthorized(id INT PRIMARY KEY)"), { code: "25006" })
-  await assert.rejects(c.query("INSERT INTO aa_required VALUES('2025-01-01T00:00:00Z','meter',1)"), {
-    code: "25006",
-  })
   await assert.rejects(c.query("CREATE VIEW aa_levels AS SELECT level FROM aa_required"), { code: "25006" })
   await c.end()
   const x = await connect(a)
   await x.query("CREATE VIEW aa_levels AS SELECT tag, level FROM aa_required")
   await x.query("CREATE OR REPLACE VIEW aa_levels AS SELECT tag, level, level * 2 AS twice FROM aa_required")
   await x.end()
-  await put(a, "aa_required,tag=meter level=1i 1735689600", "required")
+  await put(b, "aa_required,tag=meter level=1i 1735689600", "required")
   await connected(a, b)
   const y = await connect(b)
   assert.equal((await y.query("SELECT level FROM aa_required")).rows[0].level, "1")
@@ -277,7 +257,7 @@ async function automaticTables(a, b) {
     { tag: "meter", level: "1", twice: "2" },
   ])
   await y.end()
-  console.info("PASS automatic catalog discovery, required-field ownership and replication")
+  console.info("PASS automatic catalog discovery, required fields and replication")
 }
 async function databaseIsolation(a, b) {
   const c = await connect(a)
@@ -286,59 +266,36 @@ async function databaseIsolation(a, b) {
   await connected(a, b)
   const x = await connect(a, "east")
   await x.query(
-    "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION) TIME time TAGS(tag,kind,occurrence) CONFLICTS REVIEW"
+    "CREATE TIMESERIES TABLE aa_power(time TIMESTAMPTZ NOT NULL,tag TEXT NOT NULL,kind TEXT,occurrence TEXT,watts DOUBLE PRECISION) TIME time TAGS(tag,kind,occurrence)"
   )
   await connected(a, b)
   const y = await connect(b, "east")
   await partition(a, b, true)
   for (const [client, v] of [
-    [x, 71],
-    [y, 73],
+    [y, 71],
+    [x, 73],
   ])
     await client.query("INSERT INTO aa_power(time,tag,watts) VALUES ('2025-01-01T00:02:00Z','M7',$1)", [v])
   await partition(a, b, false)
-  const conflicts = "query Conflicts($db:ID!){activeActiveConflicts(databaseId:$db){id candidates}}"
-  const main = await b.data(conflicts, { db: "db-" + db })
-  const east = await b.data(conflicts, { db: "db-east" })
-  assert.equal(main.activeActiveConflicts.length, 1)
-  assert.deepEqual(new Set(main.activeActiveConflicts[0].candidates), new Set([null, 22]))
-  assert.deepEqual(
-    east.activeActiveConflicts.map((x) => x.candidates),
-    [[71, 73]]
-  )
-  assert.notEqual(main.activeActiveConflicts[0].id, east.activeActiveConflicts[0].id)
-  const lookup = await y.query("SELECT candidates FROM monsterdb.measurement_conflicts")
-  assert.deepEqual(
-    lookup.rows.map((r) => JSON.parse(r.candidates)),
-    [[71, 73]]
-  )
-  const input = {
-    requestId: "choose-east",
-    databaseId: "db-east",
-    conflictId: east.activeActiveConflicts[0].id,
-    candidateIndex: 1,
-  }
-  const choose = "mutation Resolve($input:ResolveObservation!){resolveActiveActive(input:$input){chosen}}"
-  assert((await a.graphql(choose, { input: { ...input, databaseId: "db-" + db } })).errors)
-  assert.equal((await a.data(choose, { input })).resolveActiveActive.chosen, 73)
-  await connected(a, b)
-  assert.equal((await y.query("SELECT watts FROM aa_power")).rows[0].watts, 73)
-  assert.deepEqual(await a.data(conflicts, { db: "db-" + db }), main)
-  assert.deepEqual((await b.data(conflicts, { db: "db-east" })).activeActiveConflicts, [])
+  const main = await connect(b)
+  const watts = "SELECT watts FROM aa_power WHERE tag='M7' AND time='2025-01-01T00:02:00Z'"
+  for (const [client, v] of [
+    [x, 73],
+    [y, 73],
+    [main, 22],
+  ])
+    assert.deepEqual((await client.query(watts)).rows, [{ watts: v }])
+  await main.end()
   await Promise.all([x.end(), y.end()])
-  console.info(
-    "PASS automatic enrollment of a later database, same-name table isolation and scoped correction"
-  )
+  console.info("PASS automatic enrollment of a later database and same-name table isolation")
 }
 async function newestWins(a, b) {
   const [x, y] = await Promise.all([connect(a), connect(b)])
-  const before = (await status(a)).conflictCount
-  // Required fields are writable on both nodes under the default rule.
   await x.query(
     "CREATE TIMESERIES TABLE aa_newest(time TIMESTAMPTZ NOT NULL,tag TEXT,level BIGINT NOT NULL,note TEXT) TIME time TAGS(tag)"
   )
   await assert.rejects(
-    x.query("CREATE TIMESERIES TABLE aa_bad(time TIMESTAMPTZ NOT NULL,v INT) TIME time CONFLICTS OLDEST"),
+    x.query("CREATE TIMESERIES TABLE aa_bad(time TIMESTAMPTZ NOT NULL,v INT) TIME time CONFLICTS REVIEW"),
     { code: "42601" }
   )
   await connected(a, b)
@@ -363,7 +320,6 @@ async function newestWins(a, b) {
         expected
       )
       await c.end()
-      assert.equal((await status(n)).conflictCount, before)
     }
   }
   await check([
@@ -422,29 +378,28 @@ async function splitWork(a, b) {
   await y.query(
     "INSERT INTO aa_power(time,tag,pressure,doc) VALUES ('2025-01-01T00:00:00Z','M7',2.0,'{\"amps\":3}')"
   )
-  const [first, second] = await Promise.all([
-    put(
-      a,
-      [
-        "aa_power,tag=M7 watts=20.0 1735689660",
-        "aa_power,tag=M7 watts=30.0 1735689780",
-        "aa_power,tag=M7,occurrence=1 watts=40.0 1735689840",
-        "aa_quality,tag=M7 quality=1i 1735689660",
-      ].join("\n"),
-      "a-split"
-    ),
-    put(
-      b,
-      [
-        "aa_power,tag=M7 watts=20.0 1735689660",
-        "aa_power,tag=M7 watts=22.0 1735689720",
-        "aa_power,tag=M7 watts=33.0,pressure=4.0 1735689780",
-        "aa_power,tag=M7,occurrence=2 watts=50.0 1735689840",
-        "aa_power,tag=M7 watts=5.0 1735603200",
-      ].join("\n"),
-      "b-split"
-    ),
-  ])
+  // One after the other, because the last commit wins.
+  const first = await put(
+    a,
+    [
+      "aa_power,tag=M7 watts=20.0 1735689660",
+      "aa_power,tag=M7 watts=30.0 1735689780",
+      "aa_power,tag=M7,occurrence=1 watts=40.0 1735689840",
+      "aa_quality,tag=M7 quality=1i 1735689660",
+    ].join("\n"),
+    "a-split"
+  )
+  const second = await put(
+    b,
+    [
+      "aa_power,tag=M7 watts=20.0 1735689660",
+      "aa_power,tag=M7 watts=22.0 1735689720",
+      "aa_power,tag=M7 watts=33.0,pressure=4.0 1735689780",
+      "aa_power,tag=M7,occurrence=2 watts=50.0 1735689840",
+      "aa_power,tag=M7 watts=5.0 1735603200",
+    ].join("\n"),
+    "b-split"
+  )
   assert.equal(first.copies, 1)
   assert.equal(second.copies, 1)
   assert(await visible(a, first.batch))
@@ -459,81 +414,6 @@ async function splitWork(a, b) {
 async function visible(n, token) {
   const q = "query Seen($token:ID!){activeActiveBatch(token:$token,waitMs:100)}"
   return (await n.data(q, { token })).activeActiveBatch
-}
-async function correct(a, b) {
-  const query =
-    "query Conflicts($db:ID!){activeActiveConflicts(databaseId:$db){id time tags{name value} field candidates}}"
-  const variables = { db: "db-" + db }
-  const result = async (n) => (await n.data(query, variables)).activeActiveConflicts
-  const conflicts = await result(a)
-  assert.equal(conflicts.length, 2)
-  assert.deepEqual(conflicts, await result(b))
-  const c = await connect(b)
-  const system = (
-    await c.query(
-      "SELECT conflict_id,table_name,field_name,candidates FROM monsterdb.measurement_conflicts ORDER BY time"
-    )
-  ).rows
-  assert.deepEqual(
-    system.map((row) => row.conflict_id),
-    conflicts.map((row) => row.id)
-  )
-  assert.deepEqual(
-    system.map((row) => JSON.parse(row.candidates)),
-    conflicts.map((row) => row.candidates)
-  )
-  await c.end()
-  assert.deepEqual(conflicts[0].tags, [{ name: "tag", value: "M7" }])
-  const disputed = conflicts.find((c) => c.candidates.includes(33))
-  assert.deepEqual(disputed.candidates, [30, 33])
-  assert(conflicts.some((c) => c.candidates.includes(null) && c.candidates.includes(22)))
-  const mutation =
-    "mutation Decide($input:ResolveObservation!){resolveActiveActive(input:$input){requestId chosen alternatives revision}}"
-  const input = {
-    requestId: "choose-watts",
-    databaseId: variables.db,
-    conflictId: disputed.id,
-    candidateIndex: 0,
-  }
-  assert((await b.graphql(mutation, { input })).errors)
-  const receipt = await a.data(mutation, { input })
-  assert.equal(receipt.resolveActiveActive.chosen, 30)
-  assert.deepEqual(await a.data(mutation, { input }), receipt)
-  assert((await a.graphql(mutation, { input: { ...input, requestId: "stale" } })).errors)
-  await connected(a, b)
-  await until(
-    async () => {
-      try {
-        await put(b, "aa_power,tag=M7 watts=33.0 1735689780", "pre-correction-retry")
-        return true
-      } catch (e) {
-        if (!String(e).includes("fenced")) throw e
-      }
-    },
-    10000,
-    "release reserved point"
-  )
-  await connected(a, b)
-  for (const n of [a, b]) {
-    const c = await connect(n)
-    assert.equal(
-      (await c.query("SELECT watts FROM aa_power WHERE tag='M7' AND time='2025-01-01T00:03:00Z'")).rows[0]
-        .watts,
-      30
-    )
-    assert.equal((await result(n)).length, 1)
-    assert.deepEqual(
-      (
-        await n.data(
-          "query History($db:ID!){activeActiveResolutions(databaseId:$db){chosen alternatives}}",
-          variables
-        )
-      ).activeActiveResolutions,
-      [{ chosen: 30, alternatives: [30, 33] }]
-    )
-    await c.end()
-  }
-  console.info("PASS access gates, visibility tokens, durable correction, stale decision and old retry")
 }
 async function checkSqlRows(c) {
   assert.deepEqual(
@@ -595,7 +475,7 @@ async function inspect(n) {
     )
     assert.deepEqual(
       values.rows.map((r) => r.watts),
-      [5, 10, 20, null, null, 40, 50]
+      [5, 10, 20, 22, 33, 40, 50]
     )
     assert.equal(values.rows[1].pressure, 2)
     assert.equal(values.rows[1].amps, 3)
@@ -608,7 +488,9 @@ async function inspect(n) {
     await checkSqlRows(c)
     assert.equal(Number((await status(n)).olderSqlRowsSkipped), 2)
     const q = await n.influx("SELECT mean(watts),count(watts) FROM aa_power WHERE tag='M7'", "ms", db)
-    assert.deepEqual(q.results[0].series[0].values[0].slice(1), [25, 5])
+    const [mean, count] = q.results[0].series[0].values[0].slice(1)
+    assert(Math.abs(mean - 180 / 7) < 1e-9)
+    assert.equal(count, 7)
     const prom = await fetch(
       n.http +
         "/api/v1/query?" +
@@ -641,7 +523,7 @@ async function run(lab) {
     for (const sql of [
       "SELECT tag,count(*) AS n FROM aa_power GROUP BY tag ORDER BY tag",
       "SELECT * FROM aa_events ORDER BY id",
-      "SELECT * FROM monsterdb.measurement_conflicts ORDER BY time",
+      "SELECT * FROM aa_required ORDER BY time",
     ]) {
       assert.deepEqual((await first.query(sql)).rows, (await second.query(sql)).rows)
     }
@@ -650,7 +532,7 @@ async function run(lab) {
       await verifyReplays(c)
       await c.end()
     }
-    console.info("PASS persistent active-active SCADA inventory, rows and conflicts")
+    console.info("PASS persistent active-active SCADA inventory and rows")
     if (mode === "--recheck") return
     return runWorkload(ctx)
   }
@@ -659,7 +541,6 @@ async function run(lab) {
   await automaticTables(a, b)
   await put(b, "aa_power,tag=M7 watts=12.0", null, 400)
   await put(a, "aa_power,tag=M7 unknown=1i 1", null, 400)
-  await put(a, "aa_power,tag=M7 watts=1.0 1\naa_power,tag=M7 watts=2.0 1", null, 400)
   await partition(a, b, true)
   const token = await splitWork(a, b)
   const changes = await subscribeOnce(
@@ -688,13 +569,11 @@ async function run(lab) {
   await partition(a, b, false)
   assert(await visible(b, token))
   for (const n of lab.nodes) {
-    assert.equal((await status(n)).conflictCount, "2")
     await inspect(n)
   }
   console.info(
     "PASS duplicate suppression, field merge, gaps, occurrences, atomic ordinary SQL, InfluxQL and PromQL"
   )
-  await correct(a, b)
   await localSnapshot(a, b)
   if (!large) {
     await databaseIsolation(a, b)

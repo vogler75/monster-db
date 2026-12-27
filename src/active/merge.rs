@@ -1,14 +1,10 @@
 //! Observations are sets of supplied typed cells, never replacement rows.
-//! By default the newest value of a cell wins, see `SqlHistory`. The rest of
-//! this comment describes tables with `Conflicts::Review`.
-//! A regular row stores its uncontested non-NULL values. Only explicit NULL,
-//! disputed cells and correction floors need extra durable metadata.
-use super::{Journal, encode, rows::Incoming};
+//! The newest value of a cell wins, see `SqlHistory`.
+use super::{Journal, rows::Incoming};
 use crate::{
-    engine::{Change, MAX_COMMAND, Mutation},
+    engine::{Change, MAX_COMMAND},
     error::{Error, Result},
     schema::{Key, Role, Schema},
-    storage::hex,
     table::Table,
     value::{Row, Value},
 };
@@ -23,17 +19,6 @@ pub struct Observations {
     points: Vec<Point>,
 }
 impl Observations {
-    pub fn touches(&self, schema: &Schema, cell: &Cell) -> Result<bool> {
-        if self.table != cell.table {
-            return Ok(false);
-        }
-        for point in &self.points {
-            if schema.key(&point.row)? == cell.key {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
     pub fn size(&self) -> (usize, usize) {
         (
             self.points.len(),
@@ -49,74 +34,9 @@ struct Point {
     row: Row,
     fields: Vec<usize>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Cell {
-    pub database: String,
-    pub table: String,
-    pub key: Key,
-    pub column: usize,
-}
-impl Cell {
-    pub fn tags(&self, t: &Table) -> Result<BTreeMap<String, String>> {
-        let row = t
-            .get(&self.key)?
-            .ok_or_else(|| Error::internal("conflict lost its point"))?;
-        Ok(t.schema
-            .indices(Role::Tag)
-            .filter(|i| row[*i] != Value::Null)
-            .map(|i| (t.schema.columns[i].name.clone(), row[i].to_string()))
-            .collect())
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Field {
-    pub revision: u64,
-    pub candidates: Vec<Value>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Resolution {
-    pub request: String,
-    pub actor: String,
-    pub cell: Cell,
-    pub expected: String,
-    pub revision: u64,
-    pub alternatives: Vec<Value>,
-    pub chosen: Value,
-    pub candidate_index: usize,
-}
-
-impl Field {
-    pub fn disputed(&self) -> bool {
-        self.candidates.len() > 1
-    }
-    pub fn fingerprint(&self, cell: &Cell) -> Result<String> {
-        Ok(hex(&encode(&(cell, self)).map_err(Error::internal)?[..32]))
-    }
-    fn observe(&mut self, value: &Value) -> Result<()> {
-        if self.revision != 0 {
-            return Ok(());
-        }
-        let bytes = rmp_serde::to_vec(value).map_err(Error::internal)?;
-        for (i, old) in self.candidates.iter().enumerate() {
-            let existing = rmp_serde::to_vec(old).map_err(Error::internal)?;
-            if bytes == existing {
-                return Ok(());
-            }
-            if bytes < existing {
-                self.candidates.insert(i, value.clone());
-                return Ok(());
-            }
-        }
-        self.candidates.push(value.clone());
-        Ok(())
-    }
-}
 pub fn eligible(s: &Schema) -> Result<()> {
     if !s.series {
         return Err(Error::invalid("observation requires a time-series table"));
-    }
-    if let Some(reason) = super::owner_only_reason(s) {
-        return Err(Error::invalid(reason));
     }
     Ok(())
 }
@@ -147,11 +67,6 @@ pub fn observations(s: &Schema, batch: Vec<Vec<(usize, Value)>>) -> Result<Chang
                 ));
             }
             if c.role == Role::Field {
-                if !s.latest() && fields.contains(&i) && row[i] != value {
-                    return Err(Error::invalid(
-                        "conflicting field assignments within one observation",
-                    ));
-                }
                 fields.push(i);
             }
             c.check(&value)?;
@@ -169,18 +84,11 @@ pub fn observations(s: &Schema, batch: Vec<Vec<(usize, Value)>>) -> Result<Chang
         }
         if let Some(old) = points.get_mut(&key) {
             for i in fields {
-                if old.fields.contains(&i) {
-                    if s.latest() {
-                        old.row[i] = std::mem::take(&mut row[i]);
-                    } else if old.row[i] != row[i] {
-                        return Err(Error::invalid(
-                            "conflicting assignments to one field in one batch",
-                        ));
-                    }
-                } else {
+                // The last assignment within one batch wins.
+                if !old.fields.contains(&i) {
                     old.fields.push(i);
-                    old.row[i] = std::mem::take(&mut row[i]);
                 }
+                old.row[i] = std::mem::take(&mut row[i]);
             }
             old.fields.sort_unstable();
         } else {
@@ -202,13 +110,6 @@ struct MergeRange<'a> {
 }
 
 impl Journal {
-    pub fn disputed(&self) -> impl Iterator<Item = (&Cell, &Field)> {
-        self.fields
-            .iter()
-            .filter(|(_, f)| f.disputed())
-            .map(|(c, f)| (c, f.as_ref()))
-    }
-
     pub(super) fn merge(
         &mut self,
         database: &str,
@@ -274,81 +175,8 @@ impl Journal {
             existing.insert(key.clone(), row);
             Ok(())
         })?;
-        if s.latest() {
-            for point in points {
-                self.keep_newest(t, &s, point, &mut existing, incoming, index, range.database)?;
-            }
-            return Ok(());
-        }
-        let local = incoming.local;
         for point in points {
-            let key = s.key(&point.row)?;
-            let previous = existing.remove(&key);
-            let fresh = previous.is_none();
-            let mut row = previous.unwrap_or_else(|| point.row.clone());
-            for &i in &point.fields {
-                let col = s
-                    .columns
-                    .get(i)
-                    .ok_or_else(|| Error::invalid("unknown observation column"))?;
-                if col.role != Role::Field || col.generated.is_some() {
-                    return Err(Error::invalid("invalid observation field mask"));
-                }
-                let value = &point.row[i];
-                if fresh && *value != Value::Null {
-                    continue;
-                }
-                let cell = Cell {
-                    database: range.database.to_owned(),
-                    table: s.name.clone(),
-                    key: key.clone(),
-                    column: i,
-                };
-                let original = self.fields.get(&cell);
-                if original.is_none()
-                    && *value != Value::Null
-                    && (row[i] == Value::Null || row[i] == *value)
-                {
-                    row[i] = value.clone();
-                    continue;
-                }
-                let mut field = original
-                    .map(|f| f.as_ref().clone())
-                    .unwrap_or_else(|| Field {
-                        revision: 0,
-                        candidates: if fresh || row[i] == Value::Null {
-                            vec![]
-                        } else {
-                            vec![row[i].clone()]
-                        },
-                    });
-                let disputed = field.disputed();
-                let before = field.candidates.len();
-                field.observe(value)?;
-                // Reserve room for the other writer's already accepted
-                // observations. Replays of known values stay idempotent.
-                if local
-                    && field.candidates.len() > before
-                    && before > 0
-                    && (field.candidates.len() > 64
-                        || field.candidates.iter().map(Value::bytes).sum::<usize>() > 1 << 20)
-                {
-                    return Err(Error::limit(
-                        "too many alternatives for one field, resolve it before retrying",
-                    ));
-                }
-                if field.disputed() && !disputed {
-                    self.meta.conflicts += 1;
-                }
-                row[i] = if field.disputed() {
-                    Value::Null
-                } else {
-                    field.candidates[0].clone()
-                };
-                self.meta.fields.insert(cell, field.into());
-            }
-            s.complete(&mut row)?;
-            t.put_observation(&key, row.into(), index, &point.fields);
+            self.keep_newest(t, &s, point, &mut existing, incoming, index, range.database)?;
         }
         Ok(())
     }
@@ -392,45 +220,5 @@ impl Journal {
         s.complete(&mut row)?;
         t.put_observation(&key, row.into(), index, &winners);
         Ok(())
-    }
-
-    pub(super) fn resolve(&mut self, t: &Table, decision: &Resolution) -> Result<Change> {
-        let cell = &decision.cell;
-        let f = self
-            .fields
-            .get(cell)
-            .filter(|f| f.disputed())
-            .ok_or_else(Error::conflict)?;
-        if f.fingerprint(cell)? != decision.expected
-            || f.revision + 1 != decision.revision
-            || f.candidates != decision.alternatives
-            || f.candidates.get(decision.candidate_index) != Some(&decision.chosen)
-            || self.decisions.contains_key(&decision.request)
-        {
-            return Err(Error::conflict());
-        }
-        let mut row = t.get(&cell.key)?.ok_or_else(Error::conflict)?;
-        let col = &t.schema.columns[cell.column];
-        row[cell.column] = col.kind.cast(decision.chosen.clone())?;
-        t.schema.complete(&mut row)?;
-        self.meta.fields.insert(
-            cell.clone(),
-            Field {
-                revision: decision.revision,
-                candidates: vec![row[cell.column].clone()],
-            }
-            .into(),
-        );
-        self.meta.conflicts -= 1;
-        self.meta
-            .decisions
-            .insert(decision.request.clone(), decision.clone().into());
-        Ok(Change::write(
-            &t.schema,
-            vec![Mutation {
-                key: cell.key.clone(),
-                row: Some(row.into()),
-            }],
-        ))
     }
 }

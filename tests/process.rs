@@ -333,7 +333,7 @@ async fn tables_move_between_running_servers() -> Result<()> {
                INSERT INTO "Odd / name" (n,k,small,big,amount,ok,r,at,raw,doc) VALUES
                  (9007199254740993,'ä''x',-5,18446744073709551615,'-12.30',true,'0.1','2026-01-01T00:00:00.123456789Z','  { "n":1, "n": 9007199254740993 } ','{"t":21.5}'),
                  (2,'b',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'null'), (3,'b',1,0,'0',false,'-1e30','1969-12-31T23:59:59Z','null',NULL);
-               CREATE TIMESERIES TABLE points (time TIMESTAMPTZ NOT NULL, site TEXT NOT NULL, unit TEXT, value DOUBLE PRECISION, note TEXT) TIME time TAGS (site, unit) CONFLICTS REVIEW;
+               CREATE TIMESERIES TABLE points (time TIMESTAMPTZ NOT NULL, site TEXT NOT NULL, unit TEXT, value DOUBLE PRECISION, note TEXT) TIME time TAGS (site, unit);
                INSERT INTO points (time,site,value,note) VALUES ('2026-01-01T00:00:00Z','x',1.5,NULL), ('2026-01-02T00:00:00Z','x',NULL,'only');
                INSERT INTO points (time,site,unit,value) VALUES ('2026-01-01T00:00:00Z','x','C',2.5);
                CREATE TABLE empty (id INT PRIMARY KEY)"#,

@@ -152,13 +152,10 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     match op {
         "activeActive"
         | "activeActiveChanged"
-        | "activeActiveConflicts"
         | "activeActiveIncidents"
-        | "activeActiveResolutions"
         | "activeActiveBatch"
         | "setActiveActivePaused"
-        | "declareWriterLost"
-        | "resolveActiveActive" => {
+        | "declareWriterLost" => {
             return dual::resolve(&app.node, id, op, args).await;
         }
         "redundancy"

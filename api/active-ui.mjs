@@ -36,13 +36,10 @@ try {
   const sql = await a.pg()
   await sql.query("CREATE TABLE machines(id INT PRIMARY KEY, label TEXT NOT NULL)")
   await sql.query(
-    "CREATE TIMESERIES TABLE required(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION NOT NULL) TIME time TAGS(unit) CONFLICTS REVIEW"
+    "CREATE TIMESERIES TABLE required(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION NOT NULL) TIME time TAGS(unit)"
   )
   await sql.query(
-    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION) TIME time TAGS(unit) CONFLICTS REVIEW"
-  )
-  await sql.query(
-    "CREATE TIMESERIES TABLE newest(time TIMESTAMPTZ NOT NULL,power DOUBLE PRECISION NOT NULL) TIME time"
+    "CREATE TIMESERIES TABLE meter(time TIMESTAMPTZ NOT NULL,unit TEXT,power DOUBLE PRECISION) TIME time TAGS(unit)"
   )
   await agreed()
   const page = await browser.newPage({ viewport: { width: 1440, height: 1040 } })
@@ -65,6 +62,7 @@ try {
   await page.getByRole("link", { name: "Active-active", exact: true }).click()
   await visible("Matching data")
   await visible("Newest row or delete wins per primary key")
+  await visible("Newest value wins per field")
   await confirm("Pause delivery")
   await visible("Resume delivery")
   const second = await browser.newPage()
@@ -85,10 +83,6 @@ try {
     .waitFor()
   assert.equal(await button("Create table", second).count(), 0)
   await button("required", second).click()
-  await second.getByText(/Write on node 1.*Required fields/).waitFor()
-  await button("meter", second).click()
-  await second.getByText(/Both nodes accept timestamped observations/).waitFor()
-  await button("newest", second).click()
   await second.getByText(/The newest value wins per field/).waitFor()
   await second.goto(b.admin + "/ui/#query")
   await second.getByLabel("Statement", { exact: true }).fill("INSERT INTO machines VALUES(17,'Pump')")
@@ -97,10 +91,8 @@ try {
   await second.getByText("INSERT 0 1", { exact: true }).waitFor()
   assert.equal((await sql.query("SELECT * FROM machines")).rows.length, 0)
   await second.close()
-  await Promise.all([
-    a.lp("meter,unit=M7 power=16.0 1735689600"),
-    b.lp("meter,unit=M7 power=18.0 1735689600"),
-  ])
+  await b.lp("meter,unit=M7 power=16.0 1735689600")
+  await a.lp("meter,unit=M7 power=18.0 1735689600")
   await button("Refresh data").click()
   await page
     .getByText(/Delivery paused.*one durable copy/)
@@ -110,18 +102,13 @@ try {
   await agreed()
   assert.deepEqual((await sql.query("SELECT * FROM machines")).rows, [{ id: 17, label: "Pump" }])
   await button("Refresh data").click()
-  await visible("16 · 18")
+  await visible("Matching data")
   await page.screenshot({ path: join(shots, "active-active.png"), fullPage: true, animations: "disabled" })
-  await button("Review").click()
-  await dialog.getByRole("combobox").selectOption("1")
-  await button("Apply correction", dialog).click()
-  await dialog.waitFor({ state: "hidden" })
-  await visible("Correction history")
-  assert.equal((await sql.query("SELECT power FROM meter")).rows[0].power, 18)
-  await agreed()
+  const other = await b.pg()
+  for (const c of [sql, other]) assert.equal((await c.query("SELECT power FROM meter")).rows[0].power, 18)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(b.admin + "/ui/#replication")
-  await visible("Correction history")
+  await visible("Matching data")
   const width = await page.locator("body").boundingBox()
   assert(width.width <= 390)
   await page.screenshot({
@@ -145,9 +132,7 @@ try {
   assert.equal(await button("Pause delivery").count(), 0)
   assert.deepEqual(errors, [])
   success = true
-  console.info(
-    "PASS browser overview, pause and reconnect, candidate review, correction, and second writer on mobile"
-  )
+  console.info("PASS browser overview, pause and reconnect, newest values, and second writer on mobile")
 } finally {
   if (!success) console.error(errors)
   await browser.close()

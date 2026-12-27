@@ -6,7 +6,7 @@ use super::{
     log::{Disk, decode, encode, err},
 };
 use crate::{
-    active::{Action, Cell, Cut, Frame, Journal, Position},
+    active::{Action, Cut, Frame, Journal, Position},
     engine::{Applied, Change, Command, State},
     error::{Error, Result},
     value::{self, timestamp},
@@ -44,13 +44,6 @@ pub(super) struct Identity {
     bound: Option<Uuid>,
     enrolled: bool,
     paused: bool,
-    #[serde(default)]
-    fence: Option<Fence>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Fence {
-    nonce: Uuid,
-    cell: Cell,
 }
 impl Identity {
     pub(super) fn fresh() -> Self {
@@ -59,7 +52,6 @@ impl Identity {
             bound: None,
             enrolled: false,
             paused: false,
-            fence: None,
         }
     }
 }
@@ -82,14 +74,11 @@ struct Hello {
     now: i64,
     limit: i64,
     pinned: bool,
-    fenced: Option<Uuid>,
-    release: Option<Uuid>,
 }
 #[derive(Serialize, Deserialize)]
 struct Offer {
     hello: Hello,
     frames: Vec<Frame>,
-    reserve: Option<Fence>,
     pin: bool,
 }
 #[derive(Default)]
@@ -211,13 +200,7 @@ impl Coordinator {
         let h = self.health.lock();
         h.verified
             .as_ref()
-            .filter(|_| {
-                h.connected
-                    && !id.paused
-                    && h.alarm.is_none()
-                    && id.fence.is_none()
-                    && !self.peer_lost()
-            })
+            .filter(|_| h.connected && !id.paused && h.alarm.is_none() && !self.peer_lost())
             .map(|p| p.cut.clone())
             .ok_or_else(|| {
                 Error::unavailable("active-active backup requires connected, verified writers")
@@ -262,8 +245,6 @@ impl Coordinator {
             now: value::now(),
             limit: self.clock_limit(j),
             pinned: false,
-            fenced: id.fence.map(|f| f.nonce),
-            release: None,
         }
     }
     fn bind(&self, n: &Replica, peer: &Hello, j: &Journal) -> Result<()> {
@@ -420,57 +401,6 @@ impl Replica {
         }
     }
 
-    pub async fn decide(&self, command: Command) -> Result<()> {
-        let d = self
-            .dual
-            .as_ref()
-            .ok_or_else(|| Error::invalid("not active-active"))?;
-        let [Change::Resolve(r)] = command.changes.as_slice() else {
-            return Err(Error::invalid("expected a correction"));
-        };
-        let cell = r.cell.clone();
-        let guard = self.proposals.write().await;
-        let current = self.store.state.load_full();
-        let j = current.dual.as_ref().unwrap();
-        if self.config.node_id != j.policy.owner {
-            return Err(Error::new("25006", "corrections require catalog owner"));
-        }
-        if j.queued() != 0 || !d.verified_cut().is_ok_and(|cut| cut == j.heads) {
-            return Err(Error::unavailable(
-                "corrections require a verified common position",
-            ));
-        }
-        let cmd = self.prepare_publish(command)?;
-        let target = 3 - self.config.node_id;
-        let nonce = Uuid::new_v4();
-        let request = Offer {
-            hello: d.hello(j),
-            frames: vec![],
-            reserve: Some(Fence { nonce, cell }),
-            pin: false,
-        };
-        let answer = self
-            .net
-            .post::<_, Result<Hello>>(
-                target,
-                &self.peer(target)?,
-                "sync",
-                &request,
-                CONNECTION_TIMEOUT,
-            )
-            .await
-            .map_err(|_| Error::unavailable("could not reserve point on peer"))??;
-        if answer.fenced != Some(nonce) || answer.heads != j.heads {
-            return Err(Error::conflict());
-        }
-        #[cfg(feature = "test-controls")]
-        crate::faults::crash(crate::faults::ACTIVE_RESERVE);
-        let result = self.local_commit(cmd).await?;
-        drop(guard);
-        self.wait_delivery(result).await?;
-        Ok(())
-    }
-
     pub(super) fn prepare_publish(&self, cmd: Command) -> Result<Command> {
         let d = self.dual.as_ref().unwrap();
         let cfg = self.config.active_active.as_ref().unwrap();
@@ -487,18 +417,6 @@ impl Replica {
             return Err(Error::unavailable(
                 "the other writer was declared lost and two copies are required",
             ));
-        }
-        if let Some(f) = &identity.fence {
-            for change in &cmd.changes {
-                if let Change::Observe(obs) = change
-                    && f.cell.database == cmd.db
-                    && obs.touches(&snapshot.table(&cmd.db, &obs.table)?.schema, &f.cell)?
-                {
-                    return Err(Error::unavailable(
-                        "point is fenced during conflict resolution",
-                    ));
-                }
-            }
         }
         let size = cmd.check_size()?;
         let h = d.health.lock();
@@ -543,12 +461,11 @@ impl Replica {
                     | Change::DropInflux { .. }
                     | Change::CreateSqlView { .. }
                     | Change::DropSqlView { .. }
-                    | Change::Resolve(_)
             )
         ) && !h.connected
         {
             return Err(Error::unavailable(
-                "active-active schema creation and corrections require both writers",
+                "active-active schema creation requires both writers",
             ));
         }
         drop(h);
@@ -717,7 +634,7 @@ impl Replica {
             "lastWriteCopies":h.last_copies,"positions":positions(&j.heads),"peerPositions":h.observed.as_ref().map(positions),
             "acknowledged":j.ack.sequence.to_string(),"queuedBytes":j.queued().to_string(),
             "queuedBatches":(j.local().sequence-j.ack.sequence).to_string(),
-            "oldestQueuedAt":j.oldest.map(timestamp),"conflictCount":j.conflicts.to_string(),
+            "oldestQueuedAt":j.oldest.map(timestamp),
             "requestIncidents":j.incidents.len().to_string(),
         });
         let ahead = j.heads[0].clock.physical.max(j.heads[1].clock.physical) - value::now();
@@ -769,13 +686,6 @@ impl Replica {
         }
         let peer = offer.hello;
         let sender = 3 - self.config.node_id;
-        // A correction reserves only one key on the other writer. Wait for
-        // admitted requests to finish before checking the common cut.
-        let _admission = if offer.reserve.is_some() {
-            Some(self.proposals.write().await)
-        } else {
-            None
-        };
         let state = self.store.state.load_full();
         let j = state.dual.as_ref().unwrap();
         d.bind(self, &peer, j)?;
@@ -785,7 +695,7 @@ impl Replica {
             return Ok(d.hello(j));
         }
         if offer.pin {
-            if sender != j.policy.owner || !offer.frames.is_empty() || offer.reserve.is_some() {
+            if sender != j.policy.owner || !offer.frames.is_empty() {
                 return Err(Error::invalid("invalid verification barrier"));
             }
             // Both admission guards expire without a persisted fence. Inbound
@@ -814,27 +724,6 @@ impl Replica {
                 return Ok(reply);
             }
             return Ok(d.hello(self.store.state.load().dual.as_ref().unwrap()));
-        }
-        if let Some(fence) = offer.reserve {
-            if sender != j.policy.owner
-                || !offer.frames.is_empty()
-                || peer.heads != j.heads
-                || j.queued() != 0
-                || !j.fields.get(&fence.cell).is_some_and(|f| f.disputed())
-            {
-                return Err(Error::conflict());
-            }
-            let mut id = d.identity.lock();
-            if id.fence.is_some() {
-                return Err(Error::unavailable("another correction is still pending"));
-            }
-            let mut next = id.clone();
-            next.fence = Some(fence);
-            self.store
-                .disk
-                .write("active_identity", &next)
-                .map_err(Error::internal)?;
-            *id = next;
         }
         let head = j.head(sender);
         let advertised = &peer.heads[(sender - 1) as usize];
@@ -887,19 +776,7 @@ impl Replica {
             crate::faults::crash(crate::faults::ACTIVE_RECEIVE);
             d.health.lock().received += bytes;
         }
-        let mut reply = d.hello(self.store.state.load().dual.as_ref().unwrap());
-        // If the operator or the owner crashed, the next fenced heartbeat
-        // releases the reservation only after all of the owner's decisions
-        // have been observed. Never release based on a lease timeout.
-        if peer.fenced.is_some()
-            && self.config.node_id == j.policy.owner
-            && let Ok(_guard) = self.proposals.try_read()
-            && self.store.state.load().dual.as_ref().unwrap().local()
-                == &peer.heads[(j.policy.owner - 1) as usize]
-        {
-            reply.release = peer.fenced;
-        }
-        Ok(reply)
+        Ok(d.hello(self.store.state.load().dual.as_ref().unwrap()))
     }
 }
 
@@ -918,7 +795,6 @@ impl Replica {
         let offer = Offer {
             hello: d.hello(j),
             frames: vec![],
-            reserve: None,
             pin: true,
         };
         let Ok(answer) = self
@@ -985,7 +861,6 @@ impl Replica {
                 &Offer {
                     hello,
                     frames,
-                    reserve: None,
                     pin: false,
                 },
                 CONNECTION_TIMEOUT,
@@ -1001,18 +876,6 @@ impl Replica {
         let received_at = value::now();
         d.bind(self, &reply, j)?;
         d.verify(&reply)?;
-        if let Some(release) = reply.release {
-            let mut id = d.identity.lock();
-            if id.fence.as_ref().is_some_and(|f| f.nonce == release) {
-                let mut next = id.clone();
-                next.fence = None;
-                self.store
-                    .disk
-                    .write("active_identity", &next)
-                    .map_err(Error::internal)?;
-                *id = next;
-            }
-        }
         let received = &reply.heads[(source - 1) as usize];
         if received.sequence < j.ack.sequence {
             return Err(Error::invalid("peer lost already acknowledged history"));

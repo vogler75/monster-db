@@ -270,7 +270,7 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
             let t = original.ok_or_else(|| {
                 Error::invalid("create the time-series table on the catalog owner before ingesting")
             })?;
-            if crate::active::shared_measurement(&t.schema) && line.timestamp.is_none() {
+            if t.schema.series && line.timestamp.is_none() {
                 return Err(Error::invalid(
                     "shared measurements require an explicit timestamp",
                 ));
@@ -367,7 +367,7 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
             ddl = true;
             s
         };
-        if state.dual.is_some() && crate::active::shared_measurement(&schema) {
+        if state.dual.is_some() {
             changes.push(crate::active::observations(&schema, packet.points)?);
             continue;
         }

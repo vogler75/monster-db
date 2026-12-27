@@ -3,19 +3,15 @@ import {
   button,
   bytes,
   can,
-  databases,
   dialog,
   div,
-  empty,
   field,
   input,
   mono,
   note,
   number,
   pill,
-  requestId,
   section,
-  select,
   state,
   table,
   time,
@@ -55,49 +51,8 @@ export function writerNotice(p) {
   if (p.clockWarning) return p.clockWarning
   if (p.requestIncidents !== "0")
     return "A request ID was reused for different content. Review both producers before retrying."
-  if (p.conflictCount !== "0")
-    return p.conflictCount === "1"
-      ? "One disputed field returns NULL. Review it under Active-active."
-      : number(p.conflictCount) + " disputed measurement fields return NULL. Review them under Active-active."
   if (p.state === "CATCHING_UP") return "Reconciling both histories. Local reads may still differ."
   return null
-}
-
-const value = (v) => (v == null ? "SQL NULL" : JSON.stringify(v))
-const tags = (row) => row.tags.map(({ name, value }) => name + "=" + value).join(", ") || "No tags"
-
-function review(databaseId, row, refresh) {
-  const request = requestId()
-  const choice = select(
-    row.candidates.map((v, i) => [String(i), value(v)]),
-    "0"
-  )
-  dialog(
-    "Resolve measurement",
-    [
-      note(row.table + " · " + tags(row) + " · " + row.time),
-      field(
-        "Value to keep for " + row.field,
-        choice,
-        "The decision is recorded on both nodes. Earlier observations cannot undo this revision."
-      ),
-    ],
-    {
-      ok: "Apply correction",
-      submit: async () => {
-        await api("ResolveActiveActive", {
-          input: {
-            requestId: request,
-            databaseId,
-            conflictId: row.id,
-            candidateIndex: Number(choice.value),
-          },
-        })
-        toast("Correction recorded")
-        await refresh()
-      },
-    }
-  )
 }
 
 function pause(p, refresh) {
@@ -161,35 +116,14 @@ function declareLost(p, refresh) {
 }
 
 const seq = (positions, i) => number(positions?.[i]?.sequence)
-const cursors = new WeakMap()
 
 export async function activeActive(root, stat, activityPanel, refresh) {
   const p = state.status.activeActive
   if (!p) return
-  const choices = can("DATA_READ") ? await databases() : []
-  const database = state.db?.id
-  const allowed = choices.length > 0 && database
-  const owner = p.nodeId === p.catalogOwnerId
   const admin = can("CONFIG_WRITE")
-  const after = cursors.get(root)
-  const vars = { database }
-  let conflicts = [],
-    decisions = [],
-    incidents = []
+  let incidents = []
   if (admin && p.requestIncidents !== "0")
     incidents = (await api("ActiveActiveIncidents", {})).activeActiveIncidents
-  if (allowed) {
-    const [page, history] = await Promise.all([
-      api("ActiveActiveConflicts", { ...vars, after }).catch(async (e) => {
-        if (!after || !e.message.includes("stale conflict cursor")) throw e
-        cursors.delete(root)
-        return api("ActiveActiveConflicts", vars)
-      }),
-      api("ActiveActiveResolutions", vars),
-    ])
-    conflicts = page.activeActiveConflicts
-    decisions = history.activeActiveResolutions
-  }
   if (!root.isConnected || state.route !== "replication") return
   const positions = p.positions.map((_, i) => [
     "Node " + (i + 1),
@@ -201,24 +135,6 @@ export async function activeActive(root, stat, activityPanel, refresh) {
     Number(p.queuedBytes) > 0 && p.drainBytesPerSecond > 0
       ? "About " + number(Math.ceil(Number(p.queuedBytes) / p.drainBytesPerSecond)) + " s remaining"
       : "No estimate"
-  const jump = async (cursor) => {
-    if (cursor) cursors.set(root, cursor)
-    else cursors.delete(root)
-    await activeActive(root, stat, activityPanel, refresh)
-  }
-  const action = owner && can("CATALOG_WRITE")
-  const conflictRows = conflicts.map((r) => [
-    r.time,
-    r.table,
-    tags(r),
-    r.field,
-    mono(r.candidates.map(value).join(" · ")),
-    action
-      ? button("Review", () => review(database, r, refresh), "edit", "inline", {
-          disabled: p.state !== "VERIFIED",
-        })
-      : "Resolve on node " + p.catalogOwnerId,
-  ])
   const focus = root.contains(document.activeElement) ? document.activeElement.textContent : null
   const sections = [
     title(
@@ -258,9 +174,9 @@ export async function activeActive(root, stat, activityPanel, refresh) {
         "server"
       ),
       stat(
-        "Disputed fields",
-        number(p.conflictCount),
-        number(p.requestIncidents) + " request ID incidents",
+        "Request ID incidents",
+        number(p.requestIncidents),
+        p.requestIncidents === "0" ? "No ID was reused" : "Same ID, different content",
         "alert"
       )
     ),
@@ -302,52 +218,6 @@ export async function activeActive(root, stat, activityPanel, refresh) {
       )
     ),
   ]
-  if (allowed) {
-    const picker = select(
-      choices.map((d) => [d.id, d.name]),
-      database,
-      {
-        "aria-label": "Conflict database",
-        onchange: async (e) => {
-          state.db = choices.find((d) => d.id === e.target.value)
-          cursors.delete(root)
-          await activeActive(root, stat, activityPanel, refresh)
-        },
-      }
-    )
-    sections.push(
-      section(
-        "Unresolved fields",
-        conflicts.length
-          ? table(["Time", "Table", "Tags", "Field", "Candidates", "Decision"], conflictRows)
-          : empty("No disputed fields in this database."),
-        div(
-          "actions",
-          picker,
-          after && button("First page", () => jump(null), "undo"),
-          conflicts.length === 50 && button("Next page", () => jump(conflicts.at(-1).id), "next")
-        )
-      )
-    )
-    if (decisions.length)
-      sections.push(
-        section(
-          "Correction history",
-          table(
-            ["Time", "Table", "Field", "Revision", "Chosen value", "Alternatives", "Operator"],
-            decisions.map((r) => [
-              r.time,
-              r.table,
-              r.field,
-              number(r.revision),
-              mono(value(r.chosen)),
-              mono(r.alternatives.map(value).join(" · ")),
-              r.actor,
-            ])
-          )
-        )
-      )
-  }
   if (incidents.length)
     sections.push(
       section(
@@ -386,6 +256,7 @@ export async function activeActive(root, stat, activityPanel, refresh) {
               : "Automatic by schema",
           ],
           ["Ordinary SQL", "Newest row or delete wins per primary key"],
+          ["Time series", "Newest value wins per field"],
           ["Catalog owner", "Node " + p.catalogOwnerId],
           ["Acknowledgment timeout", number(p.ackTimeoutMs) + " ms"],
           ["Clock drift limit", number(p.maxClockDriftMs) + " ms"],

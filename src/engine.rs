@@ -22,8 +22,6 @@ pub const MAX_MUTATIONS: usize = 100_000;
 
 #[derive(Debug, Clone)]
 pub struct Database {
-    /// Persistent-map root of the same snapshot used for SQL system views.
-    pub(crate) observation_fields: OrdMap<crate::active::Cell, Arc<crate::active::Field>>,
     pub name: String,
     pub revision: u64,
     pub tables: BTreeMap<String, Table>,
@@ -45,7 +43,6 @@ impl Database {
 
     fn new(name: &str) -> Self {
         Self {
-            observation_fields: Default::default(),
             name: name.into(),
             revision: 1,
             tables: BTreeMap::new(),
@@ -202,7 +199,6 @@ pub enum Change {
     DropDatabase,
     /// Typed fields prior to any default filling. Never executed outside a journal batch.
     Observe(crate::active::Observations),
-    Resolve(Box<crate::active::Resolution>),
     Journal(Box<crate::active::Action>),
     /// Create a view, or replace the given revision of it.
     CreateSqlView {
@@ -364,9 +360,6 @@ impl Image {
             .map_err(Error::internal)?;
         for db in &self.databases {
             let mut d = Database::new(&db.name);
-            if let Some(j) = &state.dual {
-                d.observation_fields = j.fields.clone();
-            }
             d.views = db.views.clone();
             d.influx = db.influx.clone();
             d.sql_views = db.sql_views.clone();
@@ -549,7 +542,7 @@ impl State {
                     db.influx.remove(name);
                     applied.resource = Some(id.clone());
                 }
-                Change::Journal(_) | Change::Observe(_) | Change::Resolve(_) => {
+                Change::Journal(_) | Change::Observe(_) => {
                     return Err(Error::invalid(
                         "unexpected internal active-active operation",
                     ));

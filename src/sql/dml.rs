@@ -219,7 +219,7 @@ async fn insert(
         }
     }
     let count = rows.len();
-    if policy.is_some() && crate::active::shared_measurement(s) {
+    if policy.is_some() && s.series {
         if i.returning.is_some() {
             return Err(Error::unsupported(
                 "RETURNING cannot predict a concurrently merged measurement",
