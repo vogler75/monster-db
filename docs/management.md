@@ -50,7 +50,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
-| Query editor | `Execute`, `RunStatement`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. [SQL changes](#changes-in-the-query-editor) after a confirmation. |
+| Query editor | `Execute`, `RunStatement`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Run time, [query plan](#query-plan), cancellation, tables, time charts and bounded results. [SQL changes](#changes-in-the-query-editor) after a confirmation. |
 | Query log | `SqlStatements` | [Recent and slow SQL, InfluxQL and PromQL statements](operations.md#query-log) of any node, with filters, details and errors |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
@@ -153,6 +153,17 @@ For live updates, connect to `/graphql` over WebSocket with `graphql-transport-w
 3. Write measurements using Line Protocol for the native series or PostgreSQL for the relational source. Typed mutations and `RunStatement` handle DDL. Bulk data uses the direct data interfaces.
 4. `startQuery` validates exactly one read-only statement at the plan level, binds typed parameters and pins a snapshot. Prevent file, network and write operations through SQL functions. The executing node owns the job. Route pages, status and cancellation there by job ID and check authorization on every call.
 5. On success `queryPage` returns columns and rows in matching order. Provide one cell per column and use null for missing values. Use strings for large integers and decimals and UTC nanosecond text for timestamps. Expose Influx tags as named columns for time charts. Bind cursors to user, job and snapshot. Indicate the result limit with `truncated`. For expired results or owner failure, explicitly ask the user to rerun the query.
+
+## Query plan
+
+The query editor shows how long the server worked on a query, without the way to the browser. To see which part takes the time, select **Explain** instead of **Run query**. It runs `EXPLAIN ANALYZE` and lists each step with its time, share, rows and details. The slowest step is bold. Data flows from the bottom to the top.
+
+- **Reading a table** is usually the largest part. `selected_by` in its details lists the columns that limit what is read, such as `time` and a tag. Filters on other columns apply only after reading. If a tag of your `WHERE` clause is missing there, the scan reads the rows of all tags. This happens if the tag is inside a function or combined with another column by `OR`.
+- **Rows** of a table read are the rows that left it, before the filter above.
+- Times add up the work of parallel workers. They can exceed the run time.
+- **Explain** runs the query with its row limit and timeout, but returns only the plan. `EXPLAIN` without `ANALYZE` shows the steps without running them.
+
+Every PostgreSQL client can run `EXPLAIN ANALYZE` too. **Text** shows the original output.
 
 ## Changes in the query editor
 

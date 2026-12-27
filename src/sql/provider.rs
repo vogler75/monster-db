@@ -23,7 +23,7 @@ use datafusion::{
     logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
-        metrics::MetricsSet,
+        metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
         projection::ProjectionExec,
         stream::RecordBatchReceiverStream,
         streaming::{PartitionStream, StreamingTableExec},
@@ -33,7 +33,7 @@ use datafusion::{
     common::tree_node::TreeNodeRecursion,
     physical_plan::{PhysicalExpr, StatisticsArgs},
 };
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc, time::Instant};
 
 #[derive(Clone, Debug)]
 struct TimeLimit {
@@ -65,14 +65,6 @@ fn pattern(e: &Expr) -> Option<(&str, regex::Regex)> {
             let expr = regex::escape(pat).replace('%', ".*").replace('_', ".");
             (&*l.expr, expr)
         }
-        Expr::InList(l) if !l.negated && l.list.len() <= 1024 => {
-            let values = l
-                .list
-                .iter()
-                .map(|e| string_literal(e).map(regex::escape))
-                .collect::<Option<Vec<_>>>()?;
-            (&*l.expr, values.join("|"))
-        }
         _ => return None,
     };
     let Expr::Column(c) = column else { return None };
@@ -82,6 +74,33 @@ fn pattern(e: &Expr) -> Option<(&str, regex::Regex)> {
         .build()
         .ok()?;
     Some((&c.name, re))
+}
+
+/// A column that must have one of the listed values. DataFusion turns a short
+/// `IN` list into `c = 'a' OR c = 'b'`.
+fn members(e: &Expr) -> Option<(&str, Vec<&str>)> {
+    match e {
+        Expr::InList(l) if !l.negated => {
+            let Expr::Column(c) = l.expr.as_ref() else {
+                return None;
+            };
+            let values = l.list.iter().map(string_literal).collect::<Option<_>>()?;
+            Some((&c.name, values))
+        }
+        Expr::BinaryExpr(b) if b.op == Operator::Eq => {
+            let Expr::Column(c) = b.left.as_ref() else {
+                return None;
+            };
+            Some((&c.name, vec![string_literal(&b.right)?]))
+        }
+        Expr::BinaryExpr(b) if b.op == Operator::Or => {
+            let (name, mut values) = members(&b.left)?;
+            let (other, more) = members(&b.right)?;
+            values.extend(more);
+            (name == other).then_some((name, values))
+        }
+        _ => None,
+    }
 }
 
 /// Restrictions on a scan that no DataFusion filter expresses.
@@ -287,6 +306,16 @@ impl Source {
                 f.patterns.push((i, re, true));
                 continue;
             }
+            // A single value is an equality, which can also find a whole key.
+            if schema.series
+                && let Some((name, values)) = members(filter)
+                && values.len() > 1
+                && let Ok(i) = schema.idx(name)
+                && schema.columns[i].role == Role::Tag
+            {
+                f.sets.push((i, Arc::new(TagSet::new(values.into_iter()))));
+                continue;
+            }
             if let Expr::IsNotNull(e) = filter
                 && let Expr::Column(c) = e.as_ref()
                 && let Ok(i) = schema.idx(&c.name)
@@ -396,7 +425,7 @@ impl Source {
             && self.time_limit.get().is_none()
             && self.distinct_tags.get().is_none();
         let mut filter = self.filter(filters);
-        filter.sets = sets;
+        filter.sets.extend(sets);
         if let Some((start, end)) = self.discovery {
             filter.start = start;
             filter.end = end;
@@ -411,7 +440,27 @@ impl Source {
         } else {
             Precision::Inexact(rows)
         };
+        let metrics = ExecutionPlanMetricsSet::new();
+        let name = |i: usize| self.table.schema.columns[i].name.as_str();
+        let time = self.table.schema.time();
+        let selected = time
+            .filter(|_| filter.start != i64::MIN || filter.end != i64::MAX)
+            .into_iter()
+            .chain(filter.tags.keys().copied())
+            .chain(filter.sets.iter().map(|s| s.0))
+            .chain(filter.patterns.iter().map(|p| p.0))
+            .map(name)
+            .collect::<Vec<_>>();
+        let selected = match filter.key {
+            Some(_) => self.table.schema.primary.iter().map(|&i| name(i)).collect(),
+            None => selected,
+        };
+        let mut label = format!("table={}", self.table.schema.name);
+        if !selected.is_empty() {
+            label += &format!(", selected_by=[{}]", selected.join(", "));
+        }
         let part = ReadPartition {
+            metrics: metrics.clone(),
             table: self.table.clone(),
             cols,
             schema: schema.clone(),
@@ -428,7 +477,9 @@ impl Source {
             false,
             if filters.is_empty() { limit } else { None },
         )?;
-        Ok(Arc::new(CountedScan::new(scan, rows)))
+        Ok(Arc::new(
+            CountedScan::new(scan, rows).measured(label, metrics),
+        ))
     }
 }
 
@@ -439,15 +490,41 @@ impl Source {
 pub(crate) struct CountedScan {
     scan: StreamingTableExec,
     rows: Precision<usize>,
+    /// The table and the columns that select what to read, for EXPLAIN.
+    label: String,
+    metrics: ExecutionPlanMetricsSet,
 }
 impl CountedScan {
     pub(crate) fn new(scan: StreamingTableExec, rows: Precision<usize>) -> Self {
-        Self { scan, rows }
+        Self {
+            scan,
+            rows,
+            label: String::new(),
+            metrics: Default::default(),
+        }
+    }
+    /// Shows in EXPLAIN what the partitions of the scan record.
+    pub(crate) fn measured(self, label: String, metrics: ExecutionPlanMetricsSet) -> Self {
+        Self {
+            label,
+            metrics,
+            ..self
+        }
+    }
+    /// Shows the measurements of the scan below.
+    pub(super) fn over(self, source: &dyn ExecutionPlan) -> Self {
+        match source.downcast_ref::<Self>() {
+            Some(s) => self.measured(s.label.clone(), s.metrics.clone()),
+            None => self,
+        }
     }
     /// The same rows from a rewritten scan.
     fn rewrap(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         match plan.downcast_ref::<StreamingTableExec>() {
-            Some(scan) => Arc::new(Self::new(scan.clone(), self.rows)),
+            Some(scan) => Arc::new(
+                Self::new(scan.clone(), self.rows)
+                    .measured(self.label.clone(), self.metrics.clone()),
+            ),
             None => plan,
         }
     }
@@ -458,11 +535,16 @@ impl DisplayAs for CountedScan {
         self.scan.fmt_as(t, f)?;
         match t {
             DisplayFormatType::TreeRender => Ok(()),
-            _ => match self.rows {
-                Precision::Exact(n) => write!(f, ", rows={n}"),
-                Precision::Inexact(n) => write!(f, ", rows~{n}"),
-                Precision::Absent => Ok(()),
-            },
+            _ => {
+                if !self.label.is_empty() {
+                    write!(f, ", {}", self.label)?;
+                }
+                match self.rows {
+                    Precision::Exact(n) => write!(f, ", rows={n}"),
+                    Precision::Inexact(n) => write!(f, ", rows~{n}"),
+                    Precision::Absent => Ok(()),
+                }
+            }
         }
     }
 }
@@ -508,7 +590,7 @@ impl ExecutionPlan for CountedScan {
             .map(|p| self.rewrap(p)))
     }
     fn metrics(&self) -> Option<MetricsSet> {
-        self.scan.metrics()
+        Some(self.metrics.clone_inner())
     }
     fn statistics_from_inputs(
         &self,
@@ -543,6 +625,7 @@ impl ExecutionPlan for CountedScan {
 
 #[derive(Clone, Debug)]
 struct ReadPartition {
+    metrics: ExecutionPlanMetricsSet,
     distinct_tags: bool,
     time_limit: Option<TimeLimit>,
     table: Table,
@@ -559,6 +642,7 @@ impl PartitionStream for ReadPartition {
         let mut stream = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
         let tx = stream.tx();
         let Self {
+            metrics,
             table,
             cols,
             schema,
@@ -566,7 +650,18 @@ impl PartitionStream for ReadPartition {
             time_limit,
             distinct_tags,
         } = self.clone();
+        // The reader also waits for the steps above it, which is not its time.
+        let time = MetricBuilder::new(&metrics).subset_time("read_time", 0);
+        let count = MetricBuilder::new(&metrics).output_rows(0);
         stream.spawn_blocking(move || {
+            let begun = Cell::new(Instant::now());
+            let send = |batch: RecordBatch| {
+                time.add_elapsed(begun.get());
+                count.add(batch.num_rows());
+                let open = tx.blocking_send(Ok(batch)).is_ok();
+                begun.set(Instant::now());
+                open
+            };
             if let Some(hint) = time_limit {
                 filter.tags.extend(hint.tags);
                 table
@@ -575,9 +670,7 @@ impl PartitionStream for ReadPartition {
             }
             if !distinct_tags {
                 table
-                    .bulk_batches(&filter, &cols, |batch| {
-                        Ok(tx.blocking_send(Ok(batch)).is_ok())
-                    })
+                    .bulk_batches(&filter, &cols, |batch| Ok(send(batch)))
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
             }
             let emit = |rows: Vec<crate::value::Row>| {
@@ -597,14 +690,15 @@ impl PartitionStream for ReadPartition {
                 let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
                 let batch = RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
                     .map_err(Error::internal)?;
-                Ok(tx.blocking_send(Ok(batch)).is_ok())
+                Ok(send(batch))
             };
-            if distinct_tags {
+            let done = if distinct_tags {
                 table.visit_tags(&filter, &cols, emit)
             } else {
                 table.visit_regular(&filter, &cols, emit)
-            }
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+            };
+            time.add_elapsed(begun.get());
+            done.map_err(|e| DataFusionError::External(Box::new(e)))
         });
         stream.build()
     }

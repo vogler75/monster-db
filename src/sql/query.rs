@@ -18,7 +18,7 @@ use datafusion::{
     catalog::{TableProvider, view::ViewTable},
     common::{DataFusionError, TableReference},
     execution::{context::SQLOptions, runtime_env::RuntimeEnvBuilder},
-    logical_expr::{Expr, LogicalPlan},
+    logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, logical_plan::Analyze},
     prelude::{SessionConfig, SessionContext},
     sql::parser::Statement as DFStatement,
 };
@@ -375,8 +375,34 @@ async fn execute_as(
     }
     let kinds = fields.iter().map(|f| f.kind).collect::<Vec<_>>();
     let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
-    let limited = Source::plan_time_limit(&plan).is_some();
-    Source::plan_distinct(&plan);
+    // EXPLAIN shows how the query itself runs, with the same shortcuts.
+    let query = match &plan {
+        LogicalPlan::Explain(e) => &*e.plan,
+        LogicalPlan::Analyze(a) => &*a.input,
+        _ => &plan,
+    };
+    let limited = Source::plan_time_limit(query).is_some();
+    Source::plan_distinct(query);
+    if let LogicalPlan::Analyze(a) = &plan {
+        let analyze = |input| {
+            LogicalPlan::Analyze(Analyze {
+                input: Arc::new(input),
+                ..a.clone()
+            })
+        };
+        if !limited && let Some(mut newest) = Newest::find(&ctx, query) {
+            while let Some(window) = newest.window().await? {
+                if count(&ctx, window.clone(), newest.rows).await? >= newest.rows {
+                    return run(&ctx, analyze(window), fields, &kinds, limit, true).await;
+                }
+            }
+        }
+        let input = LogicalPlanBuilder::from(query.clone())
+            .limit(0, Some(limit.saturating_add(1)))
+            .and_then(|b| b.build())
+            .map_err(df_error)?;
+        return run(&ctx, analyze(input), fields, &kinds, limit, true).await;
+    }
     if !limited
         && !explain
         && let Some(mut newest) = Newest::find(&ctx, &plan)
@@ -389,6 +415,18 @@ async fn execute_as(
         }
     }
     run(&ctx, plan, fields, &kinds, limit, explain).await
+}
+/// Rows of a plan, or at least `enough` of them.
+async fn count(ctx: &SessionContext, plan: LogicalPlan, enough: usize) -> Result<usize> {
+    let df = ctx.execute_logical_plan(plan).await.map_err(df_error)?;
+    let mut stream = df.execute_stream().await.map_err(df_error)?;
+    let mut rows = 0;
+    while rows < enough
+        && let Some(batch) = stream.try_next().await.map_err(df_error)?
+    {
+        rows += batch.num_rows();
+    }
+    Ok(rows)
 }
 async fn run(
     ctx: &SessionContext,
@@ -630,6 +668,91 @@ mod tests {
                 let out = select(db, &sql, 10_000).await.unwrap();
                 assert_eq!(out.rows.len(), *rows, "{sql}");
             }
+        }
+    }
+
+    /// EXPLAIN ANALYZE shows what a scan read. A few values of a tag, also
+    /// below a view and a join, must not read the rows of all others.
+    #[tokio::test]
+    async fn explain_analyze_shows_what_a_scan_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let mut points = String::new();
+        for i in 0..4000 {
+            points += &format!("events,measurement=t{} value={i} {i}\n", i % 8);
+        }
+        points += "tags,name=t1 alias=\"a\" 0\ntags,name=t2 alias=\"b\" 0\n";
+        let cmd = ingest::prepare(&state, "lab", &points, "s", 0).unwrap();
+        state.apply(&cmd, 1).unwrap();
+        let (snapshot, _) = state.checkpoint(dir.path(), true).unwrap();
+        let join = "SELECT count(*) FROM events e JOIN tags t ON e.measurement=t.name";
+        let two = "measurement IN ('t1', 't2')";
+        for s in [&state, &snapshot] {
+            let db = s.database("lab").unwrap();
+            for (sql, selected, read) in [
+                (
+                    format!("SELECT count(*) FROM events WHERE {two}"),
+                    "measurement",
+                    1000,
+                ),
+                (format!("{join} WHERE {two}"), "measurement", 1000),
+                (
+                    format!(
+                        "SELECT count(*) FROM events WHERE {two} AND time < '1970-01-01T00:01:20Z'"
+                    ),
+                    "time, measurement",
+                    20,
+                ),
+            ] {
+                let out = select(db, &sql, 10).await.unwrap();
+                assert_eq!(out.rows[0], [Value::Int(read)], "{sql}");
+                let out = select(db, &format!("EXPLAIN ANALYZE {sql}"), 10)
+                    .await
+                    .unwrap();
+                let Value::Text(plan) = &out.rows[0][1] else {
+                    panic!("no plan");
+                };
+                let scan = plan.lines().find(|l| l.contains("table=events")).unwrap();
+                assert!(
+                    scan.contains(&format!("selected_by=[{selected}]")),
+                    "{plan}"
+                );
+                let rows = if read == 1000 {
+                    "output_rows=1.00 K".into()
+                } else {
+                    format!("output_rows={read}")
+                };
+                assert!(
+                    scan.contains(&rows) && scan.contains("read_time="),
+                    "{plan}"
+                );
+            }
+            // The shortcut for the newest rows and the row limit apply, too.
+            for (sql, limit) in [
+                (
+                    "SELECT e.time, t.alias FROM events e LEFT JOIN tags t ON e.measurement=t.name ORDER BY e.time DESC LIMIT 2",
+                    10,
+                ),
+                ("SELECT * FROM events ORDER BY time DESC LIMIT 2", 10),
+            ] {
+                let out = select(db, &format!("EXPLAIN ANALYZE {sql}"), limit)
+                    .await
+                    .unwrap();
+                let Value::Text(plan) = &out.rows[0][1] else {
+                    panic!("no plan");
+                };
+                let scan = plan.lines().find(|l| l.contains("table=events")).unwrap();
+                assert!(!scan.contains("output_rows=4.00 K"), "{plan}");
+            }
+            // The tags are combined with OR only on the same column.
+            let out = select(
+                db,
+                "SELECT count(*) FROM events WHERE measurement='t1' OR value=2",
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.rows[0], [Value::Int(501)]);
         }
     }
 

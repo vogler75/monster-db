@@ -18,6 +18,7 @@ import {
   empty,
   words,
   number,
+  duration,
   types,
   api,
   can,
@@ -32,6 +33,7 @@ import {
   wait,
 } from "./core.js"
 import { lineChart } from "./charts.js"
+import { planText, planView } from "./plan.js"
 
 const numeric = new Set(["INT32", "INT64", "UINT64", "FLOAT32", "FLOAT64", "DECIMAL"])
 const languages = { SQL: "SQL", INFLUXQL: "InfluxQL", PROMQL: "PromQL" }
@@ -219,18 +221,34 @@ function chartControl(page) {
   )
 }
 
+// Time on the server, without the way to the browser.
+const elapsed = (job) =>
+  job.startedAt && job.finishedAt ? Date.parse(job.finishedAt) - Date.parse(job.startedAt) : null
+const took = (ms) => ms != null && pill(ms < 1 ? "< 1 ms" : duration(ms), "blue")
+
 function showPage(target, job, page, trail, load) {
+  const plan = planText(page)
   const body = div("page-data")
   const mode = target.dataset.mode || "table"
   const grid = button("Table", () => show("table"), "table", "segment")
   const graph = button("Chart", () => show("chart"), "chart", "segment")
+  const steps = button("Plan", () => showPlan(true), "network", "segment")
+  const text = button("Text", () => showPlan(false), "code", "segment")
+  function showPlan(readable) {
+    steps.setAttribute("aria-pressed", String(readable))
+    text.setAttribute("aria-pressed", String(!readable))
+    body.replaceChildren(
+      ...(readable ? planView(plan) : [el("pre", { class: "plan-text", tabindex: 0 }, plan)])
+    )
+  }
   function show(next) {
     target.dataset.mode = next
     grid.setAttribute("aria-pressed", String(next === "table"))
     graph.setAttribute("aria-pressed", String(next === "chart"))
     body.replaceChildren(...(next === "table" ? cells(page).filter(Boolean) : [chartControl(page)]))
   }
-  show(mode)
+  if (plan) showPlan(true)
+  else show(mode)
   const prev = button(
     "Previous",
     (e) => wait(e.currentTarget, () => load(trail.slice(0, -1))),
@@ -259,11 +277,12 @@ function showPage(target, job, page, trail, load) {
       "results-tools",
       div(
         "actions",
-        el("h2", null, "Results"),
-        pill(number(job.rowsProduced) + " rows", "green"),
+        el("h2", null, plan ? "Query plan" : "Results"),
+        !plan && pill(number(job.rowsProduced) + " rows", "green"),
+        took(elapsed(job)),
         job.truncated && pill("Result limit reached", "amber")
       ),
-      div("actions", div("segments", grid, graph), save)
+      div("actions", div("segments", plan ? [steps, text] : [grid, graph]), save)
     ),
     body,
     div(
@@ -349,9 +368,10 @@ async function activeQueries() {
   ])
 }
 
+const uncommented = (statement) => statement.replace(/--.*|\/\*[\s\S]*?\*\//g, " ").trim()
 // Comments do not count. This only selects the wording, the server parses the statement.
 function impact(statement) {
-  const sql = statement.replace(/--.*|\/\*[\s\S]*?\*\//g, " ").trim()
+  const sql = uncommented(statement)
   const verb = sql.match(/^\w+/)?.[0].toUpperCase()
   if (verb === "DROP")
     return { danger: true, text: "This deletes the object and its data. This cannot be undone." }
@@ -451,7 +471,10 @@ export async function editor(root, reload) {
     required: true,
     "aria-label": "Timeout in milliseconds",
   })
-  const runButton = button("Run query", run, "start", "primary", { title: "Ctrl + Enter" })
+  const runButton = button("Run query", () => run(), "start", "primary", { title: "Ctrl + Enter" })
+  const explainButton = button("Explain", () => run(true), "network", "", {
+    title: "Run the query and show the time of each step",
+  })
   const cancel = button(
     "Cancel query",
     async () => {
@@ -471,7 +494,7 @@ export async function editor(root, reload) {
   const footer = div(
     "editor-tools footer",
     div("actions", add, at, el("label", null, "Rows ", rows), el("label", null, "Timeout (ms) ", timeout)),
-    div("actions", span("hint", "Ctrl ↵"), cancel, runButton)
+    div("actions", span("hint", "Ctrl ↵"), cancel, explainButton, runButton)
   )
   const editorCard = div("card editor-card", bar, text, params.list, footer)
   root.replaceChildren(
@@ -494,15 +517,18 @@ export async function editor(root, reload) {
   function showOptions() {
     params.list.hidden = add.hidden = mode !== "SQL"
     at.hidden = mode !== "PROMQL"
+    explainButton.hidden = mode !== "SQL" || running
   }
   showOptions()
+  let explained = false
   function failed(e) {
     results.replaceChildren(
       div(
         "query-failure",
         icon("alert", 21),
         div("", el("strong", null, e.code || "Query failed"), note(e.message)),
-        button("Run again", run, "undo")
+        job && took(elapsed(job)),
+        button("Run again", () => run(explained), "undo")
       )
     )
   }
@@ -517,12 +543,14 @@ export async function editor(root, reload) {
         danger,
         submit: async () => {
           const body = { databaseId, statement, parameters, timeoutMs }
+          const begun = performance.now()
           const receipt = await change("RunStatement", body, { reload: false })
+          const ms = performance.now() - begun
           const tag = receipt.commandTag
           results.replaceChildren(
             div(
               "results-tools",
-              div("actions", el("h2", null, "Change applied"), tag && pill(tag, "green")),
+              div("actions", el("h2", null, "Change applied"), tag && pill(tag, "green"), took(ms)),
               receipt.commitIndex && span("muted", "Commit " + receipt.commitIndex)
             )
           )
@@ -536,18 +564,20 @@ export async function editor(root, reload) {
       }
     )
   }
-  async function run() {
+  async function run(explain = false) {
     if (running) return
     if (!text.value.trim()) {
       text.focus()
       return
     }
     if (!rows.reportValidity() || !timeout.reportValidity()) return
+    explained = explain
+    const measure = explain && !/^explain\b/i.test(uncommented(text.value))
     const spec = {
       requestId: requestId(),
       databaseId: db.id,
       language: mode,
-      statement: text.value,
+      statement: (measure ? "EXPLAIN ANALYZE " : "") + text.value,
       maxRows: Number(rows.value),
       timeoutMs: Number(timeout.value),
     }
@@ -557,18 +587,33 @@ export async function editor(root, reload) {
     running = true
     job = null
     runButton.disabled = lang.disabled = picker.disabled = true
+    showOptions()
     results.replaceChildren(empty("Starting query…"))
     try {
       job = (await api("Execute", { input: spec })).startQuery
       runButton.hidden = true
       cancel.hidden = false
-      results.replaceChildren(empty("Running on node " + job.ownerNodeId + " · Snapshot " + job.readIndex))
+      const begun = performance.now()
+      const progress = note()
+      const tick = () => {
+        progress.textContent =
+          "Running on node " +
+          job.ownerNodeId +
+          " · Snapshot " +
+          job.readIndex +
+          " · " +
+          Math.floor((performance.now() - begun) / 1000) +
+          " s"
+      }
+      tick()
+      results.replaceChildren(div("empty", progress))
       let delay = 50
       while (["RUNNING", "QUEUED"].includes(job.state)) {
         await pause(delay)
         if (!root.isConnected) return
         delay = Math.min(750, delay * 1.6)
         job = (await api("Poll", { id: job.id })).queryJob
+        if (job) tick()
         if (!job) throw Error("Query no longer available. Run it again.")
       }
       if (job.state === "CANCELLED") {
@@ -602,6 +647,7 @@ export async function editor(root, reload) {
       running = false
       runButton.disabled = runButton.hidden = lang.disabled = picker.disabled = false
       cancel.hidden = true
+      showOptions()
     }
   }
 }

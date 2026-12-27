@@ -156,6 +156,11 @@ export function bytes(v) {
   }
   return number(n) + " " + ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"][i]
 }
+export function duration(ms) {
+  if (ms < 1000) return number(ms) + " ms"
+  if (ms < 60000) return number(ms / 1000) + " s"
+  return Math.floor(ms / 60000) + " min " + Math.floor((ms % 60000) / 1000) + " s"
+}
 export const time = (ts) => (ts == null ? "—" : new Date(ts).toISOString().slice(11, 19))
 export const words = (s) =>
   s ? s[0].toUpperCase() + s.slice(1).toLowerCase().replaceAll("_", " ") : "Unknown"

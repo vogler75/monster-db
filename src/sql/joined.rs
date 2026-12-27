@@ -583,6 +583,7 @@ impl TableProvider for Joined {
                 ),
             })
             .collect();
+        let below = source.clone();
         // An inner join or a lookup filter can only remove rows.
         let rows = usize::try_from(self.source.table().rows).unwrap_or(usize::MAX);
         let join = Join {
@@ -603,7 +604,9 @@ impl TableProvider for Joined {
             false,
             limit.filter(|_| filters.is_empty()),
         )?;
-        Ok(Arc::new(CountedScan::new(scan, Precision::Inexact(rows))))
+        Ok(Arc::new(
+            CountedScan::new(scan, Precision::Inexact(rows)).over(&*below),
+        ))
     }
 }
 

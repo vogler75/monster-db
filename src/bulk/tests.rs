@@ -401,6 +401,18 @@ async fn joined_measurement_reads_sealed_files() {
     let key = sensors.schema.key(&row).unwrap();
     sensors.put(&key, Some(Arc::new(row)), 1000);
     let db = state.database("lab").unwrap();
+    // The scan reads only the listed tags. A computed tag hides them from it.
+    for list in ["'A','B'", "'B','missing'", "'A','B','C','D','E'"] {
+        let ask = async |tag: &str| {
+            let sql = format!(
+                "SELECT count(*), sum(value) FROM readings WHERE {tag} IN ({list}) AND time > '1970-01-01T00:00:00.000000002Z'"
+            );
+            select(db, &sql, 10).await.unwrap().rows
+        };
+        let rows = ask("tag").await;
+        assert_eq!(rows, ask("concat(tag, '')").await, "{list}");
+        assert_ne!(rows[0][0], V::Int(0), "{list}");
+    }
     let join = "(SELECT r.*, s.site FROM readings r LEFT JOIN sensors s ON s.name=r.tag) q";
     for (columns, rest) in [
         ("count(*)", ""),

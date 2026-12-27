@@ -15,6 +15,7 @@ import {
   dialog,
   empty,
   number,
+  duration,
   words,
   api,
   can,
@@ -30,11 +31,6 @@ const sources = { POSTGRES: "PostgreSQL", HTTP: "InfluxDB or Prometheus endpoint
 const view = { node: null, order: "NEWEST", language: "", state: "", search: "" }
 let load = null
 
-function duration(ms) {
-  if (ms < 1000) return number(ms) + " ms"
-  if (ms < 60000) return number(ms / 1000) + " s"
-  return Math.floor(ms / 60000) + " min " + Math.floor((ms % 60000) / 1000) + " s"
-}
 const stamp = (value) => value.slice(0, 10) + " " + value.slice(11, 23)
 
 function details(s) {

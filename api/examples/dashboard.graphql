@@ -213,7 +213,7 @@ mutation Cancel($id: ID!) {
 }
 
 fragment JobStatus on QueryJob {
-  id requestId state ownerNodeId language readIndex rowsProduced truncated expiresAt
+  id requestId state ownerNodeId language readIndex rowsProduced truncated startedAt finishedAt expiresAt
   issue { code message }
 }
 
