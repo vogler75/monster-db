@@ -147,6 +147,7 @@ pub fn create(state: &State, db: &str, mut schema: Schema) -> Result<Command> {
     if state.dual.is_some() && schema.series {
         schema.conflicts.get_or_insert(Conflicts::Latest);
     }
+    d.check_no_sql_view(&schema.name)?;
     if d.tables.contains_key(&schema.name) {
         return Err(Error::new(
             "42P07",
@@ -322,6 +323,55 @@ pub async fn create_influx(
         }
     }
 }
+pub async fn create_sql_view(state: &State, db: &str, input: &syntax::NewView) -> Result<Command> {
+    let d = state.database(db)?;
+    let old = d.sql_views.get(&input.name);
+    if old.is_some() && !input.replace {
+        d.check_no_sql_view(&input.name)?;
+    }
+    let mut view = super::views::define(d, input).await?;
+    if let Some(old) = old {
+        d.check_replacement(old, &view)?;
+        view.id = old.id.clone();
+        view.revision = old.revision + 1;
+    }
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::CreateSqlView {
+            view,
+            expected: old.map(|o| o.revision),
+        },
+    ))
+}
+fn drop_sql_view(state: &State, db: &str, name: &str) -> Result<Command> {
+    let d = state.database(db)?;
+    let Some(v) = d.sql_views.get(name) else {
+        return Err(if d.tables.contains_key(name) {
+            Error::new("42809", format!("{name} is not a view, use DROP TABLE"))
+        } else if d.views.contains_key(name) {
+            Error::new(
+                "42809",
+                format!("{name} is a measurement, use DROP MEASUREMENT"),
+            )
+        } else {
+            Error::missing(name)
+        });
+    };
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::DropSqlView {
+            name: v.name.clone(),
+            id: v.id.clone(),
+            revision: v.revision,
+        },
+    ))
+}
+/// The error with which IF EXISTS does nothing.
+fn missing<T>(found: &Result<T>) -> bool {
+    found.as_ref().is_err_and(|e| e.code == "42P01")
+}
 pub fn drop_influx(state: &State, db: &str, name: &str) -> Result<Command> {
     let d = state.database(db)?;
     let n = d.influx.get(name).ok_or_else(|| Error::missing(name))?;
@@ -447,6 +497,14 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
         }
         Sql::DropView(name) => ("DROP VIEW", drop_view(state, db, name)?),
         Sql::CreateInflux(..) => return Err(Error::internal("expected create_influx")),
+        Sql::CreateSqlView(_) => return Err(Error::internal("expected create_sql_view")),
+        Sql::DropSqlView { name, if_exists } => {
+            let cmd = drop_sql_view(state, db, name);
+            if *if_exists && missing(&cmd) {
+                return Ok((Output::command("DROP VIEW"), None));
+            }
+            ("DROP VIEW", cmd?)
+        }
         Sql::AddTag(table, tag) => ("ALTER TABLE", add_tag(state, db, table, tag)?),
         Sql::DropInflux(name) => ("DROP INFLUX DATABASE", drop_influx(state, db, name)?),
         Sql::Series(create_def, series) => (
@@ -518,7 +576,7 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
                 ..
             } if names.len() == 1 => {
                 let name = syntax::name(&names[0])?;
-                if *if_exists && state.table(db, &name).is_err() {
+                if *if_exists && missing(&state.table(db, &name)) {
                     return Ok((Output::command("DROP TABLE"), None));
                 }
                 ("DROP TABLE", drop_table(state, db, &name)?)

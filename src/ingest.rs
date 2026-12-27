@@ -278,6 +278,7 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
         }
         if database.views.get(name).is_some_and(|v| v.read_only)
             || original.is_some_and(|t| !t.schema.series)
+            || database.sql_views.contains_key(name)
         {
             return Err(Error::new(
                 "25006",

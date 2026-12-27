@@ -5,6 +5,7 @@ use crate::{
     error::{Error, Result},
     influx::names::{InfluxName, Target, check_layout},
     schema::{Key, Schema, View, validate_name},
+    sql::views::SqlView,
     storage::{Block, Segment, hex},
     table::{Table, TableImage},
     value::{self, Row, Value},
@@ -28,6 +29,7 @@ pub struct Database {
     pub tables: BTreeMap<String, Table>,
     pub views: BTreeMap<String, View>,
     pub influx: BTreeMap<String, InfluxName>,
+    pub sql_views: BTreeMap<String, SqlView>,
 }
 impl Database {
     pub(crate) fn segments<'a>(
@@ -49,13 +51,20 @@ impl Database {
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
             influx: BTreeMap::new(),
+            sql_views: BTreeMap::new(),
         }
     }
     pub fn id(&self) -> String {
         format!("db-{}", self.name)
     }
     pub fn table(&self, name: &str) -> Result<&Table> {
-        self.tables.get(name).ok_or_else(|| Error::missing(name))
+        self.tables.get(name).ok_or_else(|| {
+            if self.sql_views.contains_key(name) {
+                Error::new("42809", format!("{name} is a read-only view, not a table"))
+            } else {
+                Error::missing(name)
+            }
+        })
     }
     pub fn view(&self, name: &str) -> Result<(&View, &Table)> {
         let v = self.views.get(name).ok_or_else(|| Error::missing(name))?;
@@ -73,6 +82,7 @@ impl Database {
         if self.views.contains_key(&v.name) {
             return Err(Error::new("42P07", "measurement already exists"));
         }
+        self.check_no_sql_view(&v.name)?;
         if v.join.is_some() && self.tables.contains_key(&v.name) {
             return Err(Error::new("42P07", "a table with this name already exists"));
         }
@@ -194,6 +204,16 @@ pub enum Change {
     Observe(crate::active::Observations),
     Resolve(Box<crate::active::Resolution>),
     Journal(Box<crate::active::Action>),
+    /// Create a view, or replace the given revision of it.
+    CreateSqlView {
+        view: SqlView,
+        expected: Option<u64>,
+    },
+    DropSqlView {
+        name: String,
+        id: String,
+        revision: u64,
+    },
 }
 impl Change {
     pub fn write(schema: &Schema, rows: Vec<Mutation>) -> Self {
@@ -282,6 +302,8 @@ pub struct DatabaseImage {
     pub views: BTreeMap<String, View>,
     #[serde(default)]
     pub influx: BTreeMap<String, InfluxName>,
+    #[serde(default)]
+    pub sql_views: BTreeMap<String, SqlView>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
@@ -347,6 +369,7 @@ impl Image {
             }
             d.views = db.views.clone();
             d.influx = db.influx.clone();
+            d.sql_views = db.sql_views.clone();
             d.revision = db.revision;
             d.tables = pool.install(|| {
                 db.tables
@@ -603,6 +626,7 @@ impl State {
                         {
                             return Err(Error::new("42P07", "measurement already exists"));
                         }
+                        db.check_no_sql_view(&s.name)?;
                         db.tables.insert(s.name.clone(), Table::new(s.clone()));
                     }
                     if s.series {
@@ -658,6 +682,36 @@ impl State {
                         db.check_unused(name)?;
                     }
                     db.views.remove(name);
+                    applied.resource = Some(id.clone());
+                }
+                Change::CreateSqlView { view, expected } => {
+                    let old = db.sql_views.get(&view.name);
+                    if old.is_some() && expected.is_none() {
+                        db.check_no_sql_view(&view.name)?;
+                    }
+                    if old.map(|o| o.revision) != *expected
+                        || old.is_some_and(|o| o.id != view.id || o.revision + 1 != view.revision)
+                    {
+                        return Err(Error::conflict());
+                    }
+                    if let Some(old) = old {
+                        db.check_replacement(old, view)?;
+                    }
+                    db.check_sql_view(view)?;
+                    db.sql_views.insert(view.name.clone(), view.clone());
+                    applied.resource = Some(view.id.clone());
+                    applied.revision = Some(view.revision);
+                }
+                Change::DropSqlView { name, id, revision } => {
+                    if db
+                        .sql_views
+                        .get(name)
+                        .is_none_or(|v| v.id != *id || v.revision != *revision)
+                    {
+                        return Err(Error::conflict());
+                    }
+                    db.check_unused(name)?;
+                    db.sql_views.remove(name);
                     applied.resource = Some(id.clone());
                 }
                 Change::Write {
@@ -760,6 +814,7 @@ impl State {
                     revision: db.revision,
                     views: db.views.clone(),
                     influx: db.influx.clone(),
+                    sql_views: db.sql_views.clone(),
                     tables: db.tables.values().map(Table::image).collect(),
                 })
                 .collect(),
@@ -792,7 +847,7 @@ impl State {
         self.receipts.hash_into(&mut hash)?;
         for db in self.databases.values() {
             hash.update(
-                rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx))
+                rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx, &db.sql_views))
                     .map_err(Error::internal)?,
             );
             for t in db.tables.values() {

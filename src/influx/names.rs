@@ -145,7 +145,7 @@ impl Database {
                 "2BP01",
                 format!("remove the Influx database {} first", n.name),
             )),
-            None => Ok(()),
+            None => self.check_sql_view_unused(relation),
         }
     }
 }

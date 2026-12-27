@@ -7,12 +7,14 @@ use crate::{
 };
 use sqlparser::{
     ast::{
-        self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, Statement,
+        self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectType,
+        SetExpr, SetOperator, SetQuantifier, Statement, VisitMut, VisitorMut,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
+use std::ops::ControlFlow;
 
 #[derive(Debug, Clone)]
 pub struct Series {
@@ -59,6 +61,19 @@ pub enum Sql {
     DropInflux(String),
     /// Table and name of a new optional tag.
     AddTag(String, String),
+    CreateSqlView(NewView),
+    DropSqlView {
+        name: String,
+        if_exists: bool,
+    },
+}
+/// CREATE VIEW. Column names can replace the first names of the query.
+#[derive(Debug, Clone)]
+pub struct NewView {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub sql: String,
+    pub replace: bool,
 }
 /// What an Influx database name should point to.
 #[derive(Debug, Clone)]
@@ -318,7 +333,61 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             return Ok(Sql::DropView(name));
         }
     }
-    Ok(Sql::Standard(Box::new(standard(tokens)?)))
+    match standard(tokens)? {
+        Statement::CreateView(v) => new_view(v),
+        Statement::Drop {
+            object_type: ObjectType::View,
+            if_exists,
+            names,
+            cascade,
+            ..
+        } => {
+            if cascade {
+                return Err(Error::unsupported(
+                    "DROP VIEW CASCADE, drop the dependent views first",
+                ));
+            }
+            let [view] = names.as_slice() else {
+                return Err(Error::unsupported("drop one view at a time"));
+            };
+            Ok(Sql::DropSqlView {
+                name: name(view)?,
+                if_exists,
+            })
+        }
+        s => Ok(Sql::Standard(Box::new(s))),
+    }
+}
+fn new_view(v: ast::CreateView) -> Result<Sql> {
+    if v.materialized || v.temporary {
+        return Err(Error::unsupported(
+            "materialized and temporary views are not supported",
+        ));
+    }
+    if v.or_alter
+        || v.secure
+        || v.if_not_exists
+        || v.with_no_schema_binding
+        || v.copy_grants
+        || v.to.is_some()
+        || v.params.is_some()
+        || v.comment.is_some()
+        || !v.cluster_by.is_empty()
+        || !matches!(v.options, ast::CreateTableOptions::None)
+        || v.columns
+            .iter()
+            .any(|c| c.data_type.is_some() || c.options.is_some())
+    {
+        return Err(Error::unsupported(
+            "expected CREATE [OR REPLACE] VIEW name [(columns)] AS SELECT",
+        ));
+    }
+    Ok(Sql::CreateSqlView(NewView {
+        name: name(&v.name)?,
+        columns: v.columns.iter().map(|c| ident(&c.name)).collect(),
+        sql: v.query.to_string(),
+        replace: v.or_replace,
+    }))
 }
 fn standard(tokens: &[Token]) -> Result<Statement> {
     let mut tokens = tokens.to_vec();
@@ -406,7 +475,86 @@ fn standard(tokens: &[Token]) -> Result<Statement> {
     if parsed.len() != 1 {
         return Err(Error::syntax("expected one SQL statement"));
     }
-    Ok(parsed.remove(0))
+    let mut statement = parsed.remove(0);
+    match statement.visit(&mut Balance) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(statement),
+    }
+}
+/// The parser nests each further operand of a UNION one level deeper, and every
+/// later step recurses. Balance long chains of UNION ALL, which keeps the order
+/// of the branches and the text of the query.
+struct Balance;
+/// Set operations of one query that may nest.
+const MAX_SET_DEPTH: usize = 64;
+impl VisitorMut for Balance {
+    type Break = Error;
+    fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<Error> {
+        fn all(op: &SetOperator, quantifier: &SetQuantifier) -> bool {
+            *op == SetOperator::Union && *quantifier == SetQuantifier::All
+        }
+        // Follow the left side without recursion.
+        let (mut depth, mut others, mut node) = (0, 0, &*query.body);
+        while let SetExpr::SetOperation {
+            left,
+            op,
+            set_quantifier,
+            ..
+        } = node
+        {
+            depth += 1;
+            others += usize::from(!all(op, set_quantifier));
+            node = left;
+        }
+        if depth <= MAX_SET_DEPTH {
+            return ControlFlow::Continue(());
+        }
+        if others != 0 {
+            return ControlFlow::Break(Error::limit(
+                "too many set operations, only UNION ALL can combine this many queries",
+            ));
+        }
+        let mut branches = Vec::with_capacity(depth + 1);
+        let empty = || {
+            Box::new(SetExpr::Values(ast::Values {
+                explicit_row: false,
+                value_keyword: false,
+                rows: vec![],
+            }))
+        };
+        let mut body = std::mem::replace(&mut query.body, empty());
+        loop {
+            match *body {
+                SetExpr::SetOperation { left, right, .. } => {
+                    branches.push(right);
+                    body = left;
+                }
+                first => {
+                    branches.push(Box::new(first));
+                    break;
+                }
+            }
+        }
+        branches.reverse();
+        while branches.len() > 1 {
+            let mut pairs = Vec::with_capacity(branches.len().div_ceil(2));
+            let mut rest = branches.into_iter();
+            while let Some(left) = rest.next() {
+                pairs.push(match rest.next() {
+                    Some(right) => Box::new(SetExpr::SetOperation {
+                        op: SetOperator::Union,
+                        set_quantifier: SetQuantifier::All,
+                        left,
+                        right,
+                    }),
+                    None => left,
+                });
+            }
+            branches = pairs;
+        }
+        query.body = branches.remove(0);
+        ControlFlow::Continue(())
+    }
 }
 pub fn value_kind(f: &str) -> Result<Kind> {
     let t = f
@@ -576,5 +724,19 @@ mod tests {
                 .contains("JSON_VALUE(x; y)")
         );
         assert!(one("select 1; select 2").is_err());
+    }
+    #[test]
+    fn long_unions_keep_their_text() {
+        let branches = (0..3000).map(|i| format!("SELECT {i} AS n"));
+        let sql = branches.collect::<Vec<_>>().join(" UNION ALL ");
+        let text = one(&sql).unwrap().statement().unwrap().to_string();
+        assert_eq!(text, sql);
+        let nested = format!("WITH a AS ({sql}) SELECT * FROM a");
+        assert_eq!(
+            one(&nested).unwrap().statement().unwrap().to_string(),
+            nested
+        );
+        let e = one(&sql.replace(" ALL ", " ")).err().unwrap();
+        assert_eq!(e.code, "54000");
     }
 }

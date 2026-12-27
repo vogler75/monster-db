@@ -8,6 +8,7 @@ use crate::{
     engine::Database,
     error::{Error, Result},
     influx::{names::Stored, shared},
+    schema::Column,
     value::{Field, Kind, Output, Value},
 };
 use datafusion::{
@@ -27,6 +28,8 @@ pub fn df_error(e: DataFusionError) -> Error {
     let msg = e.to_string();
     let code = if msg.contains("No field") || msg.contains("column") && msg.contains("not found") {
         "42703"
+    } else if msg.contains("would be ambiguous") || msg.contains("unique expression names") {
+        "42701"
     } else if msg.contains("table") && msg.contains("not found") {
         "42P01"
     } else if msg.contains("cast") || msg.contains("Cast") || msg.contains("JSON") {
@@ -119,6 +122,113 @@ fn context(db: &Database) -> Result<SessionContext> {
     Ok(ctx)
 }
 
+/// Plan a statement that may only read.
+async fn plan(ctx: &SessionContext, mut statement: Statement) -> Result<LogicalPlan> {
+    let rules = json::Rewriter::run(&mut statement)?;
+    json::register(ctx, &rules);
+    let plan = ctx
+        .state()
+        .statement_to_plan(DFStatement::Statement(Box::new(statement)))
+        .await
+        .map_err(df_error)?;
+    SQLOptions::new()
+        .with_allow_copy(false)
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+        .verify_plan(&plan)
+        .map_err(|_| Error::new("25006", "only read-only query plans are permitted"))?;
+    Ok(plan)
+}
+/// Plan the stored text of a view with the relations of its session.
+pub(super) async fn plan_text(ctx: &SessionContext, sql: &str) -> Result<(LogicalPlan, Statement)> {
+    let parsed = syntax::one(sql)?;
+    let Some(statement @ Statement::Query(_)) = parsed.statement() else {
+        return Err(Error::syntax("expected a SELECT statement"));
+    };
+    Ok((plan(ctx, statement.clone()).await?, statement.clone()))
+}
+/// Types that the text of a query suggests for its result columns.
+pub(super) fn hints(statement: &Statement, db: &Database) -> Vec<Option<Kind>> {
+    let mut hints = vec![];
+    if let Statement::Query(q) = statement
+        && let SetExpr::Select(select) = q.body.as_ref()
+    {
+        for item in &select.projection {
+            let expr = match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => {
+                    hints.clear();
+                    break;
+                }
+            };
+            hints.push(params::hint(expr, db));
+        }
+    }
+    hints
+}
+/// The SQL types of the result columns.
+pub(super) fn kinds(plan: &LogicalPlan, hints: &[Option<Kind>]) -> Vec<Kind> {
+    plan.schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let physical = Kind::from_field(f);
+            hints
+                .get(i)
+                .copied()
+                .flatten()
+                // Prefer the source field resolved by the planner. A name
+                // alone is ambiguous when joining JSON and JSONB columns.
+                .filter(|k| !physical.document() && k.document() && k.arrow() == physical.arrow())
+                .unwrap_or(physical)
+        })
+        .collect()
+}
+/// Give the result of a plan exactly these column names and types.
+pub(super) fn typed(plan: LogicalPlan, columns: &[Column]) -> Result<LogicalPlan> {
+    use datafusion::{
+        arrow::compute::can_cast_types,
+        common::metadata::FieldMetadata,
+        logical_expr::{LogicalPlanBuilder, cast},
+    };
+    if plan.schema().fields().len() != columns.len() {
+        return Err(Error::internal("result columns of a view changed"));
+    }
+    let columns = plan
+        .schema()
+        .iter()
+        .zip(columns)
+        .map(|((table, f), c)| {
+            let x = Expr::Column(datafusion::common::Column::new(table.cloned(), f.name()));
+            let kind = c.kind.arrow();
+            // Keep plain columns, so that filters still reach the storage.
+            let x = if *f.data_type() == kind {
+                x
+            } else if can_cast_types(f.data_type(), &kind) {
+                cast(x, kind)
+            } else {
+                return Err(Error::unsupported(format!(
+                    "column {} has the unsupported type {}, add a CAST",
+                    c.name,
+                    f.data_type()
+                )));
+            };
+            Ok(if c.kind.document() {
+                let field = columnar::arrow_field(c, false);
+                x.alias_with_metadata(&c.name, Some(FieldMetadata::from(&field)))
+            } else {
+                x.alias(&c.name)
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    LogicalPlanBuilder::from(plan)
+        .project(columns)
+        .and_then(LogicalPlanBuilder::build)
+        .map_err(df_error)
+}
+
 /// Plan the text of a stored Influx query against one read view.
 async fn stored_plan(db: &Database, sql: &str) -> Result<(LogicalPlan, Statement)> {
     let parsed = syntax::one(sql)?;
@@ -145,23 +255,10 @@ async fn stored_plan(db: &Database, sql: &str) -> Result<(LogicalPlan, Statement
         return Err(Error::invalid("a stored query cannot have parameters"));
     }
     let original = statement.clone();
-    let mut statement = original.clone();
+    let statement = original.clone();
     let ctx = context(db)?;
-    let rules = json::Rewriter::run(&mut statement)?;
-    json::register(&ctx, &rules);
-    let plan = ctx
-        .state()
-        .statement_to_plan(DFStatement::Statement(Box::new(statement)))
-        .await
-        .map_err(df_error)?;
-    SQLOptions::new()
-        .with_allow_copy(false)
-        .with_allow_ddl(false)
-        .with_allow_dml(false)
-        .with_allow_statements(false)
-        .verify_plan(&plan)
-        .map_err(|_| Error::new("25006", "only read-only query plans are permitted"))?;
-    Ok((plan, original))
+    super::views::register(&ctx, db, &statement).await?;
+    Ok((plan(&ctx, statement).await?, original))
 }
 fn output_columns(plan: &LogicalPlan) -> Vec<(String, Option<Kind>)> {
     use datafusion::arrow::datatypes::DataType as D;
@@ -189,6 +286,7 @@ pub async fn inspect(db: &Database, sql: &str) -> Result<Stored> {
     let _ = sqlparser::ast::visit_relations(&statement, |name| {
         if let Ok(name) = syntax::name(name)
             && (db.tables.contains_key(&name)
+                || db.sql_views.contains_key(&name)
                 || db.views.get(&name).is_some_and(|v| v.join.is_some()))
         {
             relations.insert(name);
@@ -203,29 +301,9 @@ pub async fn inspect(db: &Database, sql: &str) -> Result<Stored> {
 }
 /// The rows of a stored query with exactly the column types of its description.
 pub async fn stored(db: &Database, q: &Stored) -> Result<Arc<dyn TableProvider>> {
-    use datafusion::logical_expr::{LogicalPlanBuilder, cast};
     let (plan, _) = stored_plan(db, &q.sql).await?;
     shared::check(q, output_columns(&plan))?;
-    let columns = plan
-        .schema()
-        .iter()
-        .zip(&q.columns)
-        .map(|((table, f), c)| {
-            let x = Expr::Column(datafusion::common::Column::new(table.cloned(), f.name()));
-            let kind = c.kind.arrow();
-            // Keep plain columns, so that filters still reach the storage.
-            let x = if *f.data_type() == kind {
-                x
-            } else {
-                cast(x, kind)
-            };
-            x.alias(&c.name)
-        })
-        .collect::<Vec<_>>();
-    let plan = LogicalPlanBuilder::from(plan)
-        .project(columns)
-        .and_then(LogicalPlanBuilder::build)
-        .map_err(df_error)?;
+    let plan = typed(plan, &q.columns)?;
     Ok(Arc::new(ViewTable::new(plan, None)))
 }
 
@@ -271,72 +349,38 @@ async fn execute_as(
     describe: bool,
     user: &str,
 ) -> Result<Output> {
-    let mut hints = vec![];
-    if let Statement::Query(q) = &statement
-        && let SetExpr::Select(select) = q.body.as_ref()
-    {
-        for item in &select.projection {
-            let expr = match item {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-                _ => {
-                    hints.clear();
-                    break;
-                }
-            };
-            hints.push(params::hint(expr, db));
-        }
-    }
+    let hints = hints(&statement, db);
     let ctx = context(db)?;
+    super::views::register(&ctx, db, &statement).await?;
     let labels = super::catalog::register(&ctx, db, user, &mut statement)?;
-    let rules = json::Rewriter::run(&mut statement)?;
-    json::register(&ctx, &rules);
-    let plan = ctx
-        .state()
-        .statement_to_plan(DFStatement::Statement(Box::new(statement)))
-        .await
-        .map_err(df_error)?;
-    SQLOptions::new()
-        .with_allow_copy(false)
-        .with_allow_ddl(false)
-        .with_allow_dml(false)
-        .with_allow_statements(false)
-        .verify_plan(&plan)
-        .map_err(|_| Error::new("25006", "only read-only query plans are permitted"))?;
+    let plan = plan(&ctx, statement).await?;
     let fields = plan
         .schema()
         .fields()
         .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let physical = Kind::from_field(f);
-            let kind = hints
-                .get(i)
-                .copied()
-                .flatten()
-                // Prefer the source field resolved by the planner. A name
-                // alone is ambiguous when joining JSON and JSONB columns.
-                .filter(|k| !physical.document() && k.document() && k.arrow() == physical.arrow())
-                .unwrap_or(physical);
-            Field {
-                name: labels.get(f.name()).unwrap_or(f.name()).to_owned(),
-                kind,
-                nullable: f.is_nullable(),
-            }
+        .zip(kinds(&plan, &hints))
+        .map(|(f, kind)| Field {
+            name: labels.get(f.name()).unwrap_or(f.name()).to_owned(),
+            kind,
+            nullable: f.is_nullable(),
         })
         .collect::<Vec<_>>();
     if describe {
         return Ok(Output::select(fields, vec![]));
     }
     let kinds = fields.iter().map(|f| f.kind).collect::<Vec<_>>();
+    let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
     Source::plan_time_limit(&plan);
     Source::plan_distinct(&plan);
     let df = ctx.execute_logical_plan(plan).await.map_err(df_error)?;
-    let mut stream = df
-        .limit(0, Some(limit.saturating_add(1)))
-        .map_err(df_error)?
-        .execute_stream()
-        .await
-        .map_err(df_error)?;
+    // EXPLAIN must stay the root of its plan. Its result is short.
+    let df = if explain {
+        df
+    } else {
+        df.limit(0, Some(limit.saturating_add(1)))
+            .map_err(df_error)?
+    };
+    let mut stream = df.execute_stream().await.map_err(df_error)?;
     let mut rows = vec![];
     let mut bytes = 0;
     while let Some(batch) = stream.try_next().await.map_err(df_error)? {

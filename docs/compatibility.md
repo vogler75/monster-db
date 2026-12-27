@@ -32,6 +32,7 @@ Use a normal driver, set the database and username explicitly, and configure ver
 | Area | Behavior |
 |---|---|
 | Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME`, `TAGS` and [`CONFLICTS`](active-active.md#choose-how-conflicts-are-handled). `CREATE DATABASE` and [`DROP DATABASE`](operations.md#dropping-a-database), adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table, optionally [joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table). DDL requires autocommit. |
+| Views | `CREATE [OR REPLACE] VIEW` and `DROP VIEW [IF EXISTS]` for [read-only queries with a name](#views). |
 | Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505`. |
 | Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets such as `date_bin`. External file and network table functions are disabled. |
 | Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. |
@@ -41,6 +42,31 @@ Use a normal driver, set the database and username explicitly, and configure ver
 | Scope | The current engine has no foreign keys, arbitrary secondary indexes, custom PostgreSQL extensions, procedural language, COPY import/export or cross-database queries. It uses its own control plane for identities and settings. |
 
 SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PRECISION`, `DECIMAL(p,s)`, `TEXT`, `TIMESTAMPTZ`, `JSON` and `JSONB`. Decimal precision is at most 38. Unqualified `NUMERIC` defaults to precision 38 and scale 12. `SMALLINT` uses the 32-bit type and `VARCHAR(n)` uses text storage. The length modifier does not impose a character limit. PostgreSQL binary timestamps are microsecond values while native timestamps and point identity use signed UTC nanoseconds. Do not use a round trip through a microsecond timestamp to identify points closer together than a microsecond.
+
+### Views
+
+A view gives a query a name. It copies no data and always shows the current rows of its sources.
+
+```sql
+CREATE VIEW events AS
+  SELECT time, machine AS tag, 'temperature' AS type, temperature AS value FROM readings
+UNION ALL
+  SELECT time, meter, 'power', CAST(power AS DOUBLE PRECISION) FROM energy;
+
+CREATE OR REPLACE VIEW events_view AS
+SELECT events.time, tags.name AS tag, events.type, events.value, tags.alias
+FROM events JOIN tags ON events.tag = tags.name;
+```
+
+- **Sources.** A view can read tables, measurements joined with a lookup table and other views of its database. System catalogs and parameters are rejected. A view cannot read itself, directly or through other views.
+- **Names.** Views share one namespace with tables and measurements. A list such as `CREATE VIEW v (a, b) AS ...` renames the first columns. Column names must be unique.
+- **Fixed columns.** `SELECT *` keeps the columns that existed at creation. Replace the view to include later ones. A replacement can add columns at the end. To remove, rename or retype a column, drop the view first.
+- **Dependencies.** A table, measurement or view cannot be dropped while a view or [Influx database](architecture.md#influx-database-names) reads it. `CASCADE` is not supported.
+- **Roles.** Creating, replacing and dropping a view needs the same role as for tables. Every reader of the database can query it. In active/active mode these changes need the catalog owner and a connection to the other writer.
+- **Clients.** Views appear in `information_schema` and `pg_catalog` with their definition. The definition is stored as parsed text, so formatting and comments are lost. The database tree of the web console does not list them.
+- **Speed.** Filters reach each source of a view if they compare plain source columns. Always limit the time range of a union over many tables, because every query plans all of its branches. `ORDER BY time DESC LIMIT n` without a time range reads all rows. New tables are not added to a union automatically.
+
+Materialized, temporary and writable views are not supported. More than 64 set operations in one query are accepted only if all of them are `UNION ALL`.
 
 ### Example
 

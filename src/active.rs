@@ -314,7 +314,11 @@ impl Journal {
                 }
                 Change::CreateDatabase | Change::Schema { expected: None, .. }
                     if cmd.changes.len() == 1 => {}
-                Change::CreateInflux(_) | Change::DropInflux { .. } if cmd.changes.len() == 1 => {}
+                Change::CreateInflux(_)
+                | Change::DropInflux { .. }
+                | Change::CreateSqlView { .. }
+                | Change::DropSqlView { .. }
+                    if cmd.changes.len() == 1 => {}
                 // A name and the new table it points to arrive together.
                 Change::Schema { expected: None, .. } | Change::CreateInflux(_)
                     if matches!(
@@ -355,7 +359,7 @@ impl State {
         hash.update(rmp_serde::to_vec(&j.sql.order(&j.heads)).map_err(Error::internal)?);
         for db in self.databases.values() {
             hash.update(
-                rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx))
+                rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx, &db.sql_views))
                     .map_err(Error::internal)?,
             );
             for t in db.tables.values() {

@@ -21,6 +21,13 @@ await testLab(async (source, leader) => {
   await pg.query(
     "CREATE MEASUREMENT plant ON readings JOIN machines ON id = machine TAGS (site) FIELDS (temperature)"
   )
+  await pg.query(
+    `CREATE VIEW signals AS SELECT time, machine AS tag, 'temperature' AS type, temperature AS value FROM readings
+     UNION ALL SELECT time, device, 'counter', CAST(counter AS DOUBLE PRECISION) FROM other`
+  )
+  await pg.query(
+    "CREATE VIEW named_signals AS SELECT s.time, s.tag, m.site, s.value FROM signals s JOIN machines m ON m.id = s.tag"
+  )
   await leader.persist()
   await pg.query("INSERT INTO equipment(id,payload) VALUES ('deleted','{}')")
   await pg.query("DELETE FROM equipment WHERE id='deleted'")
@@ -65,6 +72,16 @@ await testLab(async (source, leader) => {
           assert.deepEqual(rows, [{ id: "m", value: 31.5, n: "9007199254740993" }])
           const joined = await c.query("SELECT site, count(temperature)::int AS n FROM plant GROUP BY site")
           assert.deepEqual(joined.rows, [{ site: "Hall 1", n: 3 }])
+          const viewed = await c.query(
+            "SELECT site, count(value)::int AS n FROM named_signals WHERE time < $1 GROUP BY site",
+            ["2100-01-01T00:00:00Z"]
+          )
+          assert.deepEqual(viewed.rows, [{ site: "Hall 1", n: 3 }])
+          const views = await c.query("SELECT table_name FROM information_schema.views ORDER BY 1")
+          assert.deepEqual(
+            views.rows.map((v) => v.table_name),
+            ["named_signals", "plant", "signals"]
+          )
           await c.end()
           assert.equal(
             (await n.influx((await fixture("rollup.influxql")).trim())).results[0].series[0].values[0][1],

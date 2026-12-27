@@ -541,6 +541,8 @@ impl Replica {
                     | Change::Schema { .. }
                     | Change::CreateInflux(_)
                     | Change::DropInflux { .. }
+                    | Change::CreateSqlView { .. }
+                    | Change::DropSqlView { .. }
                     | Change::Resolve(_)
             )
         ) && !h.connected

@@ -263,11 +263,19 @@ async function automaticTables(a, b) {
   await assert.rejects(c.query("INSERT INTO aa_required VALUES('2025-01-01T00:00:00Z','meter',1)"), {
     code: "25006",
   })
+  await assert.rejects(c.query("CREATE VIEW aa_levels AS SELECT level FROM aa_required"), { code: "25006" })
   await c.end()
+  const x = await connect(a)
+  await x.query("CREATE VIEW aa_levels AS SELECT tag, level FROM aa_required")
+  await x.query("CREATE OR REPLACE VIEW aa_levels AS SELECT tag, level, level * 2 AS twice FROM aa_required")
+  await x.end()
   await put(a, "aa_required,tag=meter level=1i 1735689600", "required")
   await connected(a, b)
   const y = await connect(b)
   assert.equal((await y.query("SELECT level FROM aa_required")).rows[0].level, "1")
+  assert.deepEqual((await y.query("SELECT * FROM aa_levels")).rows, [
+    { tag: "meter", level: "1", twice: "2" },
+  ])
   await y.end()
   console.info("PASS automatic catalog discovery, required-field ownership and replication")
 }

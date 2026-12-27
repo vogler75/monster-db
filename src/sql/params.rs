@@ -3,6 +3,7 @@
 use super::{
     json::literal,
     syntax::{self, Sql},
+    views::SqlView,
 };
 use crate::{
     engine::Database,
@@ -65,10 +66,20 @@ pub fn hint(e: &Expr, db: &Database) -> Option<Kind> {
             None
         };
         let candidate = |s: &Schema| s.idx(&col).ok().map(|i| s.columns[i].kind);
-        if let Some(t) = qualifier.and_then(|n| db.tables.get(&n)) {
-            return candidate(&t.schema);
+        let viewed = |v: &SqlView| v.columns.iter().find(|c| c.name == col).map(|c| c.kind);
+        if let Some(n) = &qualifier {
+            if let Some(t) = db.tables.get(n) {
+                return candidate(&t.schema);
+            }
+            if let Some(v) = db.sql_views.get(n) {
+                return viewed(v);
+            }
         }
-        let mut results = db.tables.values().filter_map(|t| candidate(&t.schema));
+        let mut results = db
+            .tables
+            .values()
+            .filter_map(|t| candidate(&t.schema))
+            .chain(db.sql_views.values().filter_map(viewed));
         let k = results.next()?;
         return results.all(|r| k == r).then_some(k);
     }

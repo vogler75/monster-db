@@ -91,6 +91,7 @@ fn ids(db: &Database) -> BTreeMap<String, i32> {
         .values()
         .map(|t| (&t.schema.id, &t.schema.name))
         .chain(db.joined().map(|v| (&v.id, &v.name)))
+        .chain(db.sql_views.values().map(|v| (&v.id, &v.name)))
         .map(|(id, name)| {
             let tag = Sha256::digest(id.as_bytes());
             let mut id = (i32::from_be_bytes(tag[..4].try_into().unwrap()) & 0x3fff_fffe) + 65536;
@@ -207,10 +208,17 @@ struct Catalog<'a> {
     user: &'a str,
     expand_index: bool,
     ids: BTreeMap<String, i32>,
-    /// Joined measurements appear as views.
-    joined: Vec<Arc<Schema>>,
+    /// Views and joined measurements.
+    views: Vec<Arc<Schema>>,
 }
 impl Catalog<'_> {
+    /// The query of a view. Joined measurements have none.
+    fn definition(&self, view: &str) -> Value {
+        self.db
+            .sql_views
+            .get(view)
+            .map_or(Value::Null, |v| Value::Text(v.sql.clone()))
+    }
     fn table(&self, name: &str) -> Result<Option<Arc<MemTable>>> {
         use Value::Null;
         let mut rows = vec![];
@@ -220,7 +228,7 @@ impl Catalog<'_> {
                 .values()
                 .map(|t| (&*t.schema, self.ids[&t.schema.name]))
         };
-        let views = || self.joined.iter().map(|s| (&**s, self.ids[&s.name]));
+        let views = || self.views.iter().map(|s| (&**s, self.ids[&s.name]));
         let definition = match name {
             "pg_namespace" => {
                 rows.push(row![PUBLIC, "public", OWNER, Null]);
@@ -277,7 +285,7 @@ impl Catalog<'_> {
             "pg_class" => {
                 let tables = db.tables.values().map(|t| (&t.schema, t.rows as i64, "r"));
                 // PostgreSQL reports -1 while the number of rows is unknown.
-                let views = self.joined.iter().map(|s| (s, -1, "v"));
+                let views = self.views.iter().map(|s| (s, -1, "v"));
                 for (s, count, kind) in tables.chain(views) {
                     let id = self.ids[&s.name];
                     for index in [false, true] {
@@ -490,7 +498,12 @@ impl Catalog<'_> {
             "pg_extension" => "oid:i extname extowner:i extnamespace:i extversion",
             "pg_views" => {
                 for (s, _) in views() {
-                    rows.push(row!["public", s.name.clone(), self.user, Null]);
+                    rows.push(row![
+                        "public",
+                        s.name.clone(),
+                        self.user,
+                        self.definition(&s.name)
+                    ]);
                 }
                 "schemaname viewname viewowner definition"
             }
@@ -565,6 +578,23 @@ impl Catalog<'_> {
                     ]);
                 }
                 "table_catalog table_schema table_name table_type is_insertable_into"
+            }
+            "views" => {
+                for (s, _) in views() {
+                    rows.push(row![
+                        db.name.clone(),
+                        "public",
+                        s.name.clone(),
+                        self.definition(&s.name),
+                        "NONE",
+                        "NO",
+                        "NO",
+                        "NO",
+                        "NO",
+                        "NO"
+                    ]);
+                }
+                "table_catalog table_schema table_name view_definition check_option is_updatable is_insertable_into is_trigger_updatable is_trigger_deletable is_trigger_insertable_into"
             }
             "columns" => {
                 for (s, _) in schemas().chain(views()) {
@@ -920,12 +950,19 @@ impl Rewrite<'_> {
             | "col_description"
             | "shobj_description"
             | "pg_get_expr"
-            | "pg_get_viewdef"
             | "pg_get_partkeydef"
             | "pg_get_ruledef"
             | "pg_get_triggerdef"
             | "pg_get_serial_sequence"
             | "pg_get_functiondef" => null(),
+            "pg_get_viewdef" => {
+                let map = ids(self.db);
+                let views = self.db.sql_views.values();
+                match cases(first()?, views.map(|v| (map[&v.name], v.sql.clone()))) {
+                    e @ Expr::Case { .. } => e,
+                    _ => as_text(null()),
+                }
+            }
             "format_type" => cases(first()?, TYPES.iter().map(|t| (t.0, display(t.0).into()))),
             "pg_get_indexdef" | "pg_get_constraintdef" => {
                 let map = ids(self.db);
@@ -1263,9 +1300,10 @@ pub fn register(
         user,
         expand_index: rewrite.expand_index,
         ids: ids(db),
-        joined: db
+        views: db
             .joined()
             .map(|v| Ok(db.measurement(v)?.schema))
+            .chain(db.sql_views.values().map(|v| Ok(Arc::new(v.schema()))))
             .collect::<Result<_>>()?,
     };
     let dc = ctx
