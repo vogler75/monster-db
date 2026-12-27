@@ -90,16 +90,20 @@ def readings(data):
 
 
 def read(path, recover=()):
-    """Rows with a value, named like their destination columns."""
+    """Rows with a value, named like their destination columns.
+
+    A month can exceed the 2 GiB of one Arrow string array, so names are
+    dictionary encoded and texts use 64-bit offsets.
+    """
     data = load(path, recover)
     value, text = readings(data)
     kind = data["type"].cast(pa.string())
     rows = pa.table({
         "time": times_utc(data["ts"], None),
-        "measurement": data["tag"].cast(pa.string()),
-        "Type": pc.if_else(pc.equal(kind, ""), None, kind),
+        "measurement": pc.dictionary_encode(data["tag"].cast(pa.string())),
+        "Type": pc.dictionary_encode(pc.if_else(pc.equal(kind, ""), None, kind)),
         "value": value,
-        "value_text": text,
+        "value_text": text.cast(pa.large_string()),
     })
     return rows.filter(pc.or_(pc.is_valid(value), pc.is_valid(text)))
 
@@ -157,7 +161,7 @@ def totals(counts):
 
 def chunks(data):
     """Slices of at most RUN_ROWS in time order which never split a timestamp."""
-    data = data.sort_by("time").combine_chunks()  # Stable, equal times keep their file order.
+    data = data.unify_dictionaries().sort_by("time").combine_chunks()  # Stable, equal times keep their file order.
     ticks = data["time"].cast(pa.int64())
     start = 0
     while start < len(data):
@@ -172,6 +176,8 @@ def chunks(data):
 
 def shape(data, schema):
     """One slice in series order with the columns of the table. The last duplicate wins."""
+    for name in (*KEYS, "value_text"):
+        data = data.set_column(data.schema.get_field_index(name), name, data[name].cast(pa.string()))
     data = data.sort_by([(name, "ascending") for name in (*KEYS, "time")]).combine_chunks()
     if len(data) > 1:
         same = pc.equal(data["time"][1:], data["time"][:-1])
