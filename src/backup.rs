@@ -180,6 +180,11 @@ fn extract(h: &Header, src: &mut File, dir: &Path) -> anyhow::Result<()> {
         for view in db.views.values().filter(|v| v.read_only) {
             db.check_view(view)?;
         }
+        for name in db.influx.values() {
+            if let crate::influx::names::Target::Table(t) = &name.target {
+                crate::influx::names::check_layout(&db.table(t)?.schema)?;
+            }
+        }
     }
     state.fingerprint().context("verify all logical values")?;
     Ok(())

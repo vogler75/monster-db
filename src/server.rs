@@ -86,7 +86,7 @@ async fn write(
         .get("db")
         .ok_or_else(|| Error::invalid("database required"))?
         .clone();
-    if !id.can_write() || !id.visible(&db) {
+    if !id.can_write() {
         return Err(Error::forbidden());
     }
     app.node.allow_write().map_err(Error::public_write_gate)?;
@@ -119,6 +119,7 @@ async fn write(
     );
     for attempt in 0..3 {
         let current = app.node.read().await?;
+        influx::resolve(&current, &id, &db)?;
         if let Some(t) = &token
             && let Some(old) = current.receipt(t, now)
         {

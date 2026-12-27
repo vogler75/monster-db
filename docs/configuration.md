@@ -75,7 +75,7 @@ Use separate data directories for each process. Relative paths, including `expor
 ## Examples
 
 - [Standalone](../examples/standalone.yaml) uses loopback. [LAN test](../examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
-- [Standalone with passwords](../examples/standalone-password.yaml) accepts account logins from a trusted subnet without TLS.
+- [Standalone with passwords](../examples/standalone-password.yaml) enables all LAN access from a trusted subnet without TLS: account logins, passwordless reads and passwordless Line Protocol writes.
 - [Local cluster](../examples/cluster.yaml) shows node 1. The [launcher](../tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
 - [Secure cluster](../examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](operations.md) for credential provisioning.
 

@@ -2,6 +2,7 @@ use super::syntax::{self, Series, Sql};
 use crate::{
     engine::{Change, Command, MAX_COMMAND, Mutation, State},
     error::{Error, Result},
+    influx::names::{self, InfluxName, Target},
     schema::{Column, Conflicts, Join, Mapping, Projection, Role, Schema, View},
     table::Filter,
     value::{Kind, Output},
@@ -254,6 +255,85 @@ pub fn drop_view(state: &State, db: &str, name: &str) -> Result<Command> {
         },
     ))
 }
+/// Existing points have no value for a new tag, so their identity is unchanged.
+pub fn add_tag(state: &State, db: &str, table: &str, tag: &str) -> Result<Command> {
+    let d = state.database(db)?;
+    let t = d.table(table)?;
+    if !t.schema.series {
+        return Err(Error::invalid("only time-series tables have tags"));
+    }
+    if t.schema.columns.iter().any(|c| c.name == tag) {
+        return Err(Error::new("42701", format!("column {tag} already exists")));
+    }
+    let mut schema = (*t.schema).clone();
+    schema.columns.push(Column::new(tag, Kind::Text, Role::Tag));
+    let time = schema.primary.pop();
+    schema.primary.push(schema.columns.len() - 1);
+    schema.primary.extend(time);
+    schema.revision += 1;
+    schema.validate()?;
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::Schema {
+            schema,
+            expected: Some(t.schema.revision),
+            guard_data: false,
+        },
+    ))
+}
+pub async fn create_influx(
+    state: &State,
+    db: &str,
+    name: &str,
+    input: &syntax::Influx,
+) -> Result<Command> {
+    let d = state.database(db)?;
+    crate::schema::validate_name(name)?;
+    state.check_influx_name(db, name)?;
+    let named = |target| Change::CreateInflux(InfluxName::new(name.to_owned(), target));
+    match input {
+        syntax::Influx::Database(target) => {
+            if target != db {
+                return Err(Error::invalid(format!(
+                    "connect to database {target} to give it another Influx name"
+                )));
+            }
+            Ok(Command::ddl(d, state.index, named(Target::Database)))
+        }
+        syntax::Influx::Table(table, tags) => {
+            let change = named(Target::Table(table.clone()));
+            let Some(t) = d.tables.get(table) else {
+                let mut cmd = create(state, db, names::layout(table, tags)?)?;
+                cmd.changes.push(change);
+                return Ok(cmd);
+            };
+            names::check_layout(&t.schema)?;
+            for tag in tags {
+                if t.schema.columns[t.schema.idx(tag)?].role != Role::Tag {
+                    return Err(Error::invalid(format!("{tag} is not a tag of {table}")));
+                }
+            }
+            Ok(Command::ddl(d, state.index, change))
+        }
+        syntax::Influx::Query(sql) => {
+            let stored = super::query::inspect(d, sql).await?;
+            Ok(Command::ddl(d, state.index, named(Target::Query(stored))))
+        }
+    }
+}
+pub fn drop_influx(state: &State, db: &str, name: &str) -> Result<Command> {
+    let d = state.database(db)?;
+    let n = d.influx.get(name).ok_or_else(|| Error::missing(name))?;
+    Ok(Command::ddl(
+        d,
+        state.index,
+        Change::DropInflux {
+            name: n.name.clone(),
+            id: n.id.clone(),
+        },
+    ))
+}
 pub fn drop_table(state: &State, db: &str, name: &str) -> Result<Command> {
     let d = state.database(db)?;
     let s = &d.table(name)?.schema;
@@ -366,6 +446,9 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
             ("CREATE VIEW", create_view(state, db, view)?)
         }
         Sql::DropView(name) => ("DROP VIEW", drop_view(state, db, name)?),
+        Sql::CreateInflux(..) => return Err(Error::internal("expected create_influx")),
+        Sql::AddTag(table, tag) => ("ALTER TABLE", add_tag(state, db, table, tag)?),
+        Sql::DropInflux(name) => ("DROP INFLUX DATABASE", drop_influx(state, db, name)?),
         Sql::Series(create_def, series) => (
             "CREATE TABLE",
             create(state, db, create_schema(create_def, Some(series))?)?,

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 import psycopg
@@ -24,7 +25,7 @@ def export(path, rows, text=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", type=Path, default=ROOT / "target/release/monsterdb.exe")
+    parser.add_argument("--server", type=Path, default=ROOT / "target/debug/monsterdb.exe")
     parser.add_argument("--port", type=int, default=24470)
     args = parser.parse_args()
     nan = float("nan")
@@ -63,45 +64,59 @@ def main():
                     time.sleep(0.1)
 
             def write(lines):
-                urllib.request.urlopen(f"http://127.0.0.1:{args.port}/write?db=lab", lines.encode(), timeout=10)
+                urllib.request.urlopen(f"http://127.0.0.1:{args.port}/write?db=scada", lines.encode(), timeout=10)
 
-            def run(*extra, code=0):
-                p = subprocess.run([sys.executable, ROOT / "scripts/import_per_tag.py", source, "--database", "lab",
+            def run(*extra, code=0, folders=()):
+                p = subprocess.run([sys.executable, ROOT / "scripts/import_events.py", source, *folders, "--database", "lab",
                                     "--user", "lab", "--port", str(args.port + 1), "--admin-port", str(args.port + 3),
                                     "--cache", tmp / "scan.json", *extra], capture_output=True, text=True)
                 assert p.returncode == code, p.stdout + p.stderr
                 return p.stdout + p.stderr
 
-            # 2024-09-02T12:00Z: later source rows must be left to live data.
-            write("Live.Num,Type=Original value=99 1725278400000000000\n"
-                  'Live.Text,Type=Original value="on" 1725278400000000000')
+            def ask(query, name="scada"):
+                url = f"http://127.0.0.1:{args.port}/query?" + urllib.parse.urlencode(dict(db=name, q=query, epoch="s"))
+                result = json.load(urllib.request.urlopen(url, timeout=10))["results"][0]
+                assert "error" not in result, result
+                return [s["values"] for s in result.get("series", [])]
+
             with psycopg.connect(host="127.0.0.1", port=args.port + 1, user="lab", dbname="lab",
                                  sslmode="disable", autocommit=True) as db:
-                def values(table):
-                    return [r[0] for r in db.execute(f'SELECT value FROM "{table}" ORDER BY "time", "Type"')]
+                def rows():
+                    return db.execute('SELECT measurement, "Type", value, value_text FROM events '
+                                      'ORDER BY "time", measurement, "Type"').fetchall()
 
-                def tables():
-                    return {r[0] for r in db.execute(
-                        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")}
-
-                before = tables()
                 out = run("--dry-run")
-                assert "4 tables, 2 existing, 2 with live data, 10 source rows" in out, out
-                assert tables() == before and values("Live.Num") == [99.0]
+                assert "5 measurements, 11 source rows, new table events, no live data" in out, out
+                # The plain statement has no "Type" yet. The importer adds it.
+                db.execute("CREATE INFLUX DATABASE scada ON TABLE events")
+                # 2024-09-02T12:00Z: later source rows must be left to live data.
+                write("Live.Num value=99 1725278400000000000\nLive.Text value=\"on\" 1725278400000000000")
+                want = [("A.Num", "Original", 1.0, None), ("A.Text", "Original", None, "67 YES"),
+                        ("Live.Text", "Original", 5.5, None), ("A.Num", "Mean", 3.0, None),
+                        ("A.Num", "Original", 2.0, None), ("Live.Num", "Original", 10.0, None),
+                        ("Live.Num", "Original", 11.0, None), ("Live.Num", None, 99.0, None),
+                        ("Live.Text", None, None, "on")]
                 for _ in range(2):  # The second run must verify, not duplicate or move the cutoff.
                     out = run()
-                    assert "7 rows stored, 2 duplicates removed, 1 left to live data" in out, out
-                    assert "SKIPPED Empty" in out and "Empty" not in tables()
-                    assert values("A.Num") == [1.0, 3.0, 2.0]
-                    assert values("A.Text") == ["67 YES"]
-                    assert values("Live.Num") == [10.0, 11.0, 99.0]
-                    assert values("Live.Text") == ["5.5", "on"]
+                    assert "7 rows stored, 0 duplicates removed, 1 left to live data" in out, out
+                    assert rows() == want, rows()
                 write("Live.Num,Type=Original value=100 1725278401000000000")
-                assert values("Live.Num")[-1] == 100.0
+                assert ask("SHOW MEASUREMENTS") == [[["A.Num"], ["A.Text"], ["Live.Num"], ["Live.Text"]]]
+                assert ask('SELECT mean(value) FROM "A.Num"') == [[[0, 2.0]]]
+                assert ask('SELECT last(value) FROM "A.Text"') == [[[1722643200, "67 YES"]]]
+                assert ask('SELECT count(value) FROM "Live.Num" WHERE "Type"=\'Original\'') == [[[0, 3]]]
+                assert ask('SHOW TAG VALUES FROM "A.Num" WITH KEY = "Type"') == [[["Type", "Mean"], ["Type", "Original"]]]
 
                 export(source / "2024_11_01.parquet", [])
                 assert "Missing daily files" in run("--dry-run", code=2)
                 run("--dry-run", "--until", "2024-09")
+                run("--dry-run", "--until", "2024-11-01")
+                extra = tmp / "extra"
+                extra.mkdir()
+                export(extra / "2024_11_01.parquet", [("Unused", "Original", "2024-11-01T00:00:00+00:00", 1.0, "")])
+                export(extra / "2024_11_02.parquet", [("Added", "Original", "2024-11-02T00:00:00+00:00", 1.0, "")])
+                out = run("--dry-run", "--until", "2024-11-02", folders=[extra])
+                assert "Added" in out and "Unused" not in out, out
                 (source / "2024_11_01.parquet").unlink()
                 export(source / "2024_10.parquet", [("A.Num", "Original", "2024-11-01T00:00:00+00:00", 1.0, "")])
                 assert "outside its month" in run("--dry-run", code=1)
@@ -109,12 +124,14 @@ def main():
                 assert "2024_10.parquet" in run("--dry-run", code=1)
                 (source / "2024_10.parquet").unlink()
                 db.execute('CREATE TABLE "Other" (id TEXT PRIMARY KEY)')
-                export(source / "2024_10.parquet", [("Other", "Original", "2024-10-01T00:00:00+00:00", 1.0, "")])
-                assert "another layout" in run("--dry-run", code=1)
+                assert "another layout" in run("--dry-run", "--table", "Other", code=1)
+                # Without the table, the importer creates it with its Influx name.
+                run("--table", "history", "--influx", "archive")
+                assert ask('SELECT count(value) FROM "Live.Num"', "archive") == [[[0, 3]]]
         finally:
             server.terminate()
             server.wait(20)
-    print("PASS dry run, cutoff at live data, value types, overlap, resume, missing days and rejected files")
+    print("PASS dry run, cutoff at live data, one table for all measurements, overlap, resume, missing days and rejected files")
 
 
 if __name__ == "__main__":

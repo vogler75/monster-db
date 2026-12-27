@@ -2,7 +2,9 @@
 //! read index and the same column roles as SQL, including relational views.
 mod aggregate;
 mod fusion;
+pub mod names;
 mod parser;
+pub mod shared;
 
 use crate::{
     auth::Identity,
@@ -13,6 +15,7 @@ use crate::{
     value::{self, Field, Kind, Output, Row, Value},
 };
 use aggregate::bucket;
+use names::Target;
 use parser::{Action, Fill, Function as F, Item, Name, Predicate, Query};
 
 use serde_json::{Value as Json, json};
@@ -107,12 +110,17 @@ const MAX_GROUPS: usize = 50_000;
 async fn select(
     q: &Query,
     items: &[Item],
-    source: &Measurement,
+    mut source: Measurement,
     now: i64,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
+    shared::settle(q, items, &mut source, now, budget).await?;
+    let source = &source;
     let view = &source.view;
-    let cols = aggregate::columns(source, items)?;
+    let (cols, outputs) = aggregate::columns(source, items)?;
+    let math = outputs
+        .iter()
+        .any(|o| !matches!(o.calc, aggregate::Calc::Input(_)));
     let raw = cols[0].func == F::Raw;
     if q.window.is_some() && raw {
         return Err(Error::invalid("GROUP BY time requires an aggregate"));
@@ -121,6 +129,7 @@ async fn select(
     for g in &q.group {
         if let Name::Literal(n) = g
             && !view.tags.iter().any(|m| &m.alias == n)
+            && !source.shared_tags.contains(n)
         {
             return Err(Error::invalid(format!("not a tag: {n}")));
         }
@@ -132,7 +141,7 @@ async fn select(
     let groups = fusion::select(q, source, &cols, &group_cols, bounds, budget).await?;
     let mut count: usize = groups.values().map(|g| g.buckets.len()).sum();
     let fields = std::iter::once(Field::new("time", Kind::Time))
-        .chain(cols.iter().map(|c| c.field.clone()))
+        .chain(outputs.iter().map(|o| o.field.clone()))
         .collect::<Vec<_>>();
     let mut result = vec![];
     for (tags, mut g) in groups
@@ -177,12 +186,24 @@ async fn select(
         if !raw && q.descending {
             g.points.reverse()
         }
-        let rows = g
+        let mut rows = g
             .points
             .into_iter()
             .skip(q.offset)
             .take(q.limit)
             .collect::<Vec<_>>();
+        if math {
+            // Gap filling comes first, so a fill value is part of the math.
+            for row in &mut rows {
+                budget.spend(outputs.len() * std::mem::size_of::<Value>())?;
+                let mut values = Vec::with_capacity(outputs.len() + 1);
+                values.push(row[0].clone());
+                for o in &outputs {
+                    values.push(o.calc.eval(row)?);
+                }
+                *row = values;
+            }
+        }
         if !rows.is_empty() {
             result.push(Series {
                 name: view.name.clone(),
@@ -206,7 +227,13 @@ fn tag_predicate(p: &Predicate, v: &View) -> bool {
         }
     }
 }
-async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Result<Vec<Series>> {
+async fn plan(
+    q: &Query,
+    name: &str,
+    (db, target): (&Database, &Target),
+    now: i64,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<Series>> {
     use Kind::Text;
     let mut out = vec![];
     let mut names = vec![];
@@ -227,7 +254,7 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
     };
     if matches!(q.action, Action::Retention) {
         return Ok(vec![Series::new(
-            &db.name,
+            name,
             &[
                 ("name", Text),
                 ("duration", Text),
@@ -244,12 +271,18 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
             ]],
         )]);
     }
-    for (name, v) in &db.views {
-        if !q.sources.is_empty() && !q.sources.iter().any(|m| m.matches(name)) {
-            continue;
-        }
-        let m = &db.measurement(v)?;
+    let sources = if *target == Target::Database {
+        db.views
+            .iter()
+            .filter(|(name, _)| q.sources.is_empty() || q.sources.iter().any(|m| m.matches(name)))
+            .map(|(_, v)| db.measurement(v))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        shared::measurements(q, db, target, now, budget).await?
+    };
+    for m in &sources {
         let v = &m.view;
+        let name = &v.name;
         let kinds = &m.schema.columns;
         let series = match &q.action {
             Action::Measurements => {
@@ -292,7 +325,7 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
                 take(fusion::tag_values(q, m, keys, budget).await?),
             ),
             Action::Select(items) => {
-                out.extend(select(q, items, m, now, budget).await?);
+                out.extend(select(q, items, m.clone(), now, budget).await?);
                 continue;
             }
             _ => return Err(Error::syntax("invalid query")),
@@ -308,6 +341,20 @@ async fn plan(q: &Query, db: &Database, now: i64, budget: &mut Budget<'_>) -> Re
     Ok(out)
 }
 
+/// Find what a name points to. Permissions always refer to the MonsterDB
+/// database, and an unknown name looks like a forbidden one.
+pub fn resolve<'a>(
+    state: &'a State,
+    identity: &Identity,
+    name: &str,
+) -> Result<(&'a Database, &'a Target)> {
+    let found = state.influx(name);
+    let real = found.as_ref().map_or(name, |(db, _)| &db.name);
+    if !identity.visible(real) {
+        return Err(Error::forbidden());
+    }
+    found
+}
 pub async fn execute(
     state: &State,
     identity: &Identity,
@@ -332,19 +379,22 @@ pub async fn execute(
                 &[("name", Kind::Text)],
                 state
                     .databases
-                    .keys()
-                    .filter(|k| identity.visible(k))
+                    .values()
+                    .filter(|d| identity.visible(&d.name))
+                    .flat_map(|d| d.influx.keys().chain([&d.name]))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .map(|k| vec![Value::Text(k.clone())])
                     .collect(),
             )]
         } else {
-            let db = q.database.as_deref().unwrap_or(default);
-            identity.check(db)?;
-            if db != default && !default.is_empty() {
+            let name = q.database.as_deref().unwrap_or(default);
+            let source = resolve(state, identity, name)?;
+            identity.check(&source.0.name)?;
+            if name != default && !default.is_empty() {
                 return Err(Error::invalid("conflicting database name"));
             }
-            let db = state.database(db)?;
-            plan(q, db, now, &mut budget).await?
+            plan(q, name, source, now, &mut budget).await?
         };
         results.push(series)
     }
@@ -458,6 +508,88 @@ mod tests {
         }
         let empty = run(&s, "SELECT count(n) FROM demo WHERE unit='missing'").await?;
         assert!(empty["results"][0]["series"].is_null());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn math() -> Result<()> {
+        let mut s = State::initial("lab");
+        let points = "demo,unit=a n=5i,f=3.0,u=7u,flag=true 10\ndemo,unit=a n=2i,u=0u 20\ndemo,unit=b n=9223372036854775807i,f=0.0 40";
+        s.apply(&ingest::prepare(&s, "lab", points, "s", 0)?, 1)?;
+        for (q, columns, want) in [
+            (
+                "SELECT \"f\"  *-1 FROM demo WHERE time < 30s",
+                json!(["time", "f"]),
+                json!([[10000, -3.0]]),
+            ),
+            (
+                "SELECT n * -1, n / 2, n % 3, -u, n + f, f / 0, n % 0, f % 0 FROM demo WHERE time < 30s",
+                json!(["time", "n", "n_1", "n_2", "u", "n_f", "f", "n_3", "f_1"]),
+                json!([
+                    [10000, -5, 2.5, 2, -7, 8.0, 0.0, 0, null],
+                    [20000, -2, 1.0, 2, 0, null, null, 0, null]
+                ]),
+            ),
+            (
+                "SELECT unit, (n + 1) * 2 AS x FROM demo WHERE time < 30s ORDER BY time DESC LIMIT 1",
+                json!(["time", "unit", "x"]),
+                json!([[20000, "a", 6]]),
+            ),
+            (
+                "SELECT last(n) * -1 FROM demo WHERE unit='a'",
+                json!(["time", "last"]),
+                json!([[20000, -2]]),
+            ),
+            (
+                "SELECT max(n) - min(n), max(n) - max(n), sum(n) / count(n), count(flag) * 2, max(n) FROM demo WHERE unit='a'",
+                json!(["time", "max_min", "max_max", "sum_count", "count", "max"]),
+                json!([[0, 3, 0, 3.5, 2, 5]]),
+            ),
+            (
+                "SELECT last(n), last(n) * 2 FROM demo WHERE unit='a'",
+                json!(["time", "last", "last_1"]),
+                json!([[0, 2, 4]]),
+            ),
+            (
+                "SELECT mean(f) * 2 FROM demo WHERE time>=10s AND time<30s GROUP BY time(10s) fill(1)",
+                json!(["time", "mean"]),
+                json!([[10000, 6.0], [20000, 2.0]]),
+            ),
+            (
+                "SELECT mean(f) * 2 FROM demo WHERE time>=10s AND time<30s GROUP BY time(10s) fill(null)",
+                json!(["time", "mean"]),
+                json!([[10000, 6.0], [20000, null]]),
+            ),
+            (
+                "SELECT mean(n) * 2 FROM demo WHERE time>=10s AND time<40s GROUP BY time(10s) fill(previous)",
+                json!(["time", "mean"]),
+                json!([[10000, 10.0], [20000, 4.0], [30000, 4.0]]),
+            ),
+            (
+                "SELECT mean(n) * 2 FROM demo WHERE time>=10s AND time<40s GROUP BY time(10s) fill(none)",
+                json!(["time", "mean"]),
+                json!([[10000, 10.0], [20000, 4.0]]),
+            ),
+        ] {
+            let r = run(&s, q).await?;
+            let series = &r["results"][0]["series"][0];
+            assert_eq!(series["columns"], columns, "{q}");
+            assert_eq!(series["values"], want, "{q}");
+        }
+        let grouped = run(&s, "SELECT max(f) + 1 FROM demo GROUP BY unit").await?;
+        let series = &grouped["results"][0]["series"];
+        assert_eq!(series[0]["values"], json!([[10000, 4.0]]));
+        assert_eq!(series[1]["values"], json!([[40000, 1.0]]));
+        for (q, want) in [
+            ("SELECT n * 2 FROM demo", "outside supported range"),
+            ("SELECT flag * 2 FROM demo", "expected numeric field flag"),
+            ("SELECT unit * 2 FROM demo", "expected numeric field unit"),
+            ("SELECT missing * 2 FROM demo", "missing"),
+            ("SELECT 1 + 1 FROM demo", "needs a field"),
+            ("SELECT n * mean(n) FROM demo", "mixing columns"),
+        ] {
+            let e = run(&s, q).await.unwrap_err().to_string();
+            assert!(e.contains(want), "{q}: {e}");
+        }
         Ok(())
     }
     #[tokio::test]

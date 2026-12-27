@@ -280,6 +280,13 @@ impl Source {
                 f.patterns.push((i, re, true));
                 continue;
             }
+            if let Expr::IsNotNull(e) = filter
+                && let Expr::Column(c) = e.as_ref()
+                && let Ok(i) = schema.idx(&c.name)
+            {
+                f.present.push(i);
+                continue;
+            }
             let Expr::BinaryExpr(e) = filter else {
                 continue;
             };

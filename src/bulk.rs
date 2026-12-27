@@ -19,7 +19,8 @@ use axum::{
 use bytes::Bytes;
 use datafusion::arrow::{
     array::{
-        Array, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, TimestampNanosecondArray,
+        Array, BooleanArray, RecordBatch, RecordBatchOptions, StringArray,
+        TimestampNanosecondArray, new_null_array,
     },
     compute::filter_record_batch,
 };
@@ -27,7 +28,10 @@ use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuild
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +56,9 @@ pub struct Import {
     pub revision: u64,
     pub data: Bytes,
     pub meta: Meta,
+    /// Columns used by each measurement of a shared table.
+    #[serde(default)]
+    pub measurements: BTreeMap<String, BTreeSet<u16>>,
     #[serde(skip)]
     pub block: Option<Arc<Block>>,
 }
@@ -75,7 +82,7 @@ fn check_cell(c: &crate::schema::Column, v: &crate::value::Value) -> Result<()> 
     }
 }
 
-fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
+pub(crate) fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
     if !schema.series {
         return Err(Error::invalid("bulk imports require a time-series table"));
     }
@@ -128,7 +135,8 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
         .time()
         .ok_or_else(|| Error::invalid("missing time"))?;
     let kinds = schema.columns.iter().map(|c| c.kind).collect::<Vec<_>>();
-    let mut keys = std::collections::BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut measurements = BTreeMap::<String, BTreeSet<u16>>::new();
     let mut key_bytes = 0usize;
     let (mut start, mut end, mut count) = (i64::MAX, i64::MIN, 0);
     for batch in builder
@@ -182,6 +190,19 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
                     "row {pos}: duplicate time and tag key"
                 )));
             }
+            if let Some(m) = schema.measurement()
+                && let Some(name) = row[m].text()
+            {
+                if !measurements.contains_key(name) {
+                    measurements.insert(name.to_owned(), BTreeSet::new());
+                }
+                let used = measurements.get_mut(name).expect("inserted");
+                used.extend(
+                    (0..row.len())
+                        .filter(|&i| i != m && i != time && row[i] != crate::value::Value::Null)
+                        .map(|i| i as u16),
+                );
+            }
             start = start.min(ts);
             end = end.max(ts);
             count += 1;
@@ -207,6 +228,7 @@ fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
             end,
             version: 0,
         },
+        measurements,
         block: None,
     })
 }
@@ -264,8 +286,7 @@ pub async fn import(
 }
 impl Table {
     fn available(&self, m: &Meta) -> Result<bool> {
-        if m.start > m.end || !self.schema.series || m.segment.columns != self.schema.columns.len()
-        {
+        if m.start > m.end || !self.schema.series || m.segment.columns > self.schema.columns.len() {
             return Err(Error::invalid("invalid run"));
         }
         if let Some((_, r)) = self.runs.range(..=m.end).next_back()
@@ -503,6 +524,17 @@ impl Table {
         {
             let time = f.start > r.meta.start || f.end < r.meta.end;
             let tags = f.by_tag();
+            // Columns added after this import have no values in it.
+            let stored = r.meta.segment.columns;
+            if f.present.iter().any(|&i| i >= stored)
+                || f.tags.iter().any(|(&i, v)| i >= stored && !v.is_empty())
+                || f.sets.iter().any(|s| s.0 >= stored)
+                || f.patterns
+                    .iter()
+                    .any(|(i, re, positive)| *i >= stored && re.is_match("") != *positive)
+            {
+                continue;
+            }
             if cols.is_empty() && !time && !tags {
                 let options = RecordBatchOptions::new().with_row_count(Some(r.meta.segment.rows));
                 if !emit(
@@ -522,6 +554,7 @@ impl Table {
             needed.extend(f.tags.keys().copied());
             needed.extend(f.patterns.iter().map(|p| p.0));
             needed.extend(f.sets.iter().map(|s| s.0));
+            needed.retain(|&i| i < stored);
             needed.sort_unstable();
             needed.dedup();
             let groups = reader
@@ -538,13 +571,21 @@ impl Table {
                     {
                         return None;
                     }
-                    for (&col, v) in &f.tags {
+                    for (&col, v) in f.tags.iter().filter(|t| *t.0 < stored) {
                         if let Some(stat) = g.column(col).statistics()
                             && (stat.min_bytes_opt().is_some_and(|s| s > v.as_bytes())
                                 || stat.max_bytes_opt().is_some_and(|s| s < v.as_bytes()))
                         {
                             return None;
                         }
+                    }
+                    if f.present.iter().any(|&col| {
+                        g.column(col)
+                            .statistics()
+                            .and_then(|s| s.null_count_opt())
+                            .is_some_and(|n| n == g.num_rows() as u64)
+                    }) {
+                        return None;
                     }
                     for (col, set) in &f.sets {
                         if let Some(stat) = g.column(*col).statistics()
@@ -586,6 +627,9 @@ impl Table {
                     });
                     let keep = BooleanArray::from_iter((0..b.num_rows()).map(|j| {
                         let label = |i| {
+                            if i >= stored {
+                                return "";
+                            }
                             let a = text(i);
                             if a.is_null(j) { "" } else { a.value(j) }
                         };
@@ -605,7 +649,17 @@ impl Table {
                 if b.num_rows() == 0 {
                     continue;
                 }
-                let arrays = cols.iter().map(|&i| b.column(ix(i)).clone()).collect();
+                let arrays = cols
+                    .iter()
+                    .zip(schema.fields())
+                    .map(|(&i, field)| {
+                        if i < stored {
+                            b.column(ix(i)).clone()
+                        } else {
+                            new_null_array(field.data_type(), b.num_rows())
+                        }
+                    })
+                    .collect();
                 let options = RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
                 if !emit(
                     RecordBatch::try_new_with_options(schema.clone(), arrays, &options)

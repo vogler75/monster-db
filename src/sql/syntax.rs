@@ -1,5 +1,5 @@
 //! Parse PostgreSQL tokens once. SQL/JSON options and the two MonsterDB
-//! measurement statements are recognized on tokens, never on string contents.
+//! measurement and Influx statements are recognized on tokens, never on string contents.
 use crate::{
     error::{Error, Result},
     schema::Conflicts,
@@ -55,6 +55,18 @@ pub enum Sql {
     Series(Box<ast::CreateTable>, Series),
     CreateView(Measurement),
     DropView(String),
+    CreateInflux(String, Influx),
+    DropInflux(String),
+    /// Table and name of a new optional tag.
+    AddTag(String, String),
+}
+/// What an Influx database name should point to.
+#[derive(Debug, Clone)]
+pub enum Influx {
+    Database(String),
+    /// Created with these additional tags if it does not exist.
+    Table(String, Vec<String>),
+    Query(String),
 }
 impl Sql {
     pub fn statement(&self) -> Option<&Statement> {
@@ -187,6 +199,32 @@ fn close(t: &[Token], i: usize) -> Result<usize> {
 fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
     let mut t = Cursor(tokens);
     if t.accept("CREATE") {
+        if t.influx_database() {
+            let name = t.id()?;
+            let target = if t.accept("AS") {
+                let query = standard(t.0)?;
+                if !matches!(query, Statement::Query(_)) {
+                    return Err(Error::syntax("expected a SELECT statement"));
+                }
+                return Ok(Sql::CreateInflux(name, Influx::Query(query.to_string())));
+            } else {
+                t.require("ON")?;
+                if t.accept("DATABASE") {
+                    Influx::Database(t.id()?)
+                } else {
+                    t.require("TABLE")?;
+                    let table = t.id()?;
+                    let tags = if t.accept("TAGS") {
+                        t.mappings(false)?.into_iter().map(|m| m.1).collect()
+                    } else {
+                        vec![]
+                    };
+                    Influx::Table(table, tags)
+                }
+            };
+            t.end()?;
+            return Ok(Sql::CreateInflux(name, target));
+        }
         if t.measurement()? {
             let name = t.id()?;
             t.require("ON")?;
@@ -261,10 +299,24 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
                 },
             ));
         }
-    } else if t.accept("DROP") && t.measurement()? {
-        let name = t.id()?;
+    } else if t.tag_column() {
+        t.0 = &t.0[2..];
+        let table = t.id()?;
+        t.0 = &t.0[3..];
+        let tag = t.id()?;
         t.end()?;
-        return Ok(Sql::DropView(name));
+        return Ok(Sql::AddTag(table, tag));
+    } else if t.accept("DROP") {
+        if t.influx_database() {
+            let name = t.id()?;
+            t.end()?;
+            return Ok(Sql::DropInflux(name));
+        }
+        if t.measurement()? {
+            let name = t.id()?;
+            t.end()?;
+            return Ok(Sql::DropView(name));
+        }
     }
     Ok(Sql::Standard(Box::new(standard(tokens)?)))
 }
@@ -368,6 +420,24 @@ pub fn value_kind(f: &str) -> Result<Kind> {
 }
 struct Cursor<'a>(&'a [Token]);
 impl Cursor<'_> {
+    /// ALTER TABLE t ADD TAG COLUMN, which no other statement starts with.
+    fn tag_column(&self) -> bool {
+        let words = [
+            (0, "ALTER"),
+            (1, "TABLE"),
+            (3, "ADD"),
+            (4, "TAG"),
+            (5, "COLUMN"),
+        ];
+        words.iter().all(|(i, w)| eq(self.0.get(*i), w))
+    }
+    fn influx_database(&mut self) -> bool {
+        let found = eq(self.0.first(), "INFLUX") && eq(self.0.get(1), "DATABASE");
+        if found {
+            self.0 = &self.0[2..];
+        }
+        found
+    }
     /// MEASUREMENT, or INFLUX VIEW from earlier versions.
     fn measurement(&mut self) -> Result<bool> {
         if self.accept("INFLUX") {

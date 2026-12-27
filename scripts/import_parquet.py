@@ -80,7 +80,8 @@ def merge_fields(data, starts, ends, args):
 
 def ordered(data, time, tags, args):
     # Arrow's stable sort preserves file and row order among equal point keys.
-    keys = [time, *tags]
+    # Rows of one series stay together, so a query for it reads few row groups.
+    keys = [*tags, time]
     data = data.sort_by([(name, "ascending") for name in keys])
     if args.duplicate_tag or len(data) < 2:
         return data
@@ -193,13 +194,15 @@ def split_payload(data, time, tags=()):
             return
     ticks = pc.cast(data[time], pa.int64())
     mid = len(data) // 2
-    tick = ticks[mid]
-    cut = pc.sum(pc.less(ticks, tick)).as_py() or pc.sum(pc.less_equal(ticks, tick)).as_py()
-    if cut == len(data):
+    tick = pc.take(ticks, pc.sort_indices(ticks)[mid:mid + 1])[0]
+    first = pc.less(ticks, tick)
+    if not pc.any(first).as_py():
+        first = pc.less_equal(ticks, tick)
+    if pc.all(first).as_py():
         raise ValueError(f"Indivisible oversized timestamp group at {tick.as_py()} ns")
     del raw
-    yield from split_payload(data.slice(0, cut), time, tags)
-    yield from split_payload(data.slice(cut), time, tags)
+    yield from split_payload(data.filter(first), time, tags)
+    yield from split_payload(data.filter(pc.invert(first)), time, tags)
 
 
 def batches(args):
@@ -244,31 +247,35 @@ def chunks(args):
     for part in batches(args):
         data, ddl = prepare(part, args)
         time = args.dest.time if getattr(args, "dest", None) else "time"
-        ticks = pc.cast(data[time], pa.int64())
-        if previous is not None and ticks[0].as_py() <= previous:
+        start, end = bounds(data, time)
+        if previous is not None and start <= previous:
             raise ValueError("Overlapping batches. Sort by time and keep equal timestamps together")
-        previous = ticks[-1].as_py()
+        previous = end
         tags = args.dest.tags if getattr(args, "dest", None) else args.tag + ([args.duplicate_tag] if args.duplicate_tag else [])
         for piece, raw in split_payload(data, time, tags):
             yield piece, ddl, raw
 
 
-def publish(endpoint, inventory, data, time, raw):
+def bounds(data, time):
+    span = pc.min_max(pc.cast(data[time], pa.int64())).as_py()
+    return span["min"], span["max"]
+
+
+def publish(endpoint, inventory, data, time, raw, log=print):
     digest = hashlib.sha256(raw).hexdigest()
-    ticks = pc.cast(data[time], pa.int64())
-    start, end = ticks[0].as_py(), ticks[-1].as_py()
+    start, end = bounds(data, time)
     for run in inventory:
         if start <= run["end"] and end >= run["start"]:
             seg = run["segment"]
             if (seg["hash"], seg["rows"], run["start"], run["end"]) == (digest, len(data), start, end):
-                print("Verified prior commit", digest)
+                log("Verified prior commit", digest)
                 return
             raise ValueError(f"Different content in sealed interval {start}..{end}")
     receipt = request(endpoint, raw)
     if (receipt.get("hash") != digest or receipt.get("affected") not in (0, len(data))
             or not isinstance(receipt.get("index"), int) or receipt["index"] <= 0):
         raise RuntimeError(f"Unexpected receipt: {receipt}")
-    print("Committed", receipt)
+    log("Committed", receipt)
 
 
 def main():
@@ -327,7 +334,7 @@ def main():
         parser.error("Create mode requires --time and --field. Use --resume for destination mappings")
     total = 0
     for data, ddl, raw in chunks(args):
-        print(len(data), "rows", data[time][0], data[time][-1], len(raw), "bytes")
+        print(len(data), "rows", *pc.min_max(data[time]).values(), len(raw), "bytes")
         if not total and ddl is not None:
             print(ddl.as_string())
             if not args.dry_run:

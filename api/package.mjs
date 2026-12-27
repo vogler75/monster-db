@@ -190,6 +190,7 @@ function copyProject(stage) {
     "examples/haproxy.cfg",
     "examples/standalone.yaml",
     "examples/standalone-lan.yaml",
+    "examples/standalone-password.yaml",
     "examples/cluster.yaml",
     "examples/pair.yaml",
     "examples/active-active-1.yaml",

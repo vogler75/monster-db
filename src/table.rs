@@ -54,7 +54,7 @@ type SharedKey = Arc<[u8]>;
 use imbl::{OrdMap, OrdSet};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -182,7 +182,10 @@ pub struct Table {
     // Conservative high-water marks bound variable-width query batches,
     // regardless of the compression ratio of the source blocks.
     widths: Arc<Vec<usize>>,
+    /// Tags and fields that each measurement of a shared table has ever used.
+    pub(crate) measurements: Measurements,
 }
+pub(crate) type Measurements = OrdMap<String, Arc<BTreeSet<u16>>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableImage {
     pub schema: Arc<Schema>,
@@ -192,6 +195,8 @@ pub struct TableImage {
     widths: Arc<Vec<usize>>,
     #[serde(default)]
     pub runs: Vec<crate::bulk::Meta>,
+    #[serde(default)]
+    measurements: Measurements,
 }
 #[derive(Clone, Debug)]
 pub struct Filter {
@@ -204,6 +209,8 @@ pub struct Filter {
     pub patterns: Vec<(usize, regex::Regex, bool)>,
     /// Tags that must have one of the listed values.
     pub sets: Vec<(usize, Arc<TagSet>)>,
+    /// Columns that must have a value. Only skips row groups without any.
+    pub present: Vec<usize>,
     pub key: Option<Key>,
 }
 #[derive(Debug)]
@@ -242,6 +249,7 @@ impl Default for Filter {
             tags: BTreeMap::new(),
             patterns: Vec::new(),
             sets: Vec::new(),
+            present: Vec::new(),
             key: None,
         }
     }
@@ -495,6 +503,7 @@ impl Table {
             directory: Default::default(),
             rows: 0,
             last_write: 0,
+            measurements: Default::default(),
         }
     }
     pub fn partitions(&self) -> usize {
@@ -617,6 +626,9 @@ impl Table {
                 }
             }
         }
+        if let Some(row) = &row {
+            self.learn_row(row);
+        }
         let p = Arc::make_mut(self.parts.entry(k.partition).or_default());
         let existing = p.index.get_key_value(k.bytes.as_slice());
         let present = existing.is_some_and(|(_, e)| !matches!(e.location, Location::Deleted));
@@ -676,6 +688,33 @@ impl Table {
         );
         p.dirty.insert(key);
         self.last_write = version;
+    }
+    fn learn_row(&mut self, row: &Row) {
+        let Some(m) = self.schema.measurement() else {
+            return;
+        };
+        let Some(name) = row[m].text() else { return };
+        let known = self.measurements.get(name);
+        let new = |i: usize| {
+            row[i] != Value::Null
+                && i != m
+                && self.schema.columns[i].role != Role::Time
+                && known.is_none_or(|k| !k.contains(&(i as u16)))
+        };
+        if known.is_some() && !(0..row.len()).any(new) {
+            return;
+        }
+        let used = (0..row.len()).filter(|&i| new(i)).map(|i| i as u16);
+        let used = used.collect::<BTreeSet<_>>();
+        self.learn(&BTreeMap::from([(name.to_owned(), used)]));
+    }
+    pub(crate) fn learn(&mut self, seen: &BTreeMap<String, BTreeSet<u16>>) {
+        for (name, used) in seen {
+            let known = self.measurements.entry(name.clone()).or_default();
+            if !used.is_subset(known) {
+                Arc::make_mut(known).extend(used);
+            }
+        }
     }
     /// Resolve latest versions in key order before evaluating mutable fields.
     /// Returning false from the visitor stops the scan without opening more files.
@@ -865,6 +904,7 @@ impl Table {
             schema: self.schema.clone(),
             widths: self.widths.clone(),
             last_write: self.last_write,
+            measurements: self.measurements.clone(),
             parts: self
                 .parts
                 .iter()
@@ -882,6 +922,7 @@ impl Table {
         s.validate()?;
         let mut table = Self::new(s);
         table.last_write = image.last_write;
+        table.measurements = image.measurements.clone();
         if image.widths.len() > table.schema.columns.len() {
             return Err(Error::internal("too many column widths in manifest"));
         }

@@ -220,6 +220,17 @@ async function checkInflux(ref, leader) {
     rollup.replace("fill(null)", "fill(none)"),
     rollup.replace("fill(null)", "fill(0)"),
     'SELECT count("temperature") FROM "readings" GROUP BY "machine"',
+    // Math in the SELECT list, including names, fill order and selector times.
+    'SELECT "temperature"  *-1 FROM "readings" GROUP BY "machine"',
+    'SELECT ("temperature" - 32) / 1.8 AS "c", -"pressure", "temperature" + "pressure" FROM "readings" GROUP BY "machine"',
+    'SELECT "temperature" / 0, "temperature" % 7 FROM "readings" GROUP BY "machine"',
+    'SELECT last("temperature") * -1 FROM "readings" GROUP BY "machine"',
+    'SELECT max("temperature") - min("temperature"), sum("temperature") / count("temperature"), count("temperature") / 2, count("temperature") % 2 FROM "readings" GROUP BY "machine"',
+    ...["null", "none", "previous", "0", "5"].map((fill) =>
+      rollup
+        .replace('mean("temperature")', 'mean("temperature") * 2 + 1')
+        .replace("fill(null)", `fill(${fill})`)
+    ),
   ]
   const mismatches = []
   for (const q of queries)
@@ -337,6 +348,22 @@ async function dashboards(graf, ref, lab, leader, credentials) {
       }
     }
     await verify()
+    const math = {
+      targets: [
+        {
+          ...loaded.panels[0].targets[0],
+          query: 'SELECT "temperature"  *-1 FROM "readings" WHERE "machine" = \'M7\' AND $timeFilter',
+        },
+      ],
+    }
+    const negated = [
+      [
+        [times[0], times[0] + 30000, times[1]],
+        [-20, -22, -24],
+      ],
+    ]
+    for (const uid of ["influx18", "monsterdb", "monsterdb-get"])
+      assert.deepEqual(await panel(math, uid), negated)
     const pgc = await leader.pg()
     const sql = await pgc.query(
       "SELECT machine, date_bin(INTERVAL '1 minute',time,TIMESTAMPTZ '1970-01-01 00:00:00+00') as bucket,avg(temperature) AS avg_c FROM readings GROUP BY 1,2 ORDER BY 1,2"

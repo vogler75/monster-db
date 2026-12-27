@@ -1,6 +1,6 @@
 //! Translate InfluxQL to DataFusion expressions over the pinned SQL provider.
 //! Only gap filling and per-series response shaping happen after execution.
-use super::*;
+use super::{names::Class, *};
 use crate::sql::{
     provider::Source,
     query::{df_error, empty_context},
@@ -8,7 +8,9 @@ use crate::sql::{
 use datafusion::{
     common::{Column, ScalarValue},
     functions::{
-        core::expr_fn::coalesce, datetime::expr_fn::date_bin, regex::expr_fn::regexp_like,
+        core::expr_fn::{coalesce, nullif},
+        datetime::expr_fn::date_bin,
+        regex::expr_fn::regexp_like,
     },
     functions_aggregate::expr_fn::{avg, count, first_value, max, min, stddev, sum},
     logical_expr::{ExprFunctionExt, expr_fn::cast},
@@ -18,6 +20,29 @@ use futures::TryStreamExt;
 
 fn column(m: &Measurement, i: usize) -> Expr {
     Expr::Column(Column::from_name(m.schema.columns[i].name.clone()))
+}
+/// A tag as output. An empty one counts as absent.
+fn tag(m: &Measurement, i: usize) -> Expr {
+    if m.unchecked() {
+        nullif(column(m, i), lit(""))
+    } else {
+        column(m, i)
+    }
+}
+/// The column a condition refers to. A field can have one per kind of value.
+fn operand(m: &Measurement, name: &str, class: Option<Class>) -> Option<usize> {
+    let kind = |i: usize| Class::of(m.schema.columns[i].kind);
+    let v = &m.view;
+    let named = || {
+        let fields = v.tags.iter().chain(&v.fields);
+        fields.filter(|c| c.alias == name).map(|c| c.idx)
+    };
+    if name == "time" {
+        return Some(v.time);
+    }
+    named()
+        .find(|&i| class.is_some() && kind(i) == class)
+        .or_else(|| named().next())
 }
 fn stamp(ns: i64) -> Expr {
     lit(ScalarValue::TimestampNanosecond(
@@ -73,7 +98,7 @@ fn predicate(p: &Predicate, m: &Measurement) -> Expr {
             .reduce(Expr::or)
             .unwrap_or_else(|| lit(false)),
         Predicate::Match(name, re, positive) => {
-            let Ok(i) = m.view.lookup(name) else {
+            let Some(i) = operand(m, name, Some(Class::Text)) else {
                 return lit(re.is_match("") == *positive);
             };
             let c = &m.schema.columns[i];
@@ -88,7 +113,7 @@ fn predicate(p: &Predicate, m: &Measurement) -> Expr {
             if *positive { m } else { !m }
         }
         Predicate::Compare(name, op, value) => {
-            let Ok(i) = m.view.lookup(name) else {
+            let Some(i) = operand(m, name, value.kind().and_then(Class::of)) else {
                 return lit(false);
             };
             let kind = m.schema.columns[i].kind;
@@ -121,7 +146,17 @@ fn frame(q: &Query, m: &Measurement, discovery: bool) -> Result<DataFrame> {
     } else {
         m.provider()
     };
-    let df = empty_context()?.read_table(source).map_err(df_error)?;
+    let mut df = empty_context()?.read_table(source).map_err(df_error)?;
+    if let Some((i, name)) = &m.fixed {
+        df = df
+            .filter(column(m, *i).eq(lit(name.clone())))
+            .map_err(df_error)?;
+    }
+    if m.unchecked() {
+        df = df
+            .filter(column(m, m.view.time).is_not_null())
+            .map_err(df_error)?;
+    }
     if matches!(&q.predicate, Predicate::And(xs) if xs.is_empty()) {
         return Ok(df);
     }
@@ -150,6 +185,99 @@ async fn stream(
     }
 }
 
+fn within(df: DataFrame, m: &Measurement, (from, to): (i64, i64)) -> Result<DataFrame> {
+    let time = || column(m, m.view.time);
+    let mut df = df;
+    if from != i64::MIN {
+        df = df.filter(time().gt_eq(stamp(from))).map_err(df_error)?;
+    }
+    if to != i64::MAX {
+        df = df.filter(time().lt_eq(stamp(to))).map_err(df_error)?;
+    }
+    Ok(df)
+}
+/// Whether any row selected by the statement has a value in this column.
+pub(super) async fn present(
+    q: &Query,
+    m: &Measurement,
+    col: usize,
+    now: i64,
+    budget: &mut Budget<'_>,
+) -> Result<bool> {
+    let df = within(frame(q, m, false)?, m, bounds(q, now))?
+        .filter(column(m, col).is_not_null())
+        .and_then(|d| d.select(vec![column(m, m.view.time)]))
+        .and_then(|d| d.limit(0, Some(1)))
+        .map_err(df_error)?;
+    let mut found = false;
+    stream(df, &[Kind::Time], budget, |_, _| {
+        found = true;
+        Ok(())
+    })
+    .await?;
+    Ok(found)
+}
+/// Names of the measurements in a stored query and which of the given columns
+/// they use, from one scan.
+pub(super) async fn usage(
+    m: &Measurement,
+    by: usize,
+    names: Option<&BTreeSet<String>>,
+    cols: &[usize],
+    bounds: (i64, i64),
+    budget: &mut Budget<'_>,
+) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+    let mut df = empty_context()?
+        .read_table(m.provider())
+        .map_err(df_error)?;
+    df = within(df, m, bounds)?
+        .filter(column(m, m.view.time).is_not_null())
+        .map_err(df_error)?;
+    if let Some(names) = names {
+        let list = names.iter().map(|n| lit(n.clone())).collect();
+        df = df
+            .filter(column(m, by).in_list(list, false))
+            .map_err(df_error)?;
+    }
+    let counts = cols
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let x = if m.schema.columns[c].role == crate::schema::Role::Tag {
+                tag(m, c)
+            } else {
+                column(m, c)
+            };
+            count(x).alias(format!("__c{i}"))
+        })
+        .collect();
+    let df = df
+        .aggregate(vec![column(m, by).alias("__name")], counts)
+        .map_err(df_error)?;
+    let mut kinds = vec![Kind::Text];
+    kinds.resize(cols.len() + 1, Kind::I64);
+    let mut found = BTreeMap::new();
+    stream(df, &kinds, budget, |row, budget| {
+        let Some(name) = row[0].text().filter(|n| !n.is_empty()) else {
+            return Ok(());
+        };
+        budget.spend(128 + name.len() + cols.len() * 16)?;
+        if found.len() >= MAX_GROUPS {
+            return Err(Error::limit("too many measurements"));
+        }
+        let used = cols
+            .iter()
+            .zip(&row[1..])
+            .filter(|(_, n)| **n != Value::Int(0))
+            .map(|(&c, _)| c)
+            .collect();
+        found.insert(name.to_owned(), used);
+        Ok(())
+    })
+    .await?;
+    Ok(found)
+}
+
 pub(super) async fn exists(q: &Query, m: &Measurement, budget: &mut Budget<'_>) -> Result<bool> {
     let df = frame(q, m, true)?
         .select(vec![column(m, m.view.time)])
@@ -171,15 +299,15 @@ pub(super) async fn tag_values(
     budget: &mut Budget<'_>,
 ) -> Result<Vec<Row>> {
     let mut values = BTreeSet::new();
-    for tag in m.view.tags.iter().filter(|t| keys.matches(&t.alias)) {
+    for key in m.view.tags.iter().filter(|t| keys.matches(&t.alias)) {
         let df = frame(q, m, true)?
-            .select(vec![column(m, tag.idx)])
+            .select(vec![tag(m, key.idx).alias("__tag")])
             .and_then(DataFrame::distinct)
             .map_err(df_error)?;
         stream(df, &[Kind::Text], budget, |mut row, budget| {
             if let Some(Value::Text(s)) = row.pop() {
-                budget.spend(128 + tag.alias.len() + s.len())?;
-                values.insert((tag.alias.clone(), s));
+                budget.spend(128 + key.alias.len() + s.len())?;
+                values.insert((key.alias.clone(), s));
                 if values.len() > MAX_ROWS {
                     return Err(Error::limit("too many tag values"));
                 }
@@ -252,7 +380,7 @@ pub(super) async fn select(
     let mut by: Vec<_> = tags
         .values()
         .enumerate()
-        .map(|(j, &i)| column(m, i).alias(format!("__tag{j}")))
+        .map(|(j, &i)| tag(m, i).alias(format!("__tag{j}")))
         .collect();
     let mut kinds = vec![Kind::Text; by.len()];
     if raw {

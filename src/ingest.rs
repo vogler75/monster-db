@@ -3,6 +3,7 @@
 use crate::{
     engine::{Change, Command, MAX_COMMAND, MAX_MUTATIONS, Mutation, State},
     error::{Error, Result},
+    influx::names::{Class, MEASUREMENT, Target, field_name},
     schema::{Column, Key, MAX_COLUMNS, Role, Schema},
     table::Table,
     value::{Kind, Row, Value},
@@ -143,6 +144,64 @@ struct Packet<'a> {
     points: Vec<Vec<(usize, Value)>>,
 }
 impl Packet<'_> {
+    /// Store a field of a shared table in the column for its kind of value and
+    /// clear the others, so that a point holds one value per field.
+    fn field(&mut self, name: &str, v: Value, values: &mut Vec<(usize, Value)>) -> Result<()> {
+        const LIMIT: u64 = 1 << 53;
+        let v = match v {
+            Value::Int(n) if n.unsigned_abs() <= LIMIT => Value::Float(n as f64),
+            Value::Uint(n) if n <= LIMIT => Value::Float(n as f64),
+            Value::Int(_) | Value::Uint(_) => {
+                return Err(Error::new(
+                    "22003",
+                    format!("integer field {name} is not exact as a float"),
+                ));
+            }
+            v => v,
+        };
+        if let Some(c) = self.columns.iter().find(|c| c.name == name)
+            && c.role != Role::Field
+        {
+            return Err(Error::invalid(format!(
+                "{name} is not a field of this table"
+            )));
+        }
+        let class = v
+            .kind()
+            .and_then(Class::of)
+            .ok_or_else(|| Error::invalid("missing field"))?;
+        values.push(self.bind(&class.column(name), v, Role::Field)?);
+        for other in [Class::Number, Class::Text, Class::Bool] {
+            if other != class
+                && let Some(i) = self.columns.iter().position(|c| {
+                    c.role == Role::Field
+                        && c.name == other.column(name)
+                        && Class::of(c.kind) == Some(other)
+                        && c.nullable
+                })
+            {
+                values.push((i, Value::Null));
+            }
+        }
+        Ok(())
+    }
+    fn tag(&mut self, name: &str, value: &str) -> Result<(usize, Value)> {
+        if name == MEASUREMENT {
+            return Err(Error::invalid(
+                "the tag measurement is reserved in a shared table",
+            ));
+        }
+        if self
+            .columns
+            .iter()
+            .any(|c| c.role == Role::Field && field_name(c) == name)
+        {
+            return Err(Error::invalid(format!(
+                "{name} is already a field of this table"
+            )));
+        }
+        self.bind(name, Value::Text(value.into()), Role::Tag)
+    }
     fn bind(&mut self, name: &str, v: Value, role: Role) -> Result<(usize, Value)> {
         if name == "time" || name.contains('\0') {
             return Err(Error::invalid("reserved or invalid key"));
@@ -178,7 +237,17 @@ impl Packet<'_> {
 }
 pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Result<Command> {
     let scale = precision(unit)?;
-    let database = state.database(db)?;
+    let (database, target) = state.influx(db)?;
+    let shared = match target {
+        Target::Database => None,
+        Target::Table(t) => Some(database.table(t)?),
+        Target::Query(_) => {
+            return Err(Error::new(
+                "25006",
+                format!("Influx database {db} is a read-only query"),
+            ));
+        }
+    };
     let mut packets = BTreeMap::new();
     // The Line Protocol parser splits on LF and treats a preceding CR as data.
     let normalized;
@@ -194,8 +263,9 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
         }
         let line = result
             .map_err(|_| Error::invalid(format!("invalid Line Protocol at point {}", n + 1)))?;
-        let name = line.series.measurement.as_str();
-        let original = database.tables.get(name);
+        let measurement = line.series.measurement.as_str();
+        let name = shared.map_or(measurement, |t| &t.schema.name);
+        let original = shared.or_else(|| database.tables.get(name));
         if state.dual.is_some() {
             let t = original.ok_or_else(|| {
                 Error::invalid("create the time-series table on the catalog owner before ingesting")
@@ -232,8 +302,15 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
             Value::Time(time),
         )];
         let mut seen = HashSet::new();
+        if shared.is_some() {
+            values.push(packet.bind(MEASUREMENT, Value::Text(measurement.into()), Role::Tag)?);
+        }
         for (k, v) in line.series.tag_set.unwrap_or_default() {
-            let (i, value) = packet.bind(k.as_str(), Value::Text(v.as_str().into()), Role::Tag)?;
+            let (i, value) = if shared.is_some() {
+                packet.tag(k.as_str(), v.as_str())?
+            } else {
+                packet.bind(k.as_str(), Value::Text(v.as_str().into()), Role::Tag)?
+            };
             if !seen.insert(i) {
                 return Err(Error::invalid("duplicate tag"));
             }
@@ -247,7 +324,11 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
                 FieldValue::F64(f) => Value::Float(f),
                 FieldValue::String(s) => Value::Text(s.as_str().into()),
             };
-            values.push(packet.bind(k.as_str(), value, Role::Field)?);
+            if shared.is_some() {
+                packet.field(k.as_str(), value, &mut values)?;
+            } else {
+                values.push(packet.bind(k.as_str(), value, Role::Field)?);
+            }
         }
         packet.points.push(values);
     }
@@ -299,7 +380,7 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
     if changes.is_empty() {
         return Err(Error::invalid("empty Line Protocol batch"));
     }
-    let mut cmd = Command::new(db, state.index, changes);
+    let mut cmd = Command::new(&database.name, state.index, changes);
     cmd.issued = now;
     cmd.catalog = ddl.then_some(database.revision);
     cmd.check_size()?;
@@ -399,6 +480,7 @@ mod tests {
             patterns: vec![],
             sets: vec![],
             key: None,
+            present: Vec::new(),
         };
         for s in [
             &s,

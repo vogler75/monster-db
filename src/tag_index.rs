@@ -73,8 +73,12 @@ impl Table {
             return Ok(());
         }
         let mut index = load(&path)
-            .filter(|i| i.series.iter().all(|s| s.len() == tags.len()))
+            .filter(|i| i.series.iter().all(|s| s.len() <= tags.len()))
             .unwrap_or_default();
+        // New tags come last and are absent in all earlier segments.
+        for s in &mut index.series {
+            s.resize(tags.len(), String::new());
+        }
         // Reuse only an exact prefix. A reordered backfill or replacement
         // invalidates all postings and the union of series.
         if index.runs.len() > self.runs.len()

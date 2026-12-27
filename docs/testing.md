@@ -52,6 +52,8 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/parquet.mjs` | Use [PyArrow](../tests/clients/parquet_check.py) to read the stopped replicas independently and verify compression, document metadata, large integers, UTC nanoseconds and exact decimals |
 | `node api/gateway.mjs` | HAProxy routing through an election and a network partition |
 
+`python scripts/test_import_events.py` imports synthetic SCADA exports into a shared table on a disposable debug server and queries them through InfluxQL.
+
 Each lab creates unique directories and ports, stops its own processes and preserves failed lab directories for diagnosis. `KEEP_MONSTERDB_LAB=1` also keeps successful labs. Treat saved lab files as private because they can contain disposable keys. For a longer repeatable run set `MDB_SEED=42` and `MDB_ROUNDS=300` before invoking `node api/consistency.mjs`.
 
 ### External client and browser setup

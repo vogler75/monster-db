@@ -3,6 +3,7 @@
 //! patches can read pinned pages and recompute projections after merging.
 use crate::{
     error::{Error, Result},
+    influx::names::{InfluxName, Target, check_layout},
     schema::{Key, Schema, View, validate_name},
     storage::{Block, Segment, hex},
     table::{Table, TableImage},
@@ -26,6 +27,7 @@ pub struct Database {
     pub revision: u64,
     pub tables: BTreeMap<String, Table>,
     pub views: BTreeMap<String, View>,
+    pub influx: BTreeMap<String, InfluxName>,
 }
 impl Database {
     pub(crate) fn segments<'a>(
@@ -46,6 +48,7 @@ impl Database {
             revision: 1,
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
+            influx: BTreeMap::new(),
         }
     }
     pub fn id(&self) -> String {
@@ -180,6 +183,11 @@ pub enum Change {
     /// Remember a rejected management operation for idempotent retries.
     Reject(Error),
     Bulk(crate::bulk::Import),
+    CreateInflux(InfluxName),
+    DropInflux {
+        name: String,
+        id: String,
+    },
     /// Remove the database of the command with all tables and measurements.
     DropDatabase,
     /// Typed fields prior to any default filling. Never executed outside a journal batch.
@@ -272,6 +280,8 @@ pub struct DatabaseImage {
     pub revision: u64,
     pub tables: Vec<TableImage>,
     pub views: BTreeMap<String, View>,
+    #[serde(default)]
+    pub influx: BTreeMap<String, InfluxName>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
@@ -336,6 +346,7 @@ impl Image {
                 d.observation_fields = j.fields.clone();
             }
             d.views = db.views.clone();
+            d.influx = db.influx.clone();
             d.revision = db.revision;
             d.tables = pool.install(|| {
                 db.tables
@@ -451,6 +462,16 @@ impl State {
                 if self.databases.contains_key(&cmd.db) {
                     return Err(Error::new("42P04", "database already exists"));
                 }
+                if self
+                    .databases
+                    .values()
+                    .any(|d| d.influx.contains_key(&cmd.db))
+                {
+                    return Err(Error::new(
+                        "42P04",
+                        "an Influx database with this name already exists",
+                    ));
+                }
                 let db = Database::new(&cmd.db);
                 applied.resource = Some(db.id());
                 applied.revision = Some(db.revision);
@@ -482,11 +503,29 @@ impl State {
                 applied.revision = Some(cfg.revision);
                 continue;
             }
+            if let Change::CreateInflux(n) = c {
+                validate_name(&n.name)?;
+                self.check_influx_name(&cmd.db, &n.name)?;
+            }
             let db = self
                 .databases
                 .get_mut(&cmd.db)
                 .ok_or_else(|| Error::new("3D000", "unknown database"))?;
             match c {
+                Change::CreateInflux(n) => {
+                    if let Target::Table(t) = &n.target {
+                        check_layout(&db.table(t)?.schema)?;
+                    }
+                    db.influx.insert(n.name.clone(), n.clone());
+                    applied.resource = Some(n.id.clone());
+                }
+                Change::DropInflux { name, id } => {
+                    if db.influx.get(name).is_none_or(|n| n.id != *id) {
+                        return Err(Error::conflict());
+                    }
+                    db.influx.remove(name);
+                    applied.resource = Some(id.clone());
+                }
                 Change::Journal(_) | Change::Observe(_) | Change::Resolve(_) => {
                     return Err(Error::invalid(
                         "unexpected internal active-active operation",
@@ -505,6 +544,7 @@ impl State {
                     }
                     let mut meta = b.meta.clone();
                     meta.version = self.index;
+                    t.learn(&b.measurements);
                     applied.affected += t.attach(
                         meta,
                         b.block
@@ -539,10 +579,19 @@ impl State {
                                 "only additive schema changes are supported",
                             ));
                         }
-                        if !old.runs.is_empty() {
-                            return Err(Error::unsupported("cannot alter bulk series schema"));
+                        // Sealed segments keep their columns and read added
+                        // ones as NULL, which only suits optional plain columns.
+                        if !old.runs.is_empty()
+                            && s.columns[old.schema.columns.len()..]
+                                .iter()
+                                .any(|c| !c.nullable || c.generated.is_some())
+                        {
+                            return Err(Error::unsupported(
+                                "a table with bulk history only accepts optional columns",
+                            ));
                         }
                         old.schema = Arc::new(s.clone());
+                        old.directory = Default::default();
                     } else {
                         if expected.is_some() {
                             return Err(Error::conflict());
@@ -567,6 +616,7 @@ impl State {
                     if t.schema.id != *id || t.schema.revision != *revision {
                         return Err(Error::conflict());
                     }
+                    db.check_unused(name)?;
                     if db.views.values().any(|v| {
                         v.table == *name && v.read_only
                             || v.join.as_ref().is_some_and(|j| j.table == *name)
@@ -603,6 +653,9 @@ impl State {
                     }
                     if v.id != *id || v.revision != *revision {
                         return Err(Error::conflict());
+                    }
+                    if v.join.is_some() {
+                        db.check_unused(name)?;
                     }
                     db.views.remove(name);
                     applied.resource = Some(id.clone());
@@ -706,6 +759,7 @@ impl State {
                     name: db.name.clone(),
                     revision: db.revision,
                     views: db.views.clone(),
+                    influx: db.influx.clone(),
                     tables: db.tables.values().map(Table::image).collect(),
                 })
                 .collect(),
@@ -738,7 +792,8 @@ impl State {
         self.receipts.hash_into(&mut hash)?;
         for db in self.databases.values() {
             hash.update(
-                rmp_serde::to_vec(&(&db.name, db.revision, &db.views)).map_err(Error::internal)?,
+                rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx))
+                    .map_err(Error::internal)?,
             );
             for t in db.tables.values() {
                 t.hash_into(&mut hash, scan)?;

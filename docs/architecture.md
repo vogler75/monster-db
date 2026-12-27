@@ -122,6 +122,54 @@ The adapter resolves the view, plans the time filter, groups by minute and machi
 
 Verify the adapter's supported InfluxQL expressions and response format with a real [Grafana test](testing.md).
 
+#### Influx database names
+
+The name an Influx client sends as `db` can point to three targets. `SHOW DATABASES` lists all names the user may read.
+
+| Statement | A measurement is | Access |
+|---|---|---|
+| None, or `CREATE INFLUX DATABASE plant_old ON DATABASE scada` for a second name | A table | Read and write |
+| `CREATE INFLUX DATABASE plant ON TABLE plant_data` | A value in the column `measurement` of one table | Read and write |
+| `CREATE INFLUX DATABASE machines_ro AS SELECT …` | A value in the result column `measurement` | Read only |
+
+Run the statement in the MonsterDB database that owns the data. A name is unique in the cluster. It may equal its own MonsterDB database and then replaces the default for Influx clients, so `scada` can mean the table `events` in the database `scada`. Permissions are those of the MonsterDB database. `DROP INFLUX DATABASE plant` removes only the name. A table cannot be dropped while a name uses it. Names do not affect PromQL, where a shared table provides metrics such as `plant_data_value{measurement="Door.State"}`.
+
+**Shared table.** A missing table is created in the same commit with `time`, `measurement`, `value DOUBLE PRECISION` and `value_text TEXT`. Append `TAGS ("Type", site)` to create further tags at once. An existing time-series table needs `measurement TEXT NOT NULL` as its first tag. New Influx tags and fields add columns on their first write.
+
+| Written value | Column |
+|---|---|
+| `value=1.5`, `value=2i`, `value=2u` | `value DOUBLE PRECISION`. Integers beyond 2^53 are rejected. |
+| `value="ON"` | `value_text TEXT` |
+| `value=true` | `value_bool BOOLEAN` |
+
+- **One field.** Influx clients see a single field `value`. `SELECT value` returns the first kind found among the selected rows, in the order number, text, Boolean. Use `value::float`, `value::string` or `value::boolean` to choose one.
+- **Functions and conditions.** `mean`, `sum`, `min`, `max`, `spread` and `stddev` use numbers. A condition uses the column that fits its literal.
+- **Overwriting.** A point holds one kind per field. Writing text over a number clears the number. Omitted fields keep their value.
+- **Discovery.** Each measurement shows only the tags and fields it has ever used.
+- **Reserved names.** A client tag cannot be called `measurement`. One name cannot be a tag in one measurement and a field in another.
+
+`ALTER TABLE plant_data ADD TAG COLUMN site` adds an optional tag with SQL.
+
+**Read-only query.** Any tables can be read through Influx if a query returns this layout. It copies no data.
+
+```sql
+CREATE INFLUX DATABASE machines_ro AS
+SELECT l.recorded_at AS time, l.sensor AS measurement, m.site,
+       l.reading AS value, l.state AS value_text
+FROM sensor_log AS l
+JOIN machines AS m ON m.id = l.machine_id;
+```
+
+| Result column | Role |
+|---|---|
+| `time`, `TIMESTAMPTZ` | Required time |
+| `measurement`, `TEXT` | Required measurement name |
+| Any number | Number field, read as a float |
+| `<field>_text`, `TEXT` and `<field>_bool`, `BOOLEAN` | Text and Boolean values of `<field>` |
+| Any other `TEXT` | Tag. An empty value counts as absent. |
+
+Other types, `SELECT *` and parameters are rejected. Rows without a time or measurement are skipped. If a source table changes so that the result columns differ, create the name again. Time and tag filters reach the storage only where the result column is a plain table column. Wildcards, `SHOW MEASUREMENTS` and the other discovery statements scan the result, so prefer a shared table for large data.
+
 #### Existing SQL tables as measurements
 
 Both paths use the same external contract. A measurement has exactly one non-null timestamp, zero or more text tags and at least one typed field. MonsterDB registers a view automatically for native time series. An existing SQL table can participate through an explicitly registered read-only view. This requires no renaming or copying of stored data.

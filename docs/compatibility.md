@@ -83,13 +83,23 @@ Grafana can use its InfluxDB data source in InfluxQL mode. Set the database, HTT
 | `GET /ping` | HTTP 204 with Influx profile and MonsterDB version headers |
 | `POST /write?db=lab&precision=s` | UTF-8 Line Protocol. Gzip input is accepted. HTTP 204 indicates a committed batch. |
 | `GET /query`, `POST /query` | Supply `q`, optional `db` and `epoch` as query parameters or form data. One result per statement. Quoted sources, `autogen`, aliases, regex filters, tag and time predicates, optional grouping, limits and offsets. |
+| Database names | A name can point to a MonsterDB database, one shared table or a read-only query. See [Influx database names](architecture.md#influx-database-names). |
 | Discovery | `SHOW DATABASES`, `SHOW RETENTION POLICIES`, `SHOW MEASUREMENTS`, `SHOW FIELD KEYS`, `SHOW TAG KEYS` and `SHOW TAG VALUES` |
 | Aggregates | `mean`, `sum`, `count`, `min`, `max`, `first`, `last`, `spread` and `stddev` |
+| Math | `+`, `-`, `*`, `/`, `%` and parentheses on fields and aggregates in `SELECT`, for example `"value" * -1` or `mean("value") / 1000`. See [math in SELECT](#math-in-select). |
 | Windows | `GROUP BY time(duration, offset)` with an optional offset and tag keys. Gap policies include `fill(null)`, `fill(none)`, `fill(previous)`, `fill(linear)` and numeric constants. |
 
 The default time unit for writes is nanoseconds. Supported units include `ns`, `us`, `ms`, `s`, `m` and `h`. Omitted timestamps use one server timestamp per batch. For repeated points, the last supplied value of each field wins. Reordering tags preserves the key. Strings remain text unless a document field was declared explicitly. Generated columns cannot be written directly. The first valid batch can create a native measurement and columns. A bad point rejects the **whole batch**, including its schema changes. The default retention policy name is `autogen` and there is no automatic expiration of measurements.
 
 Use a 16 MiB maximum HTTP body and the commit limits above. The query evaluator has a 64 MiB working budget, up to 50,000 series groups and bounds on output points and buckets. Limit time windows on large datasets. Chunked results, arbitrary InfluxQL, Flux and InfluxDB 2 or 3 management APIs are outside this profile.
+
+### Math in SELECT
+
+Without `AS`, the column is named after the fields and functions used, such as `value`, `mean` or `a_b`. `fill()` applies before the math, so `mean(v) * 2` with `fill(1)` gives 2 in an empty window. A missing operand gives null. Integers divide as floats and division by zero gives 0.
+
+Unlike InfluxDB 1.8, an integer overflow is an error, unsigned fields can become negative and always divide as floats, and a float `% 0` gives null.
+
+Math inside a function such as `mean(v * 2)`, on wildcards or in `WHERE`, and functions such as `abs()` are not supported.
 
 ## Prometheus query profile
 

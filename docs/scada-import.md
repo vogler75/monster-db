@@ -20,6 +20,37 @@ To restart existing storage from PowerShell, run the following command once the 
 & D:\MonsterDB\bin\monsterdb.exe serve --config D:\MonsterDB\single\node.yaml
 ```
 
+## Import all tags into one table
+
+[import_events.py](../scripts/import_events.py) loads a folder of daily and monthly exports into one [shared table](architecture.md#influx-database-names). The source tag becomes the measurement and `type` the tag `"Type"`. Numbers go to `value` and texts to `value_text`. Create the Influx name once in database `scada`:
+
+```sql
+CREATE INFLUX DATABASE scada ON TABLE events;
+```
+
+Then run the import on the server host with PyArrow and psycopg 3:
+
+```powershell
+python scripts/import_events.py T:\export\data --until 2026-12-26 --cache D:\MonsterDB\logs\scan.json --dry-run
+python scripts/import_events.py T:\export\data --until 2026-12-26 --cache D:\MonsterDB\logs\scan.json
+```
+
+The first command checks every file and lists the measurements. The second one also creates a missing table or `"Type"` tag.
+
+- **Open exports.** Set `--until` to the last complete day. A segment seals its time range, so rows added to a day later cannot be imported.
+- **Live data.** History stops at the first live row of the table. Import first, then start live writes.
+- **Speed.** Six uploads run in parallel, each using about one core of the server. Change this with `--jobs`.
+- **Repeat.** Run the same command again after an interruption. Committed segments are recognized by their hash.
+- **Several folders.** List them one after another. A file name found in more than one is read from the first.
+- **Damaged files.** The import stops before writing. `--recover-file NAME` skips the unreadable row groups of a named file.
+- **Rows without a value** are left out. For repeated points the last row wins.
+
+Influx clients then use database `scada`:
+
+```influxql
+SELECT mean("value") FROM "Meter_Input.Watt" WHERE time > now() - 1h GROUP BY time(1m)
+```
+
 ## Generic native import
 
 Both layouts use the same [native bulk endpoint and schema validator](bulk-import.md). The loader assigns duplicate labels and converts nonfinite readings before sending the file. The server treats these as ordinary columns.
@@ -79,7 +110,7 @@ GROUP BY tag ORDER BY tag;
 
 The generic loader uses the local admin port. `POST /bulk?db=<database>&table=<table>` accepts a compressed batch, validates schema and unique point keys and replicates the bytes through Raft. GET returns the committed inventory for retry. Each voter publishes a checksummed segment in its own tables directory. Checkpoints, snapshot transfer and backups include these segments. Staging is unnecessary for queries or recovery. Keep it for import verification. A fresh retry skips matching content hashes.
 
-The original SCADA layout uses timestamp, tag, type and occurrence as the key. Occurrence starts at 1 per matching group. The sentinel column records nonfinite numeric readings, with NULL in the numeric field. Source filename and original timestamp fields remain available. Historical batches seal their inclusive time ranges. Normal inserts into other ranges remain available. In-place corrections inside sealed ranges and schema changes on this table are unsupported. Use a separate table for benchmarks of point updates. Bulk throughput measures compressed import, distinct from line protocol throughput.
+The original SCADA layout uses timestamp, tag, type and occurrence as the key. Occurrence starts at 1 per matching group. The sentinel column records nonfinite numeric readings, with NULL in the numeric field. Source filename and original timestamp fields remain available. Historical batches seal their inclusive time ranges. Normal inserts into other ranges remain available. In-place corrections inside sealed ranges are unsupported. Use a separate table for benchmarks of point updates. Bulk throughput measures compressed import, distinct from line protocol throughput.
 
 ## Optional legacy archive
 

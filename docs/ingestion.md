@@ -67,6 +67,23 @@ Four lines produce three points. Within a measurement the key is **timestamp plu
 - Supported precision values are `ns` (default), `us`, `ms`, `s`, `m` and `h`. For milliseconds use `precision=ms` and a timestamp such as `1735689600000`. All lines without a timestamp share one server time per request. Supply device timestamps to preserve successive samples with the same tags.
 - To compress a batch, gzip the entire UTF-8 body and send `Content-Encoding: gzip`. Keep the original line breaks.
 
+### One table for many measurements
+
+By default each measurement becomes its own table. For many small measurements with the same fields, such as SCADA tags, give an Influx database name to one shared table. Run this SQL in the MonsterDB database that will hold it:
+
+```sql
+CREATE INFLUX DATABASE plant ON TABLE plant_data;
+```
+
+This creates `plant_data` if it is missing. Then write to `db=plant` as usual:
+
+```text
+Meter_Input.Watt,site=A value=812.5 1735689600000000000
+Door.State,site=A value="OPEN" 1735689600000000000
+```
+
+Both lines become rows of `plant_data`. The column `measurement` holds the name, `value` the number and `value_text` the text. Influx clients still see two measurements with one field `value`. See [Influx database names](architecture.md#influx-database-names) for the layout, mixed values and read-only queries.
+
 ## SQL inserts
 
 Connect with `psql -h 127.0.0.1 -p 8087 -U lab -d lab` or a [supported driver](compatibility.md). The [web SQL editor](management.md#changes-in-the-query-editor) runs single changes. Use autocommit for DDL and time-series inserts.

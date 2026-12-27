@@ -1,5 +1,6 @@
 //! Deliberately small, read-only InfluxQL grammar. Delimiters in strings,
 //! regular expressions and quoted identifiers never split statements.
+use super::names::Class;
 use crate::{
     error::{Error, Result},
     value::{self, Value},
@@ -14,6 +15,28 @@ enum Token {
     String(String),
     Regex(Regex),
     Op(String),
+}
+impl std::fmt::Display for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Word(s) | Self::Op(s) => write!(f, "{s}"),
+            Self::Ident(s) => write!(f, "\"{s}\""),
+            Self::String(s) => write!(f, "'{s}'"),
+            Self::Regex(r) => write!(f, "/{r}/"),
+        }
+    }
+}
+/// A slash after an operand divides. Anywhere else it starts a regular
+/// expression, as in `FROM /cpu.*/` or `=~ /a|b/`.
+fn ends_operand(token: Option<&Token>) -> bool {
+    match token {
+        Some(Token::Ident(_)) => true,
+        Some(Token::Op(s)) => s == ")",
+        Some(Token::Word(s)) => !["select", "from", "by"]
+            .iter()
+            .any(|k| s.eq_ignore_ascii_case(k)),
+        _ => false,
+    }
 }
 fn lex(s: &str) -> Result<VecDeque<Token>> {
     if s.len() > 256 * 1024 || s.contains('\0') {
@@ -30,6 +53,7 @@ fn lex(s: &str) -> Result<VecDeque<Token>> {
         }
         let mut v = String::new();
         let token = match c {
+            '/' if ends_operand(tokens.back()) => Token::Op("/".into()),
             '\'' | '"' | '/' => {
                 loop {
                     let ch = chars
@@ -61,7 +85,7 @@ fn lex(s: &str) -> Result<VecDeque<Token>> {
                     ),
                 }
             }
-            '(' | ')' | ',' | '.' | '*' | ';' | '+' | '-' | '=' | '!' | '>' | '<' | ':' => {
+            '(' | ')' | ',' | '.' | '*' | '%' | ';' | '+' | '-' | '=' | '!' | '>' | '<' | ':' => {
                 if c == '-' && chars.peek() == Some(&'-') {
                     for x in chars.by_ref() {
                         if x == '\n' {
@@ -159,10 +183,35 @@ impl Function {
         })
     }
 }
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Operator {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+#[derive(Debug)]
+pub enum Expr {
+    Literal(Value),
+    /// A column or an aggregate of one. Wildcards only occur outside math.
+    Column(Function, Name, Option<Class>),
+    Neg(Box<Expr>),
+    Binary(Box<Expr>, Operator, Box<Expr>),
+}
+impl Expr {
+    fn operand(self) -> Result<Box<Self>> {
+        if matches!(self, Self::Column(_, Name::All | Name::Pattern(_), _)) {
+            return Err(Error::invalid(
+                "InfluxQL math does not support wildcards or regular expressions",
+            ));
+        }
+        Ok(Box::new(self))
+    }
+}
 #[derive(Debug)]
 pub struct Item {
-    pub func: Function,
-    pub column: Name,
+    pub expr: Expr,
     pub alias: Option<String>,
 }
 #[derive(Debug)]
@@ -222,9 +271,29 @@ pub fn duration(mut s: &str) -> Result<i64> {
     }
     Ok(total)
 }
+// Expressions are evaluated and dropped recursively.
+const MAX_OPERATORS: usize = 64;
+
+/// An unquoted word that is a number rather than a column name.
+fn number(s: &str) -> Option<Value> {
+    if !s.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    if let Ok(i) = s.parse() {
+        Some(Value::Int(i))
+    } else if let Ok(i) = s.parse() {
+        Some(Value::Uint(i))
+    } else {
+        s.parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite())
+            .map(Value::Float)
+    }
+}
 struct Parser {
     tokens: VecDeque<Token>,
     now: i64,
+    operators: usize,
 }
 impl Parser {
     fn next(&mut self) -> Result<Token> {
@@ -349,9 +418,8 @@ impl Parser {
         if col.eq_ignore_ascii_case("time") {
             col = "time".into()
         }
-        if self.eat("::") && !self.eat("tag") {
-            self.need("field")?
-        }
+        // The literal already determines the kind of value to compare.
+        self.class()?;
         let Token::Op(op) = self.next()? else {
             return Err(Error::syntax("expected comparison"));
         };
@@ -428,36 +496,112 @@ impl Parser {
         }
         Ok(source)
     }
+    fn operator(&mut self, choices: &[(&str, Operator)]) -> Result<Option<Operator>> {
+        for (symbol, op) in choices {
+            if self.eat(symbol) {
+                self.count_operator()?;
+                return Ok(Some(*op));
+            }
+        }
+        Ok(None)
+    }
+    fn count_operator(&mut self) -> Result<()> {
+        self.operators += 1;
+        if self.operators > MAX_OPERATORS {
+            return Err(Error::limit("too many operators in one SELECT expression"));
+        }
+        Ok(())
+    }
+    fn sum(&mut self, depth: usize) -> Result<Expr> {
+        let mut left = self.product(depth)?;
+        while let Some(op) = self.operator(&[("+", Operator::Add), ("-", Operator::Sub)])? {
+            let right = self.product(depth)?;
+            left = Expr::Binary(left.operand()?, op, right.operand()?);
+        }
+        Ok(left)
+    }
+    fn product(&mut self, depth: usize) -> Result<Expr> {
+        let mut left = self.operand(depth)?;
+        while let Some(op) = self.operator(&[
+            ("*", Operator::Mul),
+            ("/", Operator::Div),
+            ("%", Operator::Rem),
+        ])? {
+            let right = self.operand(depth)?;
+            left = Expr::Binary(left.operand()?, op, right.operand()?);
+        }
+        Ok(left)
+    }
+    fn operand(&mut self, depth: usize) -> Result<Expr> {
+        if depth >= 24 {
+            return Err(Error::limit("SELECT expression nesting too deep"));
+        }
+        if self.eat("-") {
+            self.count_operator()?;
+            return Ok(Expr::Neg(self.operand(depth + 1)?.operand()?));
+        }
+        if self.eat("+") {
+            self.count_operator()?;
+            return Ok(*self.operand(depth + 1)?.operand()?);
+        }
+        if self.eat("(") {
+            let expr = self.sum(depth + 1)?;
+            self.need(")")?;
+            return Ok(expr);
+        }
+        if let Some(Token::Word(s)) = self.tokens.front()
+            && let Some(value) = number(s)
+        {
+            self.tokens.pop_front();
+            return Ok(Expr::Literal(value));
+        }
+        let first = self.name()?;
+        if self.eat("(") {
+            let Name::Literal(f) = first else {
+                return Err(Error::syntax("expected function name"));
+            };
+            let func = Function::parse(&f)?;
+            let column = self.name()?;
+            let class = self.class()?;
+            if !self.eat(")") {
+                return Err(Error::unsupported(format!(
+                    "{f}() takes one field, without math or nested functions"
+                )));
+            }
+            return Ok(Expr::Column(func, column, class));
+        }
+        let class = self.class()?;
+        Ok(Expr::Column(Function::Raw, first, class))
+    }
+    /// `::field` and `::tag` add nothing here. A type selects one kind of value.
+    fn class(&mut self) -> Result<Option<Class>> {
+        if !self.eat("::") || self.eat("tag") || self.eat("field") {
+            return Ok(None);
+        }
+        for (name, class) in [
+            ("float", Class::Number),
+            ("string", Class::Text),
+            ("boolean", Class::Bool),
+        ] {
+            if self.eat(name) {
+                return Ok(Some(class));
+            }
+        }
+        Err(Error::unsupported(
+            "expected ::field, ::tag, ::float, ::string or ::boolean",
+        ))
+    }
     fn items(&mut self) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         loop {
-            let first = self.name()?;
-            let (func, column) = if self.eat("(") {
-                let Name::Literal(f) = first else {
-                    return Err(Error::syntax("expected function name"));
-                };
-                let c = self.name()?;
-                if self.eat("::") {
-                    self.need("field")?
-                }
-                self.need(")")?;
-                (Function::parse(&f)?, c)
-            } else {
-                if self.eat("::") && !self.eat("tag") {
-                    self.need("field")?
-                }
-                (Function::Raw, first)
-            };
+            self.operators = 0;
+            let expr = self.sum(0)?;
             let alias = if self.eat("as") {
                 Some(self.ident()?)
             } else {
                 None
             };
-            items.push(Item {
-                func,
-                column,
-                alias,
-            });
+            items.push(Item { expr, alias });
             if !self.eat(",") {
                 break;
             }
@@ -556,7 +700,10 @@ impl Parser {
                 }
             }
         } else if select {
-            return Err(Error::syntax("SELECT requires FROM"));
+            return Err(Error::syntax(match self.tokens.front() {
+                None => "SELECT requires FROM".to_owned(),
+                Some(token) => format!("unexpected {token} in SELECT, expected FROM"),
+            }));
         }
         match &mut action {
             Action::TagValues(name) => {
@@ -646,6 +793,7 @@ pub fn parse(s: &str, now: i64) -> Result<Vec<Query>> {
     let mut p = Parser {
         tokens: lex(s)?,
         now,
+        operators: 0,
     };
     let mut out = vec![];
     while !p.tokens.is_empty() {
@@ -675,6 +823,66 @@ mod tests {
         assert!(q[1].sources[0].matches("hot;c"));
         assert_eq!(q[1].window, Some((60_000_000_000, -1_000_000_000)));
         assert_eq!(duration("3h30m").unwrap(), 12_600_000_000_000);
+    }
+    #[test]
+    fn math() {
+        fn show(e: &Expr) -> String {
+            match e {
+                Expr::Literal(v) => v.to_string(),
+                Expr::Column(Function::Raw, Name::Literal(n), _) => n.clone(),
+                Expr::Column(f, Name::Literal(n), _) => format!("{f:?}({n})"),
+                Expr::Column(_, n, _) => format!("{n:?}"),
+                Expr::Neg(e) => format!("-{}", show(e)),
+                Expr::Binary(a, op, b) => format!("({} {op:?} {})", show(a), show(b)),
+            }
+        }
+        for (s, want) in [
+            (r#""value"  *-1"#, "(value Mul -1)"),
+            ("value*-1", "(value Mul -1)"),
+            ("value-1", "(value Sub 1)"),
+            (r#""value" / 1000"#, "(value Div 1000)"),
+            ("value/2/4", "((value Div 2) Div 4)"),
+            ("a + b * 2 - c % 3", "((a Add (b Mul 2)) Sub (c Rem 3))"),
+            ("(a + b) / (2)", "((a Add b) Div 2)"),
+            ("-mean(v) / 1.5", "(-Mean(v) Div 1.5)"),
+            ("max(v)-min(v)", "(Max(v) Sub Min(v))"),
+            ("a::field * 2", "(a Mul 2)"),
+        ] {
+            let q = parse(&format!("SELECT {s} AS x, y FROM /a b/ GROUP BY /c d/"), 0).unwrap();
+            let Action::Select(items) = &q[0].action else {
+                panic!("{s}")
+            };
+            assert_eq!(items.len(), 2, "{s}");
+            assert_eq!(show(&items[0].expr), want, "{s}");
+            assert!(q[0].sources[0].matches("a b"));
+        }
+        for s in [
+            "SELECT /a b/ FROM t",
+            "SELECT mean(/a b/), * FROM t",
+            r#"SELECT v FROM "db"../a b/ WHERE (h =~ /a b/) AND i !~ /c/"#,
+        ] {
+            parse(s, 0).unwrap();
+        }
+        for s in [
+            "* * 2",
+            "-*",
+            "2 * /a/",
+            "mean(*) / 2",
+            "mean(v * 2)",
+            "v *",
+            "(v",
+        ] {
+            assert!(parse(&format!("SELECT {s} FROM t"), 0).is_err(), "{s}");
+        }
+        for s in [
+            format!("SELECT v{} FROM t", " + 1".repeat(65)),
+            format!("SELECT {}v{} FROM t", "(".repeat(3000), ")".repeat(3000)),
+            format!("SELECT {}v FROM t", "- ".repeat(3000)),
+        ] {
+            assert!(parse(&s, 0).is_err());
+        }
+        let e = parse("SELECT v 'x' FROM t", 0).unwrap_err();
+        assert!(e.to_string().contains("unexpected 'x'"), "{e}");
     }
     #[test]
     fn bad_queries() {

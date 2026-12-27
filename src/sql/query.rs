@@ -7,11 +7,14 @@ use crate::{
     columnar,
     engine::Database,
     error::{Error, Result},
+    influx::{names::Stored, shared},
     value::{Field, Kind, Output, Value},
 };
 use datafusion::{
+    catalog::{TableProvider, view::ViewTable},
     common::{DataFusionError, TableReference},
     execution::{context::SQLOptions, runtime_env::RuntimeEnvBuilder},
+    logical_expr::{Expr, LogicalPlan},
     prelude::{SessionConfig, SessionContext},
     sql::parser::Statement as DFStatement,
 };
@@ -114,6 +117,116 @@ fn context(db: &Database) -> Result<SessionContext> {
         .map_err(df_error)?;
     }
     Ok(ctx)
+}
+
+/// Plan the text of a stored Influx query against one read view.
+async fn stored_plan(db: &Database, sql: &str) -> Result<(LogicalPlan, Statement)> {
+    let parsed = syntax::one(sql)?;
+    let Some(statement @ Statement::Query(q)) = parsed.statement() else {
+        return Err(Error::syntax("expected a SELECT statement"));
+    };
+    fn wildcard(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(s) => s.projection.iter().any(|i| {
+                matches!(
+                    i,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                )
+            }),
+            SetExpr::Query(q) => wildcard(&q.body),
+            SetExpr::SetOperation { left, right, .. } => wildcard(left) || wildcard(right),
+            _ => false,
+        }
+    }
+    if wildcard(&q.body) {
+        return Err(Error::invalid("list the columns instead of SELECT *"));
+    }
+    if !params::infer(&parsed, db, &[])?.is_empty() {
+        return Err(Error::invalid("a stored query cannot have parameters"));
+    }
+    let original = statement.clone();
+    let mut statement = original.clone();
+    let ctx = context(db)?;
+    let rules = json::Rewriter::run(&mut statement)?;
+    json::register(&ctx, &rules);
+    let plan = ctx
+        .state()
+        .statement_to_plan(DFStatement::Statement(Box::new(statement)))
+        .await
+        .map_err(df_error)?;
+    SQLOptions::new()
+        .with_allow_copy(false)
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+        .verify_plan(&plan)
+        .map_err(|_| Error::new("25006", "only read-only query plans are permitted"))?;
+    Ok((plan, original))
+}
+fn output_columns(plan: &LogicalPlan) -> Vec<(String, Option<Kind>)> {
+    use datafusion::arrow::datatypes::DataType as D;
+    plan.schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            let kind = match f.data_type() {
+                D::Utf8 | D::LargeUtf8 | D::Utf8View => {
+                    Some(Kind::from_field(f)).filter(|k| !k.document())
+                }
+                D::Timestamp(..) => Some(Kind::Time),
+                D::Date32 | D::Date64 => None,
+                t => Some(Kind::from_arrow(t)).filter(|k| *k != Kind::Text),
+            };
+            (f.name().clone(), kind)
+        })
+        .collect()
+}
+/// Check a query for an Influx database and describe its result.
+pub async fn inspect(db: &Database, sql: &str) -> Result<Stored> {
+    let (plan, statement) = stored_plan(db, sql).await?;
+    let columns = shared::roles(output_columns(&plan))?;
+    let mut relations = std::collections::BTreeSet::new();
+    let _ = sqlparser::ast::visit_relations(&statement, |name| {
+        if let Ok(name) = syntax::name(name)
+            && (db.tables.contains_key(&name)
+                || db.views.get(&name).is_some_and(|v| v.join.is_some()))
+        {
+            relations.insert(name);
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    Ok(Stored {
+        sql: sql.to_owned(),
+        columns,
+        relations: relations.into_iter().collect(),
+    })
+}
+/// The rows of a stored query with exactly the column types of its description.
+pub async fn stored(db: &Database, q: &Stored) -> Result<Arc<dyn TableProvider>> {
+    use datafusion::logical_expr::{LogicalPlanBuilder, cast};
+    let (plan, _) = stored_plan(db, &q.sql).await?;
+    shared::check(q, output_columns(&plan))?;
+    let columns = plan
+        .schema()
+        .iter()
+        .zip(&q.columns)
+        .map(|((table, f), c)| {
+            let x = Expr::Column(datafusion::common::Column::new(table.cloned(), f.name()));
+            let kind = c.kind.arrow();
+            // Keep plain columns, so that filters still reach the storage.
+            let x = if *f.data_type() == kind {
+                x
+            } else {
+                cast(x, kind)
+            };
+            x.alias(&c.name)
+        })
+        .collect::<Vec<_>>();
+    let plan = LogicalPlanBuilder::from(plan)
+        .project(columns)
+        .and_then(LogicalPlanBuilder::build)
+        .map_err(df_error)?;
+    Ok(Arc::new(ViewTable::new(plan, None)))
 }
 
 pub async fn read(

@@ -38,12 +38,21 @@ const MAX_LOOKUP: u64 = 1_000_000;
 
 /// A measurement as its readers see it. `view` and `schema` describe the same
 /// columns. Without a join those are the columns of the source table.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Measurement {
     pub view: View,
     pub schema: Arc<Schema>,
-    source: Table,
+    /// Column and value that select one measurement of a shared source.
+    pub fixed: Option<(usize, String)>,
+    /// Tags of a shared source, including those this measurement does not use.
+    pub shared_tags: Vec<String>,
+    source: Rows,
     join: Option<(Table, Vec<Origin>)>,
+}
+#[derive(Clone, Debug)]
+enum Rows {
+    Table(Table),
+    Query(Arc<dyn TableProvider>),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Origin {
@@ -58,7 +67,9 @@ impl Database {
             return Ok(Measurement {
                 view: v.clone(),
                 schema: source.schema.clone(),
-                source,
+                fixed: None,
+                shared_tags: vec![],
+                source: Rows::Table(source),
                 join: None,
             });
         };
@@ -107,7 +118,9 @@ impl Database {
                 revision: v.revision,
                 conflicts: None,
             }),
-            source,
+            fixed: None,
+            shared_tags: vec![],
+            source: Rows::Table(source),
             join: Some((lookup, origins)),
         })
     }
@@ -118,31 +131,62 @@ impl Database {
 }
 
 impl Measurement {
+    /// One measurement of a shared table or, without one, of a stored query.
+    pub(crate) fn shared(
+        view: View,
+        schema: Arc<Schema>,
+        table: Option<Table>,
+        provider: Option<Arc<dyn TableProvider>>,
+        fixed: (usize, String),
+        shared_tags: Vec<String>,
+    ) -> Self {
+        Self {
+            view,
+            schema,
+            fixed: Some(fixed),
+            shared_tags,
+            source: match (table, provider) {
+                (_, Some(p)) => Rows::Query(p),
+                (Some(t), None) => Rows::Table(t),
+                (None, None) => unreachable!("a shared measurement has a source"),
+            },
+            join: None,
+        }
+    }
+    /// Rows of a query are not validated, so its tags can be empty.
+    pub fn unchecked(&self) -> bool {
+        matches!(self.source, Rows::Query(_))
+    }
     pub fn provider(&self) -> Arc<dyn TableProvider> {
-        self.build(Source::new(&self.source))
+        match &self.source {
+            Rows::Table(t) => self.build(t, Source::new(t)),
+            Rows::Query(p) => p.clone(),
+        }
     }
     /// Reads one point per series where possible. Only for lists of tag values
     /// and existence checks with conjunctive time bounds.
     pub fn discovery(&self, bounds: (i64, i64)) -> Arc<dyn TableProvider> {
-        if !self.source.schema.series || !self.by_tag() {
-            return self.provider();
+        match &self.source {
+            Rows::Table(t) if t.schema.series && self.by_tag(t) => {
+                self.build(t, Source::discovery(t, bounds))
+            }
+            _ => self.provider(),
         }
-        self.build(Source::discovery(&self.source, bounds))
     }
-    fn by_tag(&self) -> bool {
-        let role = |i: usize| self.source.schema.columns[i].role;
+    fn by_tag(&self, source: &Table) -> bool {
+        let role = |i: usize| source.schema.columns[i].role;
         self.view
             .join
             .iter()
             .flat_map(|j| &j.on)
             .all(|&(i, _)| role(i) == Role::Tag)
     }
-    fn build(&self, source: Source) -> Arc<dyn TableProvider> {
+    fn build(&self, table: &Table, source: Source) -> Arc<dyn TableProvider> {
         let (Some(join), Some((lookup, origins))) = (&self.view.join, &self.join) else {
             return Arc::new(source);
         };
         Arc::new(Joined {
-            by_tag: self.by_tag(),
+            by_tag: self.by_tag(table),
             source,
             lookup: lookup.clone(),
             origins: origins.clone(),

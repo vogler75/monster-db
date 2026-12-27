@@ -28,7 +28,7 @@ class ImportTests(unittest.TestCase):
             self.args.files = [path]
             [(data, ddl, payload)] = list(chunks(self.args))
             self.assertEqual(len(data), 2)
-            self.assertEqual(data["site"].to_pylist(), ["b", "a"])
+            self.assertEqual(data["site"].to_pylist(), ["a", "b"])
             self.assertIn('"ok" BOOLEAN', ddl.as_string())
             self.assertIn('"power" BIGINT', ddl.as_string())
             self.assertEqual(payload, encode(data))
@@ -57,13 +57,13 @@ class ImportTests(unittest.TestCase):
         src = pa.table(dict(stamp=[2, 1, 1, 1, 1, 2], site=["a","b","a","b","b","a"],
                             power=[None,1,7,3,None,None], ok=[None,True,None,None,False,None]))
         for policy, values in [
-            ("first", [7,1,None]), ("last", [7,None,None]), ("merge", [7,3,None])
+            ("first", [7,None,1]), ("last", [7,None,None]), ("merge", [7,None,3])
         ]:
             self.args.duplicate_policy = policy
             data, _ = prepare(src, self.args)
             self.assertEqual(data["power"].to_pylist(), values)
-            self.assertEqual(data["ok"].to_pylist(), [None, policy == "first", None])
-            self.assertEqual(data["site"].to_pylist(), ["a","b","a"])
+            self.assertEqual(data["ok"].to_pylist(), [None, None, policy == "first"])
+            self.assertEqual(data["site"].to_pylist(), ["a","a","b"])
 
     def test_merge_nonfinite_pair(self):
         self.args.duplicate_policy = "merge"
@@ -115,7 +115,7 @@ class ImportTests(unittest.TestCase):
             self.args.duplicate_tag = "seq"
             parts = [d for d, _, _ in chunks(self.args)]
             self.assertEqual([len(d) for d in parts], [1, 3])
-            self.assertEqual(parts[1]["seq"].to_pylist(), ["1", "2", "1"])
+            self.assertEqual(parts[1]["seq"].to_pylist(), ["1", "1", "2"])
 
 
     def dest(self, generated=False):

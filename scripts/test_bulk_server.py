@@ -20,7 +20,7 @@ import import_parquet as loader
 from bulk_catalog import Destination, catalog, request
 
 EXE = ".exe" if os.name == "nt" else ""
-SERVER = Path("target/release/monsterdb" + EXE).resolve()
+SERVER = Path(os.environ.get("MONSTERDB_BIN", "target/release/monsterdb" + EXE)).resolve()
 HARNESS = Path("tests/cluster/target/debug/mdb-cluster-test" + EXE).resolve()
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

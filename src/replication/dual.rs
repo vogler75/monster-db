@@ -536,7 +536,13 @@ impl Replica {
         }
         if matches!(
             cmd.changes.first(),
-            Some(Change::CreateDatabase | Change::Schema { .. } | Change::Resolve(_))
+            Some(
+                Change::CreateDatabase
+                    | Change::Schema { .. }
+                    | Change::CreateInflux(_)
+                    | Change::DropInflux { .. }
+                    | Change::Resolve(_)
+            )
         ) && !h.connected
         {
             return Err(Error::unavailable(

@@ -336,7 +336,7 @@ impl Session {
         if self.in_tx() {
             return Err(Error::new("25001", "DDL requires autocommit"));
         }
-        if matches!(sql, Sql::DropView(_))
+        if matches!(sql, Sql::DropView(_) | Sql::DropInflux(_))
             || matches!(sql.statement(), Some(Statement::Drop { .. }))
         {
             if !self.drop_objects {
@@ -360,7 +360,12 @@ impl Session {
         {
             return Err(Error::forbidden());
         }
-        let (mut out, cmd) = ddl::prepare(&state, &self.db, sql)?;
+        let (mut out, cmd) = if let Sql::CreateInflux(name, target) = sql {
+            let cmd = ddl::create_influx(&state, &self.db, name, target).await?;
+            (Output::command("CREATE INFLUX DATABASE"), Some(cmd))
+        } else {
+            ddl::prepare(&state, &self.db, sql)?
+        };
         if let Some(cmd) = cmd {
             let target = cmd.db.clone();
             let result = backend.commit(cmd).await;

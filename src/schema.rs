@@ -203,6 +203,14 @@ impl Schema {
             .position(|c| c.name == name)
             .ok_or_else(|| Error::column(name))
     }
+    /// The column with the measurement name of a table shared by many
+    /// measurements. It leads the key, so their rows are stored together.
+    pub fn measurement(&self) -> Option<usize> {
+        self.indices(Role::Tag).next().filter(|&i| {
+            let c = &self.columns[i];
+            self.series && !c.nullable && c.name == crate::influx::names::MEASUREMENT
+        })
+    }
     pub fn time(&self) -> Option<usize> {
         self.columns.iter().position(|c| c.role == Role::Time)
     }
