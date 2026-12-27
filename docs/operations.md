@@ -74,6 +74,25 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.5
+
+**Active/active pairs cannot be upgraded in place.** The newest measurement value now always wins, and the review of disputed fields is gone. Version 0.5.0 refuses to open the data of an earlier pair and leaves it unchanged. Resolve open disputes and export a backup with the old version, then [restore it into two fresh writers](active-active.md#upgrade-a-pair-from-040-or-041).
+
+For a standalone server, a majority cluster or an active/passive pair, follow the [steps for 0.4](#keep-a-standalone-server-or-majority-cluster) and install 0.5.0 on every node. Take a [verified backup](#backup-and-restore) first if you may need to go back.
+
+The [upgrade test](testing.md#upgrade-check) passed from 0.4.0 to 0.5.0 on Windows for a standalone database and a three-voter cluster.
+
+| Area | New in 0.5.0 |
+|---|---|
+| Active/active | [The newest value wins per measurement field](active-active.md#different-values-for-one-measurement), also with required fields. Limits for [clock differences](active-active.md#clock-differences) and [recovery after losing a writer for good](active-active.md#recover-after-losing-a-writer-for-good). GraphQL no longer has the conflict and resolve operations, `conflictCount` and `ownerOnlyReason`. |
+| Active/passive | Optional [two-copy writes](redundancy.md#require-two-copies). |
+| Clusters | [Leader handover before maintenance](#move-the-leader-before-maintenance), [version checks between nodes](#one-version-on-all-nodes) and snapshot transfers that survive interruptions. |
+| SQL | [Views](compatibility.md#views), [`time_bucket`](compatibility.md#time-buckets) and `SUBSTRING` with a pattern. |
+| InfluxQL | [Math in `SELECT`](compatibility.md#math-in-select) and configurable database names. |
+| Tools | [Export and import tables](export-import.md) of a running server. |
+| Console | [Query log](#query-log) for SQL, InfluxQL and PromQL, the run time and [plan of a query](management.md#query-plan). |
+| Access | [Password logins without TLS](configuration.md#password-logins-without-tls) for trusted networks. |
+
 ## Upgrading to 0.4
 
 MonsterDB **0.4.1** lets both local active-active writers accept anonymous LAN reads and writes scoped to a database and allowed network ranges. Access remains disabled by default. Active/active pairs from 0.4.0 or 0.4.1 need a [backup and restore](active-active.md#upgrade-a-pair-from-040-or-041) for later versions. Upgrade both writers before enabling LAN grants and validate each configuration.
