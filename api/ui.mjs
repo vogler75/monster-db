@@ -119,6 +119,20 @@ try {
         files.rows.map((row) => row.file_name)
       )
       await snap("catalog")
+      // The table list can show one kind of table.
+      const listed = at(".table-list .navrow")
+      const all = await listed.count()
+      await click("Relational")
+      assert.deepEqual(await listed.allInnerTexts().then((x) => x.map((t) => t.split("\n")[0])), [
+        "telemetry",
+      ])
+      await shown("1 of " + all)
+      await snap("catalog-relational")
+      await click("Time series")
+      assert.equal(await listed.count(), all - 1)
+      assert.equal(await button("telemetry", at(".table-list")).count(), 0)
+      await click("All")
+      assert.equal(await listed.count(), all)
       await button("File details").first().click()
       await shown("__mdb_version", dialog)
       await snap("file-details")

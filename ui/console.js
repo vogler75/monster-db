@@ -73,13 +73,12 @@ function login(message) {
   // Stops the periodic refresh from drawing over the form.
   state.status = null
   $("body").classList.add("signed-out")
-  const account = input({ name: "username", autocomplete: "username" })
+  const account = input({ name: "username", autocomplete: "username", autofocus: true })
   const secret = input({
     type: "password",
     name: "token",
     autocomplete: "current-password",
     required: true,
-    autofocus: true,
   })
   const submit = button("Connect", null, "key", "primary", { type: "submit" })
   const alert = div("error-box", message)
@@ -112,7 +111,7 @@ function login(message) {
     submit
   )
   content.replaceChildren(form)
-  secret.focus()
+  account.focus()
 }
 async function connect() {
   const status = await api("Dashboard")
@@ -127,13 +126,13 @@ async function connect() {
         "identity-copy",
         el("strong", null, status.viewer.displayName),
         span("muted", "v" + status.capabilities.serverVersion)
-      ),
-      signedIn()
-        ? tool("Sign out", () => location.reload(), "signout", "bare")
-        : status.capabilities.passwordAccess &&
-            !status.viewer.permissions.includes("CONFIG_WRITE") &&
-            tool("Sign in", () => login(""), "signin", "bare")
-    )
+      )
+    ),
+    ...(signedIn()
+      ? [button("Sign out", () => location.reload(), "signout", "small")]
+      : status.capabilities.passwordAccess && !status.viewer.permissions.includes("CONFIG_WRITE")
+        ? [button("Sign in", () => login(""), "signin", "small primary")]
+        : [])
   )
   await render()
 }

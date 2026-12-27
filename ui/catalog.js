@@ -31,7 +31,8 @@ import {
 import { exportRange, parquetFiles, rowsOverTime } from "./storage.js"
 
 let current,
-  search = ""
+  search = "",
+  shownKind = "ALL"
 const editable = () => {
   const p = state.status.activeActive
   return can("CATALOG_WRITE") && (!p || (p.nodeId === p.catalogOwnerId && p.connected))
@@ -49,6 +50,7 @@ function createDb(reload) {
       state.db = { id: receipt.resourceId }
       current = null
       search = ""
+      shownKind = "ALL"
       toast("Created " + name.value)
       await reload()
     },
@@ -228,6 +230,7 @@ function defineTable(db, source, reload) {
         const receipt = await change(adding ? "ExtendTable" : "NewTable", body)
         current = adding ? source.id : receipt.resourceId
         search = ""
+        shownKind = "ALL"
         toast(adding ? "Column added" : "Table created")
         await reload()
       },
@@ -599,6 +602,21 @@ export async function catalog(root, reload) {
       showTables()
     },
   })
+  const kinds = [
+    ["ALL", "All"],
+    ["TIME_SERIES", "Time series"],
+    ["RELATIONAL", "Relational"],
+  ].map(([kind, name]) => {
+    const choose = () => {
+      shownKind = kind
+      showTables()
+    }
+    return [kind, button(name, choose, null, "segment")]
+  })
+  const kindFilter = div("segments kind-filter", ...kinds.map(([, tab]) => tab))
+  kindFilter.setAttribute("role", "group")
+  kindFilter.setAttribute("aria-label", "Table kind")
+  const count = pill("")
   const create = () => defineTable(db, null, reload)
   const newTable = () => editable() && button("Create table", create, "add", "primary")
   const header = title(
@@ -610,7 +628,8 @@ export async function catalog(root, reload) {
   const side = div(
     "card explorer",
     div("db-select", icon("db", 19), picker),
-    div("section-head", el("h2", null, "Tables"), pill(number(tables.length))),
+    div("section-head", el("h2", null, "Tables"), count),
+    kindFilter,
     div("find", icon("search"), find),
     tableList
   )
@@ -623,7 +642,13 @@ export async function catalog(root, reload) {
     await inspect(next, db, t, views, tables, reload)
   }
   function showTables() {
-    const visible = tables.filter((t) => t.name.toLowerCase().includes(search.trim().toLowerCase()))
+    const text = search.trim().toLowerCase()
+    const visible = tables.filter(
+      (t) => (shownKind === "ALL" || t.kind === shownKind) && t.name.toLowerCase().includes(text)
+    )
+    for (const [kind, tab] of kinds) tab.setAttribute("aria-pressed", String(kind === shownKind))
+    count.textContent =
+      (visible.length < tables.length ? number(visible.length) + " of " : "") + number(tables.length)
     tableList.replaceChildren(
       ...visible.map((t) =>
         button(
