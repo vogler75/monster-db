@@ -107,6 +107,8 @@ Counts come from the key index and the bulk manifest. The time column is read on
 
 ## Export a time range
 
+To write files on your own computer or export whole tables, use the [export command](export-import.md).
+
 **Export** writes one Parquet file with the rows from an inclusive start to an exclusive end. Times are UTC. The file contains the current table columns without internal ones, sorted by time and then by tags or primary key. For a relational table choose a timestamp column. Tables without one have no export.
 
 The file goes to `storage.export_dir` on the responding node, by default `exports` inside the data directory. The server derives the name from the database, table and range, and adds a number instead of replacing an existing file. It never accepts a path from a client. MonsterDB does not delete exports.

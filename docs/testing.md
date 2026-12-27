@@ -32,7 +32,7 @@ cargo build --locked --features test-controls
 npm --prefix api run test:server
 ```
 
-The `test-controls` feature compiles the fault injection and scan instrumentation. A lab must separately enable the controls in a loopback-only configuration. Omit this feature from deployable builds. The integration harness resolves the absolute path in `MONSTERDB_BIN`, or defaults to `target/debug/monsterdb` with the platform suffix. Use `node api/suite.mjs all` from `mdb` with the additional tools below to run all fifteen integration suites sequentially.
+The `test-controls` feature compiles the fault injection and scan instrumentation. A lab must separately enable the controls in a loopback-only configuration. Omit this feature from deployable builds. The integration harness resolves the absolute path in `MONSTERDB_BIN`, or defaults to `target/debug/monsterdb` with the platform suffix. Use `node api/suite.mjs all` from `mdb` with the additional tools below to run all integration suites sequentially.
 
 | Command from the repository root | Scope |
 |---|---|
@@ -44,6 +44,7 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/backup.mjs` | Backup inspection, integrity failures and isolated recovery |
 | `node api/secure.mjs` | HTTPS, PostgreSQL TLS, identities, access by database, peer certificate checks |
 | `node api/consistency.mjs` | Independent seeded model of transfers, write conflicts, sparse point merges, rollback, compaction and leader failures |
+| `node api/transfer.mjs` | Table export and import through cluster followers and both active/active writers |
 | `node api/receipts.mjs` | Retry history across disk spill, membership change, restart and restore |
 | `node api/clients.mjs` | PostgreSQL drivers and desktop metadata probes |
 | `node api/ui.mjs` | Browser flows and screenshots for large and narrow viewports |

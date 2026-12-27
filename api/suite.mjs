@@ -15,6 +15,7 @@ const server = [
   "secure",
   "consistency",
   "receipts",
+  "transfer",
   ...dual,
   "active-faults",
 ]

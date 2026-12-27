@@ -272,3 +272,298 @@ async fn refuse_damaged_replication_state_before_serving() -> Result<()> {
     );
     Ok(())
 }
+
+/// Run a client command and return its standard output, or its error text.
+async fn tool(
+    dir: &Path,
+    admin: std::net::SocketAddr,
+    args: &[&str],
+) -> Result<Result<String, String>> {
+    let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_monsterdb"))
+        .current_dir(dir)
+        .args(args)
+        .args(["--database", "lab", "--server", &format!("http://{admin}")])
+        .env_remove("MONSTERDB_TOKEN")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = timeout(Duration::from_secs(90), run).await??;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Ok(if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        Err(text(&out.stderr))
+    })
+}
+async fn rows(c: &Client, sql: &str) -> Result<Vec<String>> {
+    Ok(c.simple_query(sql)
+        .await
+        .with_context(|| sql.to_owned())?
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| format!("{:?}|", r.get(i))).collect())
+            }
+            _ => None,
+        })
+        .collect())
+}
+fn foreign(path: &Path, columns: Vec<(&str, datafusion::arrow::array::ArrayRef)>) -> Result<()> {
+    let batch = datafusion::arrow::array::RecordBatch::try_from_iter(columns)?;
+    let file = std::fs::File::create(path)?;
+    let mut w = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None)?;
+    w.write(&batch)?;
+    w.close()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tables_move_between_running_servers() -> Result<()> {
+    use datafusion::arrow::array::{Float64Array, Int64Array, ListArray, StringArray};
+    use std::sync::Arc;
+    let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (from, to) = (configure(a.path())?, configure(b.path())?);
+    let (mut first, mut second) = (spawn(a.path(), true)?, spawn(b.path(), true)?);
+    let source = wait(&mut first, from[3].port()).await?;
+    let target = wait(&mut second, to[3].port()).await?;
+    source
+        .batch_execute(
+            r#"CREATE TABLE "Odd / name" (n BIGINT, k TEXT, small INT, big UINT64, amount DECIMAL(9,2), ok BOOLEAN, r REAL, at TIMESTAMPTZ, raw JSON, doc JSONB,
+                 deg DOUBLE PRECISION GENERATED ALWAYS AS (JSON_VALUE(doc, '$.t' RETURNING DOUBLE PRECISION NULL ON ERROR)) STORED, PRIMARY KEY (k, n));
+               INSERT INTO "Odd / name" (n,k,small,big,amount,ok,r,at,raw,doc) VALUES
+                 (9007199254740993,'ä''x',-5,18446744073709551615,'-12.30',true,'0.1','2026-01-01T00:00:00.123456789Z','  { "n":1, "n": 9007199254740993 } ','{"t":21.5}'),
+                 (2,'b',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'null'), (3,'b',1,0,'0',false,'-1e30','1969-12-31T23:59:59Z','null',NULL);
+               CREATE TIMESERIES TABLE points (time TIMESTAMPTZ NOT NULL, site TEXT NOT NULL, unit TEXT, value DOUBLE PRECISION, note TEXT) TIME time TAGS (site, unit) CONFLICTS REVIEW;
+               INSERT INTO points (time,site,value,note) VALUES ('2026-01-01T00:00:00Z','x',1.5,NULL), ('2026-01-02T00:00:00Z','x',NULL,'only');
+               INSERT INTO points (time,site,unit,value) VALUES ('2026-01-01T00:00:00Z','x','C',2.5);
+               CREATE TABLE empty (id INT PRIMARY KEY)"#,
+        )
+        .await?;
+    // More than one commit can hold, so the client has to split its batches.
+    source.batch_execute("CREATE TABLE many (id BIGINT PRIMARY KEY, a TEXT, b BIGINT, c BIGINT, d BIGINT, e BIGINT, f BIGINT)").await?;
+    for i in 0..4 {
+        source
+            .batch_execute(&format!("INSERT INTO many SELECT value, 'row ' || value, value, value, value, value, value FROM range({}, {})", i * 20000, (i + 1) * 20000))
+            .await?;
+    }
+    // Writes continue during the export and are not part of its snapshot.
+    let out = a.path().join("out");
+    let out_text = out.to_str().unwrap();
+    let export_all = ["export", "--all", "--out", out_text];
+    let (exported, _) = tokio::join!(tool(a.path(), from[2], &export_all), async {
+        for i in 0..20 {
+            source
+                .execute("INSERT INTO empty (id) VALUES ($1)", &[&i])
+                .await
+                .unwrap();
+        }
+    });
+    let text = exported?.map_err(anyhow::Error::msg)?;
+    ensure!(text.contains("many: 80000 rows"), "{text}");
+    source.execute("DELETE FROM empty", &[]).await?;
+    let mut files = std::fs::read_dir(&out)?
+        .map(|f| Ok(f?.file_name().into_string().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    files.sort();
+    ensure!(
+        files
+            == [
+                "Odd _ name.parquet",
+                "empty.parquet",
+                "many.parquet",
+                "points.parquet"
+            ]
+            || files
+                == [
+                    "Odd___name.parquet",
+                    "empty.parquet",
+                    "many.parquet",
+                    "points.parquet"
+                ],
+        "{files:?}"
+    );
+    let again = tool(a.path(), from[2], &export_all).await?.unwrap_err();
+    ensure!(again.contains("already exists"), "{again}");
+
+    let paths = files
+        .iter()
+        .map(|f| out.join(f).to_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut import = vec!["import"];
+    import.extend(paths.iter().map(String::as_str));
+    let text = tool(b.path(), to[2], &import)
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        text.contains("points: table created") && text.contains("many: 80000 rows written"),
+        "{text}"
+    );
+    let checks = [
+        r#"SELECT * FROM "Odd / name" ORDER BY k, n"#,
+        "SELECT * FROM points ORDER BY time, site, unit",
+        "SELECT count(*), sum(id), sum(f), min(a), max(a) FROM many",
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name <> 'x' ORDER BY table_name, ordinal_position",
+    ];
+    for sql in checks {
+        assert_eq!(
+            rows(&source, sql).await?,
+            rows(&target, sql).await?,
+            "{sql}"
+        );
+    }
+
+    // A repeated import stops, skips or replaces.
+    let points = paths
+        .iter()
+        .find(|p| p.ends_with("points.parquet"))
+        .unwrap();
+    let odd = paths.iter().find(|p| p.contains("Odd")).unwrap();
+    for file in [points, odd] {
+        let e = tool(b.path(), to[2], &["import", file]).await?.unwrap_err();
+        ensure!(e.contains("already exists") && e.contains("23505"), "{e}");
+    }
+    target.batch_execute("INSERT INTO points (time,site,value,note) VALUES ('2026-01-01T00:00:00Z','x',99,'new'); UPDATE \"Odd / name\" SET small=77 WHERE n=2").await?;
+    let changed = rows(&target, checks[0]).await?;
+    for file in [points, odd] {
+        let text = tool(b.path(), to[2], &["import", file, "--existing", "skip"])
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            text.contains("0 rows written, 3 existing rows skipped"),
+            "{text}"
+        );
+    }
+    assert_eq!(rows(&target, checks[0]).await?, changed);
+    for file in [points, odd] {
+        tool(b.path(), to[2], &["import", file, "--existing", "replace"])
+            .await?
+            .map_err(anyhow::Error::msg)?;
+    }
+    for sql in &checks[..2] {
+        assert_eq!(
+            rows(&source, sql).await?,
+            rows(&target, sql).await?,
+            "{sql}"
+        );
+    }
+
+    // A range, and a copy under another name in the same database.
+    let day = a.path().join("day");
+    let text = tool(
+        a.path(),
+        from[2],
+        &[
+            "export",
+            "--table",
+            "points",
+            "--from",
+            "2026-01-02",
+            "--to",
+            "2026-01-03",
+            "--out",
+            day.to_str().unwrap(),
+        ],
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    ensure!(text.contains("points: 1 rows"), "{text}");
+    let file = day.join("points.parquet");
+    tool(
+        a.path(),
+        from[2],
+        &["import", file.to_str().unwrap(), "--table", "copy"],
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    ensure!(rows(&source, "SELECT note FROM copy").await? == [r#"Some("only")|"#]);
+    for (args, message) in [
+        (
+            vec!["export", "--table", "many", "--from", "2026-01-01"],
+            "timestamp column",
+        ),
+        (vec!["export", "--table", "missing"], "unknown table"),
+        (vec!["export"], "--all"),
+    ] {
+        let e = tool(day.as_path(), from[2], &args).await?.unwrap_err();
+        ensure!(e.contains(message), "{e}");
+    }
+    ensure!(
+        std::fs::read_dir(&day)?.count() == 1,
+        "a failed export left a file"
+    );
+
+    // Files from other programs need an existing table and lossless values.
+    let file = b.path().join("foreign.parquet");
+    let path = file.to_str().unwrap().to_owned();
+    let load = [
+        "import",
+        path.as_str(),
+        "--table",
+        "many",
+        "--existing",
+        "skip",
+    ];
+    let ids = |v: i64| Arc::new(Int64Array::from(vec![v]));
+    foreign(
+        &file,
+        vec![
+            ("id", ids(-1)),
+            ("b", Arc::new(Float64Array::from(vec![5.0]))),
+        ],
+    )?;
+    tool(b.path(), to[2], &load)
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    ensure!(rows(&target, "SELECT b, a FROM many WHERE id=-1").await? == [r#"Some("5")|None|"#]);
+    let list =
+        ListArray::from_iter_primitive::<datafusion::arrow::datatypes::Int32Type, _, _>([Some(
+            vec![Some(1)],
+        )]);
+    for (columns, message) in [
+        (
+            vec![
+                ("id", ids(-2) as _),
+                ("b", Arc::new(Float64Array::from(vec![5.5])) as _),
+            ],
+            "column b",
+        ),
+        (vec![("id", ids(-2) as _), ("zz", ids(1) as _)], "zz"),
+        (vec![("b", ids(1) as _)], "required column id"),
+        (
+            vec![("id", ids(-2) as _), ("a", Arc::new(list) as _)],
+            "unsupported Parquet type",
+        ),
+        (
+            vec![("id", Arc::new(StringArray::from(vec!["x"])) as _)],
+            "column id",
+        ),
+    ] {
+        foreign(&file, columns)?;
+        let e = tool(b.path(), to[2], &load).await?.unwrap_err();
+        ensure!(e.contains(message), "{message}: {e}");
+    }
+    let e = tool(b.path(), to[2], &["import", &path, "--table", "nowhere"])
+        .await?
+        .unwrap_err();
+    ensure!(e.contains("does not exist"), "{e}");
+    foreign(&file, vec![("id", ids(-1)), ("b", ids(6))])?;
+    let e = tool(
+        b.path(),
+        to[2],
+        &["import", &path, "--table", "many", "--existing", "replace"],
+    )
+    .await?
+    .unwrap_err();
+    ensure!(e.contains("lacks a"), "{e}");
+    ensure!(rows(&target, "SELECT count(*) FROM many").await? == [r#"Some("80001")|"#]);
+
+    // Imported rows are durable.
+    drop(second);
+    let mut second = spawn(b.path(), false)?;
+    let target = wait(&mut second, to[3].port()).await?;
+    assert_eq!(
+        rows(&source, checks[1]).await?,
+        rows(&target, checks[1]).await?
+    );
+    Ok(())
+}

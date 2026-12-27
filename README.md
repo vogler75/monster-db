@@ -150,6 +150,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Write points, batch SQL inserts and retry safely | [Ingestion guide](docs/ingestion.md) |
 | Check SQL, driver, InfluxQL and PromQL support | [Compatibility](docs/compatibility.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |
+| Copy tables to Parquet files and back | [Export and import](docs/export-import.md) |
 | Import historical measurements | [Native Parquet import](docs/bulk-import.md) · [SCADA examples](docs/scada-import.md) |
 | Chart rows, download Parquet files or export a time range | [Rows over time](docs/management.md#rows-over-time) · [Exports](docs/management.md#export-a-time-range) |
 | Automate the console or explore the API | [Management](docs/management.md) · [API files](api/) |

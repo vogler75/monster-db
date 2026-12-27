@@ -8,7 +8,7 @@ import https from "node:https"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import pg from "pg"
-import { Lab, fixture, until } from "./lab.mjs"
+import { binary, Lab, fixture, until } from "./lab.mjs"
 
 const hash = (v) => createHash("sha256").update(v).digest("hex")
 // Audit events are emitted at INFO. Set the tested server's filter
@@ -456,6 +456,32 @@ async function secureCluster() {
   }
   assert.equal((await http(leader, bulk)).status, 200)
   console.info("PASS bulk inventory and uploads require cluster administrator access")
+  for (const [path, method] of [
+    ["/tables/list?db=lab", "GET"],
+    ["/tables/export?db=lab&table=readings", "GET"],
+    ["/tables/create?db=lab&table=x", "POST"],
+    ["/tables/import?db=lab&table=readings", "POST"],
+  ])
+    for (const user of [null, "reader", "ingest", "observer"]) {
+      const headers = { "content-type": "application/json" }
+      const body = path.includes("create") ? '{"format":1,"table":{}}' : ""
+      const status = (await http(leader, path, { method, user, headers, body })).status
+      assert(status === (user ? 403 : 401) || (path.includes("create") && status === 422), path + user)
+    }
+  const transfer = (args, token) =>
+    promisify(execFile)(
+      binary,
+      [...args, "--database", "lab", "--ca", file("clients.crt"), "--server"].concat(
+        leader.admin.replace("http:", "https:").replace("127.0.0.1", "localhost")
+      ),
+      { cwd: lab.dir, windowsHide: true, timeout: 60000, env: { ...process.env, MONSTERDB_TOKEN: token } }
+    )
+  await transfer(["export", "--table", "readings", "--out", "exported"], tokens.root)
+  const exported = join(lab.dir, "exported", "readings.parquet")
+  const imported = await transfer(["import", exported, "--existing", "skip"], tokens.root)
+  assert.match(imported.stdout, /0 rows written, [1-9][0-9]* existing rows skipped/)
+  await assert.rejects(transfer(["import", exported, "--existing", "replace"], tokens.ingest), /42501/)
+  console.info("PASS table export and import over TLS require an administrator token")
   const q = "/query?db=lab&q=" + encodeURIComponent("SHOW MEASUREMENTS")
   const credentials = Buffer.from("reader:" + tokens.reader).toString("base64")
   const fields = await http(b, q, {

@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use monsterdb::{
     config::{Config, NodeFile},
     server,
+    transfer::client,
 };
 use std::path::PathBuf;
 use tracing_subscriber::prelude::*;
@@ -116,12 +117,23 @@ enum Action {
         #[arg(long)]
         backup: PathBuf,
     },
+    /// Export tables of a running server to Parquet files.
+    Export(client::ExportArgs),
+    /// Import Parquet files into tables of a running server. Creates a missing
+    /// table from a file written by export.
+    Import(client::ImportArgs),
     /// Verify a node configuration and TLS files without binding listeners.
     Validate {
         /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]
         config: PathBuf,
     },
+}
+
+fn client_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 fn main() -> anyhow::Result<()> {
@@ -211,6 +223,8 @@ fn main() -> anyhow::Result<()> {
         Action::Restore { config, backup } => {
             monsterdb::backup::restore(Config::load(&config)?, &backup)?
         }
+        Action::Export(args) => client_runtime()?.block_on(client::export(args))?,
+        Action::Import(args) => client_runtime()?.block_on(client::import(args))?,
         Action::Validate { config } => {
             let c = Config::load(&config)?;
             let _ = monsterdb::tls::Channels::new(&c)?;

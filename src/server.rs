@@ -46,6 +46,7 @@ pub struct App {
     pub exports: Arc<crate::management::Exports>,
     pub node: Replica,
     pub slots: Arc<Semaphore>,
+    pub transfers: Arc<Semaphore>,
     pub ingest_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl App {
@@ -56,6 +57,7 @@ impl App {
             exports: Default::default(),
             node,
             slots: Arc::new(Semaphore::new(16)),
+            transfers: Arc::new(Semaphore::new(2)),
             ingest_lock: Default::default(),
         }
     }
@@ -347,6 +349,7 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
                 .layer(DefaultBodyLimit::max(8 << 20)),
         )
         .merge(crate::ui::routes())
+        .merge(crate::transfer::routes())
         .route(
             "/tables/{table}/files/{file}",
             get(crate::management::download),

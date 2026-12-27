@@ -55,6 +55,10 @@ impl Error {
         }
         self
     }
+    /// Say where an error happened, keeping its code.
+    pub fn context(self, place: &str) -> Self {
+        Self::new(&self.code, format!("{place}: {}", self.message))
+    }
     pub fn status(&self) -> u16 {
         match self.code.as_str() {
             "57P03" | "08006" | "53300" => 503,

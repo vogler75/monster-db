@@ -143,6 +143,13 @@ const accounts = run({}, async (x) => {
   assert.equal(await x.named("/graphql", {}), 401)
   assert.equal(await x.named("/tables/a/files/b", {}), 403)
   assert.equal(await x.named("/tables/a/files/b", x.bearer("viewer")), 403)
+  for (const [headers, status] of [
+    [{}, 403],
+    [x.bearer("viewer"), 403],
+    [x.bearer("ingest"), 403],
+    [x.bearer("root"), 200],
+  ])
+    assert.equal((await x.admin("/tables/list?db=lab", { headers })).status, status)
   const root = await x.viewer(x.bearer("root"))
   assert.equal(root.viewer.id, "root")
   assert(root.capabilities.passwordAccess && root.viewer.permissions.includes("CATALOG_WRITE"))

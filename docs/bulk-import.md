@@ -2,6 +2,8 @@
 
 Use the [loader](../scripts/import_parquet.py) for historical time-series data. Each POST is one independently committed, immutable segment. The leader replicates the bytes through Raft. Each node stores its own checksummed copy. The source files can go offline after verification.
 
+For ordinary tables, smaller amounts of data and files written by `monsterdb export`, use the [import command](export-import.md). It needs no Python and works with live data.
+
 ## Existing table
 
 Run this SQL once in database `lab` on a disposable node. The second timestamp is an ordinary field.

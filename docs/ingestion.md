@@ -129,7 +129,7 @@ WHERE time >= '2025-01-01T00:02:00Z'
   AND time <  '2025-01-01T00:04:00Z';
 ```
 
-For larger transfers, split the query into nonoverlapping time windows. Each statement must fit one commit. PostgreSQL `COPY` is unsupported.
+For larger transfers, split the query into nonoverlapping time windows. Each statement must fit one commit. PostgreSQL `COPY` is unsupported. To copy whole tables, use [export and import](export-import.md).
 
 ## Application clients
 
