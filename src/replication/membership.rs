@@ -1,26 +1,62 @@
 //! Explicit, authenticated membership changes. Provision peer endpoints in
 //! node configurations, admit without a vote, then compare pinned snapshots
 //! at one read index before the joint-consensus promotion.
-use super::{cluster::Replica, log::err};
+use super::cluster::Replica;
 use crate::{
     auth::{self, Identity},
     config::Peer,
     engine::State,
     error::{Error, Result},
     server::App,
+    table::Scan,
 };
 use axum::{Json, extract::State as AxumState, http::HeaderMap};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    io,
-    sync::Arc,
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant},
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
-pub type Pin = Option<(String, Instant, Arc<State>)>;
+pub type Pin = Option<Pinned>;
+/// A snapshot held for a comparison. The first check starts hashing it.
+/// Later checks only ask for progress, so a lost reply costs nothing.
+pub struct Pinned {
+    nonce: String,
+    pub touched: Instant,
+    state: Option<Arc<State>>,
+    job: Arc<Job>,
+}
+#[derive(Default)]
+struct Job {
+    scan: OnceLock<Arc<Scan>>,
+    result: OnceLock<Result<String>>,
+    done: Notify,
+}
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if let Some(scan) = self.job.scan.get() {
+            scan.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct Check {
+    rows: u64,
+    digest: Option<String>,
+}
 const QUICK: Duration = Duration::from_secs(3);
+/// Give up only if the other node reports no further rows for this long.
+#[cfg(not(feature = "test-controls"))]
+const STALLED: Duration = Duration::from_secs(60);
+#[cfg(feature = "test-controls")]
+const STALLED: Duration = Duration::from_secs(3);
+/// Writes wait for the comparison before a planned switch. Keep it bounded.
+const SWITCH_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,28 +116,58 @@ pub fn pin(n: &Replica, nonce: String, index: u64) -> bool {
     if s.index != index {
         return false;
     }
-    *n.verification.lock() = Some((nonce, Instant::now(), s));
+    *n.verification.lock() = Some(Pinned {
+        nonce,
+        touched: Instant::now(),
+        state: Some(s),
+        job: Default::default(),
+    });
     true
 }
-pub async fn digest(n: &Replica, nonce: &str) -> io::Result<String> {
-    let s = n
-        .verification
-        .lock()
-        .take()
-        .filter(|(k, _, _)| k == nonce)
-        .ok_or_else(|| err("missing verification pin"))?
-        .2;
-    let work = n.store.work.verifying.start();
-    tokio::task::spawn_blocking(move || {
-        let _work = work;
-        s.fingerprint()
+pub async fn digest(n: &Replica, nonce: &str, reuse: bool) -> Result<Check> {
+    let job = {
+        let mut slot = n.verification.lock();
+        let pin = slot
+            .as_mut()
+            .filter(|p| p.nonce == nonce)
+            .ok_or_else(|| Error::unavailable("missing verification pin"))?;
+        pin.touched = Instant::now();
+        if let Some(state) = pin.state.take() {
+            let scan = Arc::new(Scan {
+                reuse,
+                ..Default::default()
+            });
+            let _ = pin.job.scan.set(scan.clone());
+            let job = pin.job.clone();
+            let work = n.store.work.verifying.start();
+            tokio::task::spawn_blocking(move || {
+                let _work = work;
+                let _ = job.result.set(state.fingerprint_with(&scan));
+                job.done.notify_waiters();
+            });
+        }
+        pin.job.clone()
+    };
+    // Answer quickly while hashing continues in the background.
+    let done = job.done.notified();
+    tokio::pin!(done);
+    done.as_mut().enable();
+    if job.result.get().is_none() {
+        let _ = timeout(Duration::from_secs(1), done).await;
+    }
+    Ok(Check {
+        rows: job.scan.get().map_or(0, |s| s.rows.load(Ordering::Acquire)),
+        digest: job.result.get().cloned().transpose()?,
     })
-    .await
-    .map_err(err)?
-    .map_err(err)
 }
 
-pub(super) async fn compare(n: &Replica, id: u64, peer: &Peer) -> Result<(u64, String)> {
+/// Reuse skips ranges that both processes have hashed and not changed since.
+pub(super) async fn compare(
+    n: &Replica,
+    id: u64,
+    peer: &Peer,
+    reuse: bool,
+) -> Result<(u64, String)> {
     let deadline = Instant::now() + Duration::from_secs(90);
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let state = loop {
@@ -133,7 +199,7 @@ pub(super) async fn compare(n: &Replica, id: u64, peer: &Peer) -> Result<(u64, S
         }
         sleep(Duration::from_millis(80)).await;
     };
-    compare_pinned(n, id, peer, state, nonce).await
+    compare_pinned(n, id, peer, state, nonce, reuse, None).await
 }
 
 /// Caller holds the proposal gate and has already checked peer progress.
@@ -148,7 +214,9 @@ pub(super) async fn compare_locked(n: &Replica, id: u64, peer: &Peer) -> Result<
     if !held {
         return Err(Error::unavailable("peer moved during switch"));
     }
-    compare_pinned(n, id, peer, state, nonce).await.map(|_| ())
+    compare_pinned(n, id, peer, state, nonce, true, Some(SWITCH_LIMIT))
+        .await
+        .map(|_| ())
 }
 async fn compare_pinned(
     n: &Replica,
@@ -156,17 +224,28 @@ async fn compare_pinned(
     peer: &Peer,
     state: Arc<State>,
     nonce: String,
+    reuse: bool,
+    limit: Option<Duration>,
 ) -> Result<(u64, String)> {
     let index = state.index;
     let _verification = n.store.work.verifying.start();
+    let scan = Arc::new(Scan {
+        reuse,
+        ..Default::default()
+    });
+    let hashing = scan.clone();
     let (here, there) = tokio::join!(
-        tokio::task::spawn_blocking(move || state.fingerprint()),
-        n.net
-            .post::<_, String>(id, peer, "verify-pin", &nonce, Duration::from_secs(300))
+        tokio::task::spawn_blocking(move || state.fingerprint_with(&hashing)),
+        async {
+            let result = remote_digest(n, id, peer, &nonce, reuse, limit).await;
+            if result.is_err() {
+                scan.cancelled.store(true, Ordering::Release);
+            }
+            result
+        }
     );
+    let remote = there?;
     let local = here.map_err(Error::internal)??;
-    let remote =
-        there.map_err(|_| Error::unavailable("verification failed, repeat the comparison"))?;
     if local != remote {
         return Err(Error::new(
             "XX001",
@@ -175,6 +254,42 @@ async fn compare_pinned(
     }
     n.barrier().await?;
     Ok((index, local))
+}
+/// Poll the peer until its digest is ready. Short network failures and long
+/// comparisons are fine as long as the number of hashed rows keeps growing.
+async fn remote_digest(
+    n: &Replica,
+    id: u64,
+    peer: &Peer,
+    nonce: &str,
+    reuse: bool,
+    limit: Option<Duration>,
+) -> Result<String> {
+    let started = Instant::now();
+    let mut progress = (started, 0);
+    loop {
+        match n
+            .net
+            .post::<_, Result<Check>>(id, peer, "verify-pin", &(nonce, reuse), QUICK)
+            .await
+        {
+            Ok(answer) => {
+                let check = answer?;
+                if let Some(digest) = check.digest {
+                    return Ok(digest);
+                }
+                if check.rows > progress.1 {
+                    progress = (Instant::now(), check.rows);
+                }
+            }
+            Err(_) => sleep(Duration::from_millis(200)).await,
+        }
+        if progress.0.elapsed() > STALLED || limit.is_some_and(|l| started.elapsed() > l) {
+            return Err(Error::unavailable(
+                "verification made no progress, repeat the comparison",
+            ));
+        }
+    }
 }
 fn check(n: &Replica, id: &Identity, edit: &Edit) -> Result<()> {
     let c = &n.config;
@@ -270,7 +385,7 @@ pub async fn apply(n: &Replica, actor: &Identity, edit: &Edit) -> Result<Outcome
             if voter && edit.action == Action::Promote {
                 return Err(Error::invalid("already a voter"));
             }
-            let (at, hash) = compare(n, id, peer).await?;
+            let (at, hash) = compare(n, id, peer, false).await?;
             comparison = Some(at);
             fingerprint = Some(hash);
             index = at;

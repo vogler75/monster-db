@@ -164,7 +164,10 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
             let (nonce, index) = decode(body)?;
             encode(&super::membership::pin(n, nonce, index))
         }
-        "verify-pin" => encode(&super::membership::digest(n, &decode::<String>(body)?).await?),
+        "verify-pin" => {
+            let (nonce, reuse): (String, bool) = decode(body)?;
+            encode(&super::membership::digest(n, &nonce, reuse).await)
+        }
         "fingerprint" => {
             let current = n.store.state.load_full();
             let index: u64 = decode(body)?;

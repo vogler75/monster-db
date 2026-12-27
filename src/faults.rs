@@ -1,10 +1,17 @@
 //! Test-only failure boundaries. The production binary excludes this module.
 //! The HTTP controls are additionally gated by a loopback-only configuration.
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
 /// Shift this process's UTC clock without touching the host.
 static CLOCK: AtomicI64 = AtomicI64::new(0);
+/// Make every comparison batch take a second.
+static SLOW_HASH: AtomicBool = AtomicBool::new(false);
+pub fn slow_hash() {
+    if SLOW_HASH.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
 pub fn clock_offset() -> i64 {
     CLOCK.load(Ordering::Acquire)
 }
@@ -22,6 +29,10 @@ pub const PAIR_ARCHIVE: u8 = 11;
 pub const ACTIVE_RECEIVE: u8 = 12;
 pub const ACTIVE_RESERVE: u8 = 13;
 pub fn arm(action: &str) -> bool {
+    if matches!(action, "slow-hash" | "fast-hash") {
+        SLOW_HASH.store(action == "slow-hash", Ordering::Release);
+        return true;
+    }
     let offset = match action {
         "clock-forward" => Some(3_600_000_000_000),
         "clock-reset" => Some(0),

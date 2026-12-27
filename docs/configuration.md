@@ -6,7 +6,12 @@ Use one UTF-8 YAML document per node. The server requires a `.yaml` or `.yml` fi
 
 ## One active and one passive
 
-For [active/passive redundancy](redundancy.md), use [pair.yaml](../examples/pair.yaml) with `local-pair` or configure `secure-pair` with TLS and accounts. Specify exactly two ordered endpoints, IDs 1 and 2, and optionally `cluster.pair.ack_timeout_ms` (100–60,000 ms, default 2,000). After initialization use the dashboard to update the persisted timeout.
+For [active/passive redundancy](redundancy.md), use [pair.yaml](../examples/pair.yaml) with `local-pair` or configure `secure-pair` with TLS and accounts. Specify exactly two ordered endpoints, IDs 1 and 2,.
+
+| Key under `cluster.pair` | Default | Meaning |
+| --- | --- | --- |
+| `ack_timeout_ms` | 2,000 | Maximum wait for the passive, 100 through 60,000 milliseconds. After initialization use the dashboard to update the persisted timeout. |
+| `require_two_copies` | `false` | With `true`, writes are rejected before committing unless both nodes are in sync, and a write never succeeds with one copy. Both nodes must agree. To change it, stop both nodes, edit both files and start them again. See [strict two-copy mode](redundancy.md#require-two-copies). |
 
 ## Two independent writers
 

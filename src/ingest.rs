@@ -333,6 +333,47 @@ mod tests {
         loaded
     }
     #[test]
+    fn replica_comparison_hashes_only_changed_hours() {
+        let scan = |s: &State, reuse| {
+            let scan = crate::table::Scan {
+                reuse,
+                ..Default::default()
+            };
+            let digest = s.fingerprint_with(&scan).unwrap();
+            (digest, scan.rows.into_inner())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = State::initial("lab");
+        let hour = 3600;
+        for h in 0..30 {
+            write(
+                &mut s,
+                &format!("m v=1i {}\nm v=2i {}", h * hour, h * hour + 5),
+            );
+        }
+        let first = scan(&s, true);
+        assert_eq!(first, (s.fingerprint().unwrap(), 60));
+        assert_eq!(scan(&s, true), (first.0.clone(), 0));
+        // Writes racing a checkpoint invalidate just their own hour.
+        let (persisted, _) = s.checkpoint(dir.path(), true).unwrap();
+        write(&mut s, &format!("m v=9i {}", 3 * hour));
+        s.adopt(&persisted, 0);
+        assert_eq!(scan(&s, true), (s.fingerprint().unwrap(), 2));
+        assert_ne!(scan(&s, true).0, first.0);
+        // A restart starts without digests and must read everything again.
+        let loaded = reload(&s, dir.path(), false);
+        assert_eq!(scan(&loaded, true), (s.fingerprint().unwrap(), 60));
+        // A cancelled comparison stores nothing.
+        let fresh = reload(&s, dir.path(), false);
+        let cancelled = crate::table::Scan {
+            reuse: true,
+            cancelled: true.into(),
+            ..Default::default()
+        };
+        assert!(fresh.fingerprint_with(&cancelled).is_err());
+        assert_eq!(scan(&fresh, true), (s.fingerprint().unwrap(), 60));
+    }
+    #[test]
     fn windows_line_endings() {
         let mut s = State::initial("lab");
         write(&mut s, "m v=1i 1\r\nm v=2i 2\r\n");

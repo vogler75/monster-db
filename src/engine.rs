@@ -729,6 +729,9 @@ impl State {
     }
     /// Compare logical states at one barrier independent of file layout.
     pub fn fingerprint(&self) -> Result<String> {
+        self.fingerprint_with(&crate::table::Scan::default())
+    }
+    pub fn fingerprint_with(&self, scan: &crate::table::Scan) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(rmp_serde::to_vec(&(self.index, &self.settings)).map_err(Error::internal)?);
         self.receipts.hash_into(&mut hash)?;
@@ -737,7 +740,7 @@ impl State {
                 rmp_serde::to_vec(&(&db.name, db.revision, &db.views)).map_err(Error::internal)?,
             );
             for t in db.tables.values() {
-                t.hash_into(&mut hash)?;
+                t.hash_into(&mut hash, scan)?;
             }
         }
         Ok(hex(&hash.finalize()))

@@ -118,6 +118,9 @@ pub struct Store {
     pub state: ArcSwap<State>,
     header: Mutex<Header>,
     pub serial: tokio::sync::Mutex<()>,
+    /// Snapshots received since this process started. Each one replaces the
+    /// state without applying the skipped log entries.
+    pub installed: AtomicU64,
     pub compaction_requested: AtomicU64,
     pub compaction_published: AtomicU64,
     /// Also protect already verified segments on the receiving side until
@@ -200,6 +203,7 @@ impl Store {
                 retired,
             }),
             serial: tokio::sync::Mutex::new(()),
+            installed: AtomicU64::new(0),
             compaction_requested: AtomicU64::new(0),
             compaction_published: AtomicU64::new(0),
             incoming: Mutex::new(HashSet::new()),
@@ -454,6 +458,7 @@ impl RaftStateMachine<Types> for Machine {
             return Err(err("stale snapshot install"));
         }
         let s = self.0.clone();
+        s.installed.fetch_add(1, Ordering::AcqRel);
         tokio::task::spawn_blocking(move || s.publish(snapshot, true, 0))
             .await
             .map_err(err)?

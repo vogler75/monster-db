@@ -234,17 +234,22 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
             };
             // Polling a lost response must respect the same durability
             // policy as submitting it. Keep this query nonblocking.
-            if app
+            let single_copy = stored
+                .outcome
+                .as_ref()
+                .is_ok_and(|applied| !app.node.copies_confirmed(applied.index));
+            let undelivered = app
                 .node
                 .config
                 .active_active
                 .as_ref()
                 .is_some_and(|p| p.require_two_copies)
-                && let Some(j) = &s.dual
-                && let Ok(applied) = &stored.outcome
-                && let Some(batch) = &applied.batch
-                && !j.delivered(batch)
-            {
+                && s.dual.as_ref().is_some_and(|j| {
+                    stored.outcome.as_ref().is_ok_and(|applied| {
+                        applied.batch.as_ref().is_some_and(|b| !j.delivered(b))
+                    })
+                });
+            if single_copy || undelivered {
                 return Ok(receipt(
                     req,
                     Err(Error::unavailable(

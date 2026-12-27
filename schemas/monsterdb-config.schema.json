@@ -320,6 +320,11 @@
           "format": "uint64",
           "maximum": 60000.0,
           "minimum": 100.0
+        },
+        "require_two_copies": {
+          "description": "Reject writes unless both nodes are in sync, and never report success with one copy. Both nodes must agree.",
+          "default": false,
+          "type": "boolean"
         }
       },
       "additionalProperties": false

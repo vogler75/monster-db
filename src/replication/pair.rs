@@ -7,6 +7,7 @@ use super::{
 use crate::{
     auth::Identity,
     config::Config,
+    engine::Command,
     error::{Error, Result},
     value,
 };
@@ -17,7 +18,7 @@ use std::{
     collections::BTreeSet,
     io,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
 
@@ -52,9 +53,20 @@ impl Record {
         self.ops.push(receipt);
     }
 }
+/// One running process and the number of snapshots it has received. While it
+/// stays the same, the state changes only by applying consecutive log entries.
+type Instance = (uuid::Uuid, u64);
+/// Two instances whose data matched at a log index in this epoch.
+#[derive(Clone, Copy)]
+struct Proof {
+    instance: Instance,
+    epoch: u64,
+    index: u64,
+}
 #[derive(Serialize, Deserialize)]
 struct Report {
     hello: Hello,
+    instance: Instance,
     record: Record,
     durable: u64,
     applied: u64,
@@ -67,8 +79,19 @@ struct Health {
     seen: Option<i64>,
     verified: u64,
     admitted: bool,
+    proof: Option<Proof>,
+    /// Highest log index known to be durable and applied on both nodes.
+    confirmed: u64,
+}
+impl Health {
+    fn see(&mut self, peer: &Report) {
+        self.confirmed = self.confirmed.max(peer.durable.min(peer.applied));
+    }
 }
 pub struct Pair {
+    instance: uuid::Uuid,
+    /// Never acknowledge a write that has only one copy.
+    strict: bool,
     restart: AtomicBool,
     history: Vec<u64>,
     record: Mutex<Record>,
@@ -94,6 +117,9 @@ pub(super) fn recover(c: &Config, d: &Disk) -> io::Result<()> {
 }
 impl Pair {
     pub fn single_copy(&self, id: u64) -> bool {
+        if self.strict {
+            return false;
+        }
         let r = self.record.lock();
         if id == r.active {
             r.alone
@@ -124,6 +150,8 @@ impl Pair {
             d.write("pair_fresh", &false)?;
         }
         Ok(Self {
+            instance: uuid::Uuid::new_v4(),
+            strict: c.pair_two_copies,
             restart: AtomicBool::new(false),
             history: d.read("pair_history")?.unwrap_or_default(),
             record: Mutex::new(record),
@@ -132,6 +160,8 @@ impl Pair {
                 seen: None,
                 verified: 0,
                 admitted: fresh,
+                proof: None,
+                confirmed: 0,
             }),
             verifying: AtomicBool::new(false),
         })
@@ -152,6 +182,11 @@ const RPC: Duration = Duration::from_secs(2);
 // The vote cannot move while the target is down. Return to the monitor so an
 // operator can recover this node. The next contact resumes the transfer.
 const TRANSFER: Duration = Duration::from_secs(5);
+fn uncertain(index: u64) -> Error {
+    Error::unavailable(format!(
+        "locally committed at index {index}, second copy unconfirmed, check the result before retrying and reuse the request ID where supported"
+    ))
+}
 fn readonly() -> Error {
     Error::new(
         "25006",
@@ -172,10 +207,50 @@ impl Replica {
         }
         Ok(())
     }
+    /// Refuse a strict write while a second copy is known to be unavailable.
+    pub(super) fn require_copies(&self, command: &Command) -> Result<()> {
+        let Some(p) = self.pair.as_ref().filter(|p| p.strict) else {
+            return Ok(());
+        };
+        let ready = {
+            let r = p.record.lock();
+            let h = p.health.lock();
+            !r.alone && h.verified > 0 && h.peer.is_some()
+        };
+        // A retry of a locally committed request must report that commit.
+        if ready
+            || command
+                .token
+                .as_ref()
+                .is_some_and(|t| self.store.state.load().receipt(t, command.issued).is_some())
+        {
+            return Ok(());
+        }
+        Err(Error::new(
+            "53300",
+            "nothing was committed, two copies are required and the passive node is not in sync",
+        ))
+    }
+    /// Whether an earlier commit can be reported as successful.
+    pub fn copies_confirmed(&self, index: u64) -> bool {
+        self.pair.as_ref().is_none_or(|p| {
+            !p.strict
+                || p.record.lock().active != self.config.node_id
+                || p.health.lock().confirmed >= index
+        })
+    }
+    pub(super) async fn confirm_copies(&self, index: u64) -> Result<()> {
+        if self.copies_confirmed(index) {
+            Ok(())
+        } else {
+            self.ack_pair(index).await
+        }
+    }
     fn pair_report(&self, p: &Pair) -> Report {
         let m = self.metrics();
         Report {
             hello: Hello::own(self),
+            instance: (p.instance, self.store.installed.load(Ordering::Acquire)),
             record: p.record.lock().clone(),
             durable: self.store.disk.durable.load(Ordering::Acquire),
             applied: self.store.state.load().index,
@@ -245,7 +320,11 @@ impl Replica {
             (r.alone, r.timeout, r.epoch)
         };
         if alone {
-            return Ok(());
+            return if p.strict {
+                Err(uncertain(index))
+            } else {
+                Ok(())
+            };
         }
         let confirmed = timeout(Duration::from_millis(wait), async {
             loop {
@@ -255,6 +334,7 @@ impl Replica {
                     && peer.durable >= index
                     && peer.applied >= index
                 {
+                    p.health.lock().see(&peer);
                     return;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -266,6 +346,9 @@ impl Replica {
             let mut h = p.health.lock();
             h.verified = 0;
             h.peer = None;
+            if p.strict {
+                return Err(uncertain(index));
+            }
         }
         self.allow_write()
     }
@@ -283,7 +366,8 @@ impl Replica {
             && r.pending.is_none()
             && s.leader_id == Some(local)
             && !s.isolated
-            && s.voters == [local];
+            && s.voters == [local]
+            && (!p.strict || !r.alone && h.verified > 0 && peer.is_some());
         let (alone, verified) = if active {
             (r.alone, h.verified)
         } else {
@@ -307,6 +391,7 @@ impl Replica {
             "activeNodeId": r.active.to_string(),
             "role": if active { "ACTIVE" } else { "PASSIVE" },
             "writable": writable,
+            "requireTwoCopies": p.strict,
             "state": state,
             "lastContact": h.seen.map(value::timestamp),
             "lagEntries": peer.map(|s| s.applied.abs_diff(self.store.state.load().index).to_string()),
@@ -513,6 +598,52 @@ impl Replica {
     }
 }
 
+/// Return to two copies. After a short disconnect the log alone proves that
+/// two unchanged processes still hold the same data. Compare otherwise.
+async fn resync(n: &Replica, p: &Pair, other: u64) -> Result<()> {
+    let epoch = p.epoch();
+    let (instance, proof) = {
+        let h = p.health.lock();
+        let Some(peer) = &h.peer else { return Ok(()) };
+        (peer.instance, h.proof)
+    };
+    let known = proof.filter(|proof| proof.instance == instance && proof.epoch == epoch);
+    let index = match known {
+        Some(proof) => proof.index,
+        None => {
+            let (index, _) = membership::compare(n, other, &n.config.member(other)?, true).await?;
+            p.health.lock().proof = Some(Proof {
+                instance,
+                epoch,
+                index,
+            });
+            index
+        }
+    };
+    let _gate = n.proposals.write().await;
+    // Writes are paused. A busy passive needs a moment for the last entries.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        let s = n.contact(None).await?;
+        if s.instance != instance || s.record.epoch != epoch || p.epoch() != epoch {
+            return Ok(());
+        }
+        let latest = n.store.state.load().index;
+        if s.applied >= latest && s.durable >= latest {
+            n.allow_write()?;
+            p.modify(&n.store.disk, |r| r.alone = false)?;
+            let mut h = p.health.lock();
+            h.verified = index;
+            h.see(&s);
+            h.peer = Some(s);
+            tracing::info!(index, latest, compared = known.is_none(), "pair is in sync");
+            return Ok(());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
 pub async fn monitor(n: Replica) -> io::Result<()> {
     let p = n.pair.as_ref().unwrap();
     let id = n.config.node_id;
@@ -658,6 +789,9 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
                 h.verified = 0
             }
             h.seen = Some(value::now());
+            if agrees && r.active == id {
+                h.see(&remote);
+            }
             h.peer = Some(remote);
         }
         if !agrees
@@ -695,19 +829,8 @@ pub async fn monitor(n: Replica) -> io::Result<()> {
             let node = n.clone();
             tokio::spawn(async move {
                 let p = node.pair.as_ref().unwrap();
-                match membership::compare(&node, other, &node.config.member(other).unwrap()).await {
-                    Ok((index, _)) => {
-                        let _gate = node.proposals.write().await;
-                        if let Ok(s) = node.contact(None).await
-                            && s.applied >= node.store.state.load().index
-                            && s.record.epoch == p.epoch()
-                            && node.allow_write().is_ok()
-                            && p.modify(&node.store.disk, |r| r.alone = false).is_ok()
-                        {
-                            p.health.lock().verified = index;
-                        }
-                    }
-                    Err(e) => tracing::warn!("pair verification failed: {e}"),
+                if let Err(e) = resync(&node, p, other).await {
+                    tracing::warn!("pair verification failed: {e}");
                 }
                 p.verifying.store(false, Ordering::Release);
             });

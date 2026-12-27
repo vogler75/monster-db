@@ -557,6 +557,7 @@ impl Replica {
         Ok(outer)
     }
     pub async fn wait_delivery(&self, mut applied: Applied) -> Result<Applied> {
+        self.confirm_copies(applied.index).await?;
         let (Some(d), Some(b)) = (&self.dual, &mut applied.batch) else {
             return Ok(applied);
         };

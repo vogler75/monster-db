@@ -19,7 +19,7 @@ Open **Overview** on either endpoint. **Ready nodes** counts the nodes reporting
 
 | What the dashboard shows | What is happening |
 | --- | --- |
-| Comparing replicas | Both processes compare a common snapshot of their logical data after startup or reconnection. While they are checking it, the log positions can be equal and the pair can still show CATCHING_UP. |
+| Comparing replicas | Both processes compare a common snapshot of their logical data after either one starts, or after the passive received a snapshot. A short disconnect needs no comparison. While they are checking it, the log positions can be equal and the pair can still show CATCHING_UP. |
 | Receiving or installing a snapshot | A replica is transferring or installing data. Check transferred bytes and the applied index. |
 | Building tag indexes | A local worker reads tag columns from Parquet for one bulk table at a time. Watch the completed segment count for that table and the number of ready tables. The counts measure work on that node, independently of replication lag. |
 | Tag indexes pending | Some bulk tables still need to load their local cache or start indexing. Skipped tables use the ordinary scan path. |
@@ -34,6 +34,21 @@ During sustained ingestion the active can commit a batch before it finishes appl
 One Raft voter commits locally and streams to a nonvoting learner. A new replica receives missing immutable segments plus the log tail. A logical comparison at a common applied index establishes synchronization. While synchronized the active waits for the passive's durable and applied positions before replying. If the wait expires, the active records single-copy mode and may acknowledge with only its own disk. The initial timeout is 2,000 ms. Change it in Redundancy while synchronized (100–60,000 ms). The persisted revision takes precedence over YAML.
 
 ALONE is a warning. A disconnected passive can serve stale results. A fresh replica cannot read data before installation. Read from the active when you need the latest writes. A successful write during an outage can be lost if the active is destroyed or the passive is promoted before catch-up. Backups remain necessary.
+
+### Require two copies
+
+Set `cluster.pair.require_two_copies: true` on **both nodes** if losing an acknowledged write is worse than pausing. The default is `false`. Nodes with different values refuse to connect to each other.
+
+- While the passive is known to be unavailable or not yet in sync, the active rejects every write before committing. Clients receive SQLSTATE 53300, HTTP 503 or a rejected GraphQL operation. Nothing was stored, so the write can be repeated later.
+- If the passive fails during a write, the active may have committed it already. The client receives SQLSTATE 57P03 once the acknowledgment timeout expires. The result is uncertain. Check it, or retry with the same request ID or `Idempotency-Key`, which reports success only after the second copy is confirmed.
+- Writes resume by themselves once both nodes are in sync. Reads continue on both nodes.
+- A new pair accepts its first write after the passive has joined. After an emergency promotion or a confirmed active, writes stay paused until the other node returns or is replaced. To continue with one node, stop it, set the option to `false` and start it again.
+
+`redundancy.writable` is false while writes are paused, and `redundancy.requireTwoCopies` shows the mode. `/health/leader` still identifies the active.
+
+### Return to IN_SYNC
+
+If both processes kept running, the replicated log proves that their data still matches. The pair returns to IN_SYNC as soon as the passive has caught up, however large the tables are. After a restart, a role switch or a snapshot transfer, the nodes compare their data again. Each keeps the digests of unchanged UTC hours in memory and reads only what changed. A process that just started has no digests and reads all native tables once. The comparison may take as long as it needs while rows are being processed. It is repeated if the other node reports no progress for 60 seconds.
 
 ## Compatibility and monitoring
 

@@ -199,6 +199,7 @@ pub struct Config {
     pub database: String,
     pub profile: String,
     pub pair_timeout: Option<u64>,
+    pub pair_two_copies: bool,
     pub active_active: Option<ActiveActive>,
     pub peers: BTreeMap<u64, Peer>,
     pub tls: Option<Tls>,

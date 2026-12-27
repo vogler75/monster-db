@@ -11,6 +11,8 @@ cluster:
     - 127.0.0.1:24292
   pair:
     ack_timeout_ms: 2000
+    # Pause writes instead of continuing with one copy. Both nodes must agree.
+    # require_two_copies: true
 network:
   http: 127.0.0.1:24280
   postgres: 127.0.0.1:24281

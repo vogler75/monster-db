@@ -251,6 +251,7 @@ impl Replica {
             drop(_proposal);
             return self.wait_delivery(applied).await;
         }
+        self.require_copies(&command)?;
         self.local_commit(command).await
     }
     pub(super) async fn local_commit(&self, command: Command) -> Result<Applied> {

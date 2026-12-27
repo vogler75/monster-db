@@ -142,6 +142,8 @@ function statusNotice(cluster, pair, localNode) {
         ? "Waiting for the active node. Local reads remain available, but data may be outdated until replication resumes."
         : "Waiting for the active node. The local replica is not ready for reads."
     }
+    if (pair.state !== "IN_SYNC" && pair.role === "ACTIVE" && pair.requireTwoCopies)
+      return "Writes are paused until both nodes are in sync. This pair requires two copies."
     if (pair.state !== "IN_SYNC")
       return pair.writable
         ? "Redundancy degraded. Writes may have only one durable copy."
@@ -343,6 +345,8 @@ function redundancy(root) {
             other +
             " or fence it from every writer first. A disconnected peer may still be writing. Continuing can lose unreplicated data."
         ),
+        p.requireTwoCopies &&
+          note("This pair requires two copies. Writes stay paused until another node is in sync."),
         field("Enter the fenced node ID to accept this risk", confirm),
       ],
       {
@@ -377,7 +381,7 @@ function redundancy(root) {
       stat(
         "Active node",
         p.activeNodeId ? "Node " + p.activeNodeId : "Unknown",
-        p.writable ? "Writes accepted here" : "Local reads only",
+        p.writable ? "Writes accepted here" : p.role === "ACTIVE" ? "Writes paused" : "Local reads only",
         "server"
       ),
       stat(
@@ -397,6 +401,7 @@ function redundancy(root) {
         ["Setting", "Value"],
         [
           ["Acknowledgment timeout", p.settings.ackTimeoutMs + " ms"],
+          ["Copies required", p.requireTwoCopies ? "Two" : "One after the timeout"],
           ["Settings revision", p.settings.revision],
           ["Snapshot transfer", bytes(p.snapshotBytes) + " / " + bytes(p.snapshotTotal)],
           ["Preserved epochs", p.preservedEpochs.join(", ") || "None"],

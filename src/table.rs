@@ -58,7 +58,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -86,6 +86,31 @@ struct Entry {
 }
 
 type HourProofs = [Arc<OnceLock<[u8; 32]>>; 24];
+type HourDigests = [[u8; 32]; 24];
+
+fn hour(ts: i64) -> usize {
+    (ts.rem_euclid(DAY) / (60 * MINUTE)) as usize
+}
+
+/// One comparison of a pinned snapshot. The caller can observe its progress
+/// and stop it. Reuse trusts digests this process computed from the same rows.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub reuse: bool,
+    pub rows: AtomicU64,
+    pub cancelled: AtomicBool,
+}
+impl Scan {
+    fn step(&self, rows: usize) -> Result<()> {
+        #[cfg(feature = "test-controls")]
+        crate::faults::slow_hash();
+        self.rows.fetch_add(rows as u64, Ordering::Release);
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(Error::unavailable("replica comparison cancelled"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Partition {
@@ -97,20 +122,26 @@ struct Partition {
     // sortable time. Late arrivals only add a prefix if it is new.
     series: OrdSet<SharedKey>,
     blocks: Vec<Arc<Block>>,
-    // Computed only by active-active verification. Each immutable snapshot
-    // can reuse unaffected UTC hours through writes and local compaction.
+    // Each immutable snapshot can reuse unaffected UTC hours through writes
+    // and local compaction. Active-active digests omit local row versions,
+    // replicas of one log include them.
     verified: OnceLock<Box<HourProofs>>,
+    replicated: OnceLock<Box<HourProofs>>,
 }
 impl Partition {
+    fn proven(&self) -> bool {
+        self.verified.get().is_some() || self.replicated.get().is_some()
+    }
     fn invalidate_proof(&mut self, ts: Option<i64>) {
-        if let Some(hours) = self.verified.get_mut() {
-            let hour = ts.unwrap_or(0).rem_euclid(DAY) / (60 * MINUTE);
-            let slot = &mut hours[hour as usize];
-            // A verifier may still be populating the older snapshot's slot.
-            if let Some(lock) = Arc::get_mut(slot) {
-                lock.take();
-            } else {
-                *slot = Arc::default();
+        for proofs in [&mut self.verified, &mut self.replicated] {
+            if let Some(hours) = proofs.get_mut() {
+                let slot = &mut hours[hour(ts.unwrap_or(0))];
+                // A verifier may still be populating the older snapshot's slot.
+                if let Some(lock) = Arc::get_mut(slot) {
+                    lock.take();
+                } else {
+                    *slot = Arc::default();
+                }
             }
         }
     }
@@ -392,30 +423,66 @@ impl Table {
         Ok(hash.finalize().into())
     }
 
-    pub fn hash_into(&self, hash: &mut sha2::Sha256) -> Result<()> {
+    /// Digest the given UTC hours in one pass over the key index. Segments are
+    /// ordered by key, so one pass per hour would decode every page 24 times.
+    fn hash_hours(&self, p: &Partition, wanted: [bool; 24], scan: &Scan) -> Result<HourDigests> {
+        use sha2::Digest;
+        let slot = |key: &SharedKey| {
+            if self.schema.series {
+                hour(unsigned_time(key).unwrap_or(0))
+            } else {
+                0
+            }
+        };
+        let mut hashes = std::array::from_fn::<_, 24, _>(|_| sha2::Sha256::new());
+        let cols = self.columns();
+        let batch = self.batch_size(&cols);
+        let mut iter = p.index.iter().filter(|(key, _)| wanted[slot(key)]);
+        loop {
+            let chunk = iter.by_ref().take(batch).collect::<Vec<_>>();
+            if chunk.is_empty() {
+                break;
+            }
+            let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
+            let count = chunk.len();
+            for ((key, e), row) in chunk.into_iter().zip(rows) {
+                hashes[slot(key)].update(
+                    rmp_serde::to_vec(&(
+                        key,
+                        e.version,
+                        matches!(e.location, Location::Deleted),
+                        row,
+                    ))
+                    .map_err(Error::internal)?,
+                );
+            }
+            scan.step(count)?;
+        }
+        Ok(hashes.map(|h| h.finalize().into()))
+    }
+
+    pub fn hash_into(&self, hash: &mut sha2::Sha256, scan: &Scan) -> Result<()> {
         use sha2::Digest;
         hash.update(rmp_serde::to_vec(&(&self.schema, self.last_write)).map_err(Error::internal)?);
         for r in self.runs.values() {
             hash.update(rmp_serde::to_vec(&r.meta).map_err(Error::internal)?);
         }
-        let cols = self.columns();
         for (&part, p) in &self.parts {
-            let mut iter = p.index.iter();
-            loop {
-                let chunk = iter
-                    .by_ref()
-                    .take(self.batch_size(&cols))
-                    .collect::<Vec<_>>();
-                if chunk.is_empty() {
-                    break;
+            let digests = if scan.reuse {
+                let hours = p.replicated.get_or_init(Box::default);
+                let wanted = std::array::from_fn(|h| hours[h].get().is_none());
+                if wanted.contains(&true) {
+                    let fresh = self.hash_hours(p, wanted, scan)?;
+                    for (slot, digest) in hours.iter().zip(fresh) {
+                        // Concurrent comparisons of one snapshot agree.
+                        let _ = slot.set(digest);
+                    }
                 }
-                let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
-                for ((key, e), row) in chunk.into_iter().zip(rows) {
-                    hash.update(
-                        rmp_serde::to_vec(&(part, key, e.version, row)).map_err(Error::internal)?,
-                    );
-                }
-            }
+                std::array::from_fn(|h| *hours[h].get().unwrap())
+            } else {
+                self.hash_hours(p, [true; 24], scan)?
+            };
+            hash.update(rmp_serde::to_vec(&(part, digests)).map_err(Error::internal)?);
         }
         Ok(())
     }
@@ -590,7 +657,7 @@ impl Table {
         } else {
             None
         };
-        let time = if self.schema.series && (new_key || p.verified.get().is_some()) {
+        let time = if self.schema.series && (new_key || p.proven()) {
             unsigned_time(&key)
         } else {
             None

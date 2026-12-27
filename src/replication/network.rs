@@ -79,6 +79,7 @@ impl Transport {
                         &cfg.voters,
                         &cfg.database,
                         &cfg.accounts,
+                        cfg.pair_two_copies,
                     ))
                     .expect("pair protocol settings"),
                 )

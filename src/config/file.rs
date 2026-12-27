@@ -153,6 +153,10 @@ struct PairConfig {
     #[serde(default = "ack_timeout")]
     #[schemars(range(min = 100, max = 60000))]
     ack_timeout_ms: u64,
+    /// Reject writes unless both nodes are in sync, and never report success with one copy.
+    /// Both nodes must agree.
+    #[serde(default)]
+    require_two_copies: bool,
 }
 fn ack_timeout() -> u64 {
     2000
@@ -304,6 +308,7 @@ impl From<NodeFile> for Config {
                 Profile::Secure => "secure",
             }
             .into(),
+            pair_two_copies: pair.as_ref().is_some_and(|p| p.require_two_copies),
             pair_timeout: pair.map(|p| p.ack_timeout_ms),
             active_active,
             database,

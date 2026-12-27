@@ -80,7 +80,7 @@ MonsterDB **0.4.1** lets both local active-active writers accept anonymous LAN r
 
 MonsterDB **0.4.0** adds two ways to replicate data between two machines. [Compare the replication modes](replication-modes.md) to choose which sites can keep writing during a network outage.
 
-- **[Active/passive](redundancy.md)** gives one writer a readable standby. Switch roles while synchronized or recover manually after fencing a failed writer. The passive rejects writes and can serve stale reads. The active can acknowledge a single durable copy during an outage.
+- **[Active/passive](redundancy.md)** gives one writer a readable standby. Switch roles while synchronized or recover manually after fencing a failed writer. The passive rejects writes and can serve stale reads. The active can acknowledge a single durable copy during an outage unless you [require two](redundancy.md#require-two-copies).
 - **[Active/active](active-active.md)** lets both sites write ordinary SQL rows and eligible time series while disconnected. Tables qualify automatically from their schema. After reconnection, the newest row or delete wins per primary key. Complementary measurements merge, and disputed fields read as `NULL` until reviewed. One writer owns the catalog.
 - **[Dashboard and GraphQL](management.md)** show node activity, replication lag, pending deliveries and conflicts. Operators can switch the active node, pause or resume active/active delivery and resolve disputed values. Peer outages and recoveries are logged once per transition.
 

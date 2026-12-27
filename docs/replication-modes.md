@@ -18,7 +18,7 @@
 | --- | --- | --- | --- |
 | Who orders writes? | One elected leader for the whole cluster | One designated active node | Each writer orders its own changes |
 | Where can I send a write? | Any healthy voter. Followers forward commands to the leader. | Only the active. The passive rejects writes. | Either writer for ordinary SQL and eligible time series |
-| What does a successful write guarantee? | A durable majority, at least two of three | Normally both copies while in sync. The active can fall back to one. | At least one copy by default. You can require confirmation of both. |
+| What does a successful write guarantee? | A durable majority, at least two of three | Normally both copies while in sync. The active can fall back to one unless you require two. | At least one copy by default. You can require confirmation of both. |
 | Where can I read? | Any voter that confirms the current position through the leader and catches up | Both nodes. The passive can be stale. | Both nodes. Each sees its local state. |
 | What if the current writer goes down? | The remaining majority elects a new leader. | The passive stays read-only until promoted. | The other writer continues eligible work. Catalog ownership stays fixed. |
 | How does a returning node catch up? | Replay the shared log or install a snapshot and replay the tail | Follow the active's history | Exchange missing batches in both directions and merge by key or field |
@@ -41,7 +41,7 @@ A majority is more than half of the voters. Three voters tolerate one unavailabl
 
 Use this for a primary SCADA server and a standby that can run reports. The active is the only Raft voter. The passive follows the log as a non-voting replica.
 
-- **Passive or link fails.** A running active normally waits for the passive to persist and apply the write. After the acknowledgment timeout it can continue with one copy. If the active disk is then lost, the latest writes may be lost too.
+- **Passive or link fails.** A running active normally waits for the passive to persist and apply the write. After the acknowledgment timeout it can continue with one copy. If the active disk is then lost, the latest writes may be lost too. Set [`require_two_copies`](redundancy.md#require-two-copies) to pause writes instead.
 - **Active fails.** The passive can still serve its installed snapshot. It rejects writes across PostgreSQL, HTTP and GraphQL. Loss of contact alone never promotes it. An isolated active that restarts also waits for confirmation.
 - **Planned switch.** Drain writers, wait for `IN_SYNC`, choose **Redundancy → Switch active** on the active node, then reconnect writers to the new active.
 - **Emergency promotion.** First prevent the old active from accepting *any* writes, including from local clients. This is called fencing. Check the last known replication position and accept any potential loss before promotion. This also recovers a survivor of an [interrupted switch](redundancy.md#switch-and-recover). On return, the former active preserves its divergent state and rebuilds from the new active. Operators must reconcile any missing work separately.

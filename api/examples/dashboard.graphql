@@ -8,7 +8,7 @@ query Dashboard {
     positions { sequence digest bytes } peerPositions { sequence digest bytes }
     verifiedPositions { sequence digest bytes } verifiedDigest
   }
-  redundancy { pairId localNodeId activeNodeId role state epoch writable lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } }
+  redundancy { pairId localNodeId activeNodeId role state epoch writable requireTwoCopies lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } }
   viewer { displayName permissions }
   capabilities {
     apiVersion serverVersion languages subscriptions maxPageSize maxRows
@@ -226,7 +226,7 @@ query ActiveActiveBatch($token: ID!, $wait: Int!) { activeActiveBatch(token: $to
 mutation SetActiveActivePaused($paused: Boolean!) { setActiveActivePaused(paused: $paused) { nodeId state paused } }
 mutation DeclareWriterLost($input: DeclareWriterLost!) { declareWriterLost(input: $input) { nodeId state peerLost } }
 mutation ResolveActiveActive($input: ResolveObservation!) { resolveActiveActive(input: $input) { requestId conflictId actor table time field revision alternatives chosen } }
-subscription PairChanged { redundancyChanged { pairId localNodeId activeNodeId role state epoch writable lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } } }
+subscription PairChanged { redundancyChanged { pairId localNodeId activeNodeId role state epoch writable requireTwoCopies lastContact lagEntries localDurableIndex localAppliedIndex peerDurableIndex peerAppliedIndex snapshotBytes snapshotTotal lastVerifiedIndex preservedEpochs settings { revision ackTimeoutMs } currentOperation { requestId phase epoch activeNodeId errorCode } } }
 query PairOperation($id: ID!) { redundancyOperation(requestId: $id) { requestId phase epoch activeNodeId errorCode } }
 mutation SwitchActive($input: SwitchActiveInput!) { switchActive(input: $input) { requestId phase epoch activeNodeId errorCode } }
 mutation PromotePassive($input: PromotePassiveInput!) { promotePassive(input: $input) { requestId phase epoch activeNodeId errorCode } }

@@ -52,6 +52,14 @@ test("active-active examples use separate storage and the same peer contract", (
   }
 })
 
+test("a pair can require two copies", () => {
+  const node = example("pair")
+  node.cluster.pair.require_two_copies = true
+  assert(check(node), JSON.stringify(check.errors))
+  node.cluster.pair.require_two_copies = "yes"
+  assert.equal(check(node), false)
+})
+
 test("Anonymous read access requires explicit client networks", () => {
   const node = example("standalone-lan")
   const reader = node.security.anonymous_read_access

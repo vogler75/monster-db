@@ -634,7 +634,7 @@ async fn maintenance(app: App) -> std::io::Result<()> {
             let mut slot = node.verification.lock();
             if slot
                 .as_ref()
-                .is_some_and(|(_, time, _)| time.elapsed() > Duration::from_secs(60))
+                .is_some_and(|p| p.touched.elapsed() > Duration::from_secs(60))
             {
                 *slot = None
             }

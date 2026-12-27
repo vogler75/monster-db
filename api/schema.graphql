@@ -683,7 +683,10 @@ type Redundancy {
   activeNodeId: ID
   role: PairRole!
   state: PairState!
+  "False while the node is passive or cannot accept writes, including a strict pair that is not in sync."
   writable: Boolean!
+  "Writes need both nodes. Set by cluster.pair.require_two_copies."
+  requireTwoCopies: Boolean!
   lastContact: Instant
   lagEntries: UInt64
   localDurableIndex: UInt64!
