@@ -39,6 +39,7 @@ pub struct Replica {
     pub dual: Option<Arc<super::dual::Coordinator>>,
     pub pair: Option<Arc<super::pair::Pair>>,
     pub monitor: Arc<crate::management::Monitor>,
+    pub queries: Arc<crate::query_log::QueryLog>,
     pub(crate) proposals: Arc<tokio::sync::RwLock<()>>,
     pub(crate) membership: Arc<tokio::sync::Mutex<()>>,
     pub(crate) verification: Arc<parking_lot::Mutex<super::membership::Pin>>,
@@ -158,6 +159,7 @@ impl Replica {
             dual,
             pair,
             monitor: Default::default(),
+            queries: Arc::new(crate::query_log::QueryLog::new(config.query_log.entries)),
             proposals: Default::default(),
             membership: Default::default(),
             verification: Default::default(),
@@ -400,6 +402,9 @@ impl Replica {
 }
 #[async_trait::async_trait]
 impl Backend for Replica {
+    fn query_log(&self) -> Option<&crate::query_log::QueryLog> {
+        Some(&self.queries)
+    }
     fn pair_role(&self) -> Option<(u64, bool)> {
         self.pair
             .as_ref()

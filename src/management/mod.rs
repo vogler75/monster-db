@@ -9,6 +9,7 @@ mod gql;
 mod jobs;
 pub(crate) mod metrics;
 mod pagination;
+mod queries;
 mod settings;
 mod statements;
 use crate::{
@@ -185,6 +186,7 @@ async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
         "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
             return jobs::route(app, id, op, args).await;
         }
+        "sqlStatements" => return queries::route(app, id, op, args).await,
         "exportJob" | "cancelExport" => return exports::route(app, id, op, args).await,
         "transferLeadership" => {
             use crate::replication::handover;
@@ -341,6 +343,7 @@ fn peer_request(app: &App, body: &[u8], observe_only: bool) -> Response {
         "queryJob" | "queryChanged" | "queryPage" | "cancelQuery" | "activeQueries" => {
             jobs::local(app, &id, &op, &args)
         }
+        "sqlStatements" => queries::local(app, &id, &args),
         "exportJob" | "cancelExport" => exports::local(app, &id, &op, &args),
         _ => Err(Error::forbidden()),
     };

@@ -2,6 +2,7 @@ pub mod codec;
 use crate::{
     auth,
     error::Error,
+    query_log::{Origin, Running},
     replication::cluster::Replica,
     sql::{
         session::{Backend, Session},
@@ -42,9 +43,11 @@ struct Prepared {
     sql: Sql,
     params: Vec<(Type, Kind)>,
     fields: Vec<Field>,
+    text: Arc<str>,
 }
 #[derive(Clone)]
 struct Pg {
+    peer: std::net::SocketAddr,
     anonymous_read_access: bool,
     /// This peer can log in with an account although the profile has no TLS.
     password_access: bool,
@@ -223,17 +226,35 @@ impl Pg {
             tracing::info!("client-test SQL {}", _sql.replace(['\n', '\r'], " "));
         }
     }
+    fn log(&self, s: &Session, text: &str, params: usize) -> Running {
+        self.node.queries.begin(
+            Origin {
+                user: s.user.clone(),
+                admin: s.catalog,
+                database: s.db.clone(),
+                application: s.application_name().to_owned(),
+                client: Some(self.peer.to_string()),
+                source: "postgres",
+                in_transaction: s.in_tx(),
+            },
+            text,
+            params,
+        )
+    }
     async fn run(
         &self,
         s: &mut Session,
+        text: &str,
         sql: &Sql,
         params: &[(Kind, Value)],
         format: Format,
     ) -> PgWireResult<Response> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| pg(Error::new("53300", "query capacity exhausted")))?;
+        let running = self.log(s, text, params.len());
+        let Ok(_slot) = self.slots.try_acquire() else {
+            let e = Error::new("53300", "query capacity exhausted");
+            running.fail(&e);
+            return Err(pg(e));
+        };
         let ms = self
             .node
             .store
@@ -246,16 +267,15 @@ impl Pg {
             s.execute(&self.node, sql, params),
         )
         .await;
-        match result {
-            Ok(result) => codec::response(result.map_err(pg)?, format).map_err(pg),
-            Err(_) => {
-                s.fail();
-                Err(pg(Error::new(
-                    "57014",
-                    "statement timed out, submitted commit outcome may be unknown",
-                )))
-            }
-        }
+        let result = result.unwrap_or_else(|_| {
+            s.fail();
+            Err(Error::new(
+                "57014",
+                "statement timed out, submitted commit outcome may be unknown",
+            ))
+        });
+        running.finish(&result);
+        codec::response(result.map_err(pg)?, format).map_err(pg)
     }
 }
 #[async_trait]
@@ -283,13 +303,28 @@ impl SimpleQueryHandler for Pg {
         let mut s = self.session.lock().await;
         client.portal_store().rm_statement(DEFAULT_NAME);
         self.trace_test(text);
-        let statements = syntax::parse(text).inspect_err(|_| s.fail()).map_err(pg)?;
+        let statements = syntax::parse(text)
+            .inspect_err(|e| {
+                self.log(&s, text, 0).fail(e);
+                s.fail()
+            })
+            .map_err(pg)?;
         if statements.is_empty() {
             return Ok(vec![Response::EmptyQuery]);
         }
+        let single = statements.len() == 1;
         let mut out = vec![];
         for sql in statements {
-            out.push(self.run(&mut s, &sql, &[], Format::UnifiedText).await?);
+            // One message can hold several statements. Log each on its own.
+            let part = match sql.statement() {
+                Some(s) if !single => Some(s.to_string()),
+                _ => None,
+            };
+            let text = part.as_deref().unwrap_or(text);
+            out.push(
+                self.run(&mut s, text, &sql, &[], Format::UnifiedText)
+                    .await?,
+            );
             self.release_statements(client.portal_store(), &sql)?;
         }
         Ok(out)
@@ -309,7 +344,13 @@ impl QueryParser for Pg {
     {
         let mut s = self.session.lock().await;
         self.trace_test(text);
-        let mut statements = syntax::parse(text).inspect_err(|_| s.fail()).map_err(pg)?;
+        // Executions are logged later. Planning already finds most mistakes.
+        let mut statements = syntax::parse(text)
+            .inspect_err(|e| {
+                self.log(&s, text, 0).fail(e);
+                s.fail()
+            })
+            .map_err(pg)?;
         if statements.is_empty() {
             return Ok(None);
         }
@@ -326,7 +367,10 @@ impl QueryParser for Pg {
         let (inferred, fields) = s
             .describe(&self.node, &sql, &types)
             .await
-            .inspect_err(|_| s.fail())
+            .inspect_err(|e| {
+                self.log(&s, text, types.len()).fail(e);
+                s.fail()
+            })
             .map_err(pg)?;
         let params = inferred
             .into_iter()
@@ -345,6 +389,7 @@ impl QueryParser for Pg {
             sql,
             params,
             fields,
+            text: text.into(),
         }))
     }
     fn get_parameter_types(&self, s: &Prepared) -> PgWireResult<Vec<Type>> {
@@ -455,6 +500,7 @@ impl ExtendedQueryHandler for Pg {
         let output = self
             .run(
                 &mut s,
+                &stmt.text,
                 &stmt.sql,
                 &bindings,
                 portal.result_column_format.clone(),
@@ -494,6 +540,7 @@ pub async fn listen(
             continue;
         };
         let handlers = Handlers(Arc::new(Pg {
+            peer,
             anonymous_read_access,
             password_access,
             loopback,

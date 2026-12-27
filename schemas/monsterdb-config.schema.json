@@ -52,6 +52,14 @@
         }
       ]
     },
+    "query_log": {
+      "description": "Log of the last SQL statements, in memory only.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/QueryLogging"
+        }
+      ]
+    },
     "security": {
       "description": "Authentication, TLS and optional private test network access.",
       "allOf": [
@@ -426,6 +434,21 @@
         "lan-read-test",
         "secure"
       ]
+    },
+    "QueryLogging": {
+      "description": "SQL statements that `monsterdb.query_log` shows.",
+      "type": "object",
+      "properties": {
+        "entries": {
+          "description": "Last statements to keep in the memory of this node. 0 turns the log off.",
+          "default": 1000,
+          "type": "integer",
+          "format": "uint",
+          "maximum": 10000.0,
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
     },
     "Security": {
       "type": "object",

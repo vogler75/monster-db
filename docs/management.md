@@ -51,6 +51,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
 | Query editor | `Execute`, `RunStatement`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Cancellation, tables, time charts and bounded results. [SQL changes](#changes-in-the-query-editor) after a confirmation. |
+| SQL log | `SqlStatements` | [Recent and slow SQL statements](operations.md#sql-statement-log) of any node, with filters, details and errors |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
 The embedded [console](../ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](operations.md) for operator tasks.

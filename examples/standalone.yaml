@@ -21,6 +21,9 @@ storage:
   checkpoint_seconds: 30
   scrub_seconds: 86400
   snapshot_bytes_per_second: 33554432
+# The last SQL statements, shown by monsterdb.query_log. 0 turns the log off.
+query_log:
+  entries: 1000
 graphql:
   allowed_origins:
     - http://localhost:5173

@@ -53,6 +53,19 @@ test("active-active examples use separate storage and the same peer contract", (
   }
 })
 
+test("the SQL statement log has a bounded size", () => {
+  const node = example("standalone")
+  for (const [entries, valid] of [
+    [0, true],
+    [10000, true],
+    [10001, false],
+    [-1, false],
+  ]) {
+    node.query_log = { entries }
+    assert.equal(check(node), valid, String(entries))
+  }
+})
+
 test("a cluster can set its election timing", () => {
   const node = example("cluster")
   node.cluster.election = { heartbeat_ms: 400, timeout_min_ms: 2000, timeout_max_ms: 4000 }

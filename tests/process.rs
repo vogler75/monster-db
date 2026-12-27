@@ -567,3 +567,93 @@ async fn tables_move_between_running_servers() -> Result<()> {
     );
     Ok(())
 }
+
+/// The log shows what other sessions ran, how it ended and what runs now.
+#[tokio::test]
+async fn sql_statement_log() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let addresses = configure(d.path())?;
+    let yaml = d.path().join("node.yaml");
+    let config = std::fs::read_to_string(&yaml)?;
+    std::fs::write(&yaml, format!("query_log:\n  entries: 12\n{config}"))?;
+    let mut server = spawn(d.path(), true)?;
+    let c = wait(&mut server, addresses[3].port()).await?;
+    c.batch_execute("SET application_name = 'loader'; CREATE TABLE t (id INT PRIMARY KEY)")
+        .await?;
+    c.execute("INSERT INTO t VALUES ($1), ($2)", &[&1i32, &2i32])
+        .await?;
+    c.query("SELECT id FROM t WHERE id > $1", &[&0i32]).await?;
+    // One mistake each for the parser, the planner and the execution.
+    ensure!(c.simple_query("SELEC 1").await.is_err());
+    ensure!(c.prepare("SELECT * FROM missing").await.is_err());
+    ensure!(c.simple_query("INSERT INTO t VALUES (1)").await.is_err());
+    c.batch_execute("BEGIN; SELECT 1; ROLLBACK").await?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let sent: Value = http
+        .post(format!("http://{}/graphql", addresses[2]))
+        .json(&json!({
+            "query": "mutation($i: StartQuery!) { startQuery(input: $i) { id } }",
+            "variables": {"i": {"requestId": "log-test-1", "databaseId": "db-lab",
+                "language": "SQL", "statement": "SELECT count(*) FROM t"}},
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    ensure!(sent["errors"].is_null(), "{sent}");
+    let log = "SELECT state, row_count, parameter_count, error_code, application_name, source, \
+               in_transaction, sql FROM monsterdb.query_log ORDER BY id";
+    let expected = [
+        r#""succeeded"|"2"|"2"|None|"loader"|"postgres"|"f"|"INSERT INTO t VALUES ($1), ($2)"|"#,
+        r#""succeeded"|"2"|"1"|None|"loader"|"postgres"|"f"|"SELECT id FROM t WHERE id > $1"|"#,
+        r#""failed"|None|"0"|"42601"|"loader"|"postgres"|"f"|"SELEC 1"|"#,
+        r#""failed"|None|"0"|"42P01"|"loader"|"postgres"|"f"|"SELECT * FROM missing"|"#,
+        r#""failed"|None|"0"|"23505"|"loader"|"postgres"|"f"|"INSERT INTO t VALUES (1)"|"#,
+        r#""succeeded"|"1"|"0"|None|"loader"|"postgres"|"t"|"SELECT 1"|"#,
+        r#""succeeded"|"1"|"0"|None|None|"api"|"f"|"SELECT count(*) FROM t"|"#,
+    ];
+    let other = connect(addresses[3].port()).await?;
+    let mut seen = vec![];
+    // The API answers before its statement has finished.
+    for _ in 0..20 {
+        seen = rows(&other, log).await?;
+        if seen.iter().any(|r| r == &with_some(expected[6])) {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let mut rest = seen.iter();
+    for line in expected {
+        let line = with_some(line);
+        ensure!(rest.any(|r| *r == line), "missing {line} in {seen:#?}");
+    }
+    let last = seen.last().context("empty log")?;
+    ensure!(last.starts_with(r#"Some("running")"#), "{last}");
+    let row = other
+        .query_one(
+            "SELECT count(*), min(duration_ms) >= 0, bool_and(client_address LIKE '127.0.0.1:%' OR source = 'api') \
+             FROM monsterdb.query_log",
+            &[],
+        )
+        .await?;
+    ensure!(row.get::<_, i64>(0) == 12, "{row:?}");
+    ensure!(row.get::<_, bool>(1) && row.get::<_, bool>(2), "{row:?}");
+    // Nothing survives a restart.
+    drop(server);
+    let mut server = spawn(d.path(), false)?;
+    let c = wait(&mut server, addresses[3].port()).await?;
+    ensure!(rows(&c, log).await?.len() == 1);
+    Ok(())
+}
+fn with_some(line: &str) -> String {
+    line.trim_end_matches('|')
+        .split('|')
+        .map(|v| match v {
+            "None" => "None|".to_owned(),
+            v => format!("Some({v})|"),
+        })
+        .collect()
+}

@@ -368,6 +368,10 @@ export async function editor(root, reload) {
     root.replaceChildren(title("Query editor"), empty("Create a database to run queries."))
     return
   }
+  // A statement handed over by the SQL log.
+  const draft = state.draft
+  state.draft = null
+  state.db = list.find((d) => d.name === draft?.database) || state.db
   const db = state.db
   const writable = can("DATA_WRITE")
   const picker = select(
@@ -394,6 +398,7 @@ export async function editor(root, reload) {
     PROMQL: view?.fields[0] ? view.measurement + "_" + view.fields[0].alias : "readings_temperature",
   }
   const texts = { ...examples }
+  if (draft) texts.SQL = draft.statement
   let mode = "SQL",
     job,
     running = false,

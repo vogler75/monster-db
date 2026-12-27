@@ -187,6 +187,16 @@ query RunningQueries($after: String) {
   }
 }
 
+query SqlStatements($node: ID, $order: StatementOrder!, $state: StatementState, $search: String, $first: Int!) {
+  sqlStatements(nodeId: $node, order: $order, state: $state, search: $search, first: $first) {
+    nodeId capacity totalCount matchCount
+    items {
+      id startedAt durationMs state statement truncated parameterCount rowCount user database
+      application clientAddress source inTransaction errorCode errorMessage
+    }
+  }
+}
+
 query Poll($id: ID!) {
   queryJob(id: $id) { ...JobStatus }
 }

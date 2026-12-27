@@ -8,6 +8,7 @@ use crate::{
     auth::Identity,
     engine::{Applied, Change, Command, MAX_COMMAND, Mutation, State},
     error::{Error, Result},
+    query_log::{QueryLog, Viewer},
     schema::Key,
     value::{Field, Kind, Output, Value},
 };
@@ -21,6 +22,9 @@ use std::{
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
     fn pair_role(&self) -> Option<(u64, bool)> {
+        None
+    }
+    fn query_log(&self) -> Option<&QueryLog> {
         None
     }
     async fn read(&self) -> Result<Arc<State>>;
@@ -112,6 +116,17 @@ impl Session {
             ..Self::new(db, &id.id)
         }
     }
+    fn viewer<'a>(&'a self, backend: &'a dyn Backend) -> Option<Viewer<'a>> {
+        Some(Viewer {
+            log: backend.query_log()?,
+            user: &self.user,
+            admin: self.catalog,
+            databases: &self.grants,
+        })
+    }
+    pub fn application_name(&self) -> &str {
+        &self.settings().application_name
+    }
     pub fn in_tx(&self) -> bool {
         self.tx.is_some()
     }
@@ -190,7 +205,7 @@ impl Session {
         let kinds = params::infer(sql, db, types)?;
         let dummy = kinds.iter().map(|&k| (k, Value::Null)).collect::<Vec<_>>();
         let output = if sql.read_only() {
-            query::read_as(db, sql, &dummy, 0, true, &self.user).await?
+            query::read_as(db, sql, &dummy, 0, true, &self.user, None).await?
         } else if let Some(stmt) = sql.statement() {
             if let Some(out) = self.utility(stmt, &state, &mut self.settings().clone(), backend)? {
                 out
@@ -299,7 +314,9 @@ impl Session {
         }
         if sql.read_only() {
             let limit = state.setting(0, "MAX_QUERY_ROWS", 100_000) as usize;
-            let mut out = query::read_as(db, sql, bindings, limit, false, &self.user).await?;
+            let log = self.viewer(backend);
+            let mut out =
+                query::read_as(db, sql, bindings, limit, false, &self.user, log.as_ref()).await?;
             if out.truncated {
                 return Err(Error::limit(
                     "query row limit exceeded, use a smaller LIMIT",

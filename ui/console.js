@@ -37,6 +37,7 @@ import {
 import { lineChart } from "./charts.js"
 import { catalog } from "./catalog.js"
 import { editor } from "./editor.js"
+import { statements, refreshStatements } from "./statements.js"
 import { activeActive, writerRole, writerNotice } from "./active-active.js"
 
 const content = $("#content")
@@ -44,6 +45,7 @@ const routes = {
   overview: { name: "Overview", icon: "grid", render: overview },
   databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ" },
   query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ" },
+  statements: { name: "SQL log", icon: "clock", render: statements, permission: "DATA_READ" },
   redundancy: { name: "Redundancy", icon: "network", render: redundancy },
   replication: { name: "Active-active", icon: "network", render: delivery },
   settings: { name: "Settings", icon: "settings", render: settings, permission: "CONFIG_READ" },
@@ -281,6 +283,7 @@ async function refresh(manual = false) {
     if (state.route === "overview") await overview($(".page", content))
     else if (state.route === "replication") await delivery($(".page", content))
     else if (state.route === "redundancy") redundancy($(".page", content))
+    else if (state.route === "statements") await refreshStatements()
     else if (manual && state.route !== "query") await render()
   } catch (e) {
     if (e.code === "AUTH") {

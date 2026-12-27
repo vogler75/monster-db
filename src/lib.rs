@@ -17,6 +17,7 @@ pub mod management;
 pub mod password;
 pub mod postgres;
 pub mod prometheus;
+pub mod query_log;
 pub mod receipts;
 pub mod replication;
 #[cfg(feature = "test-controls")]

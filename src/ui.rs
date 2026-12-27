@@ -75,6 +75,10 @@ pub fn routes() -> Router<App> {
             get(|| async { asset(JS, include_str!("../ui/editor.js")) }),
         )
         .route(
+            "/ui/statements.js",
+            get(|| async { asset(JS, include_str!("../ui/statements.js")) }),
+        )
+        .route(
             "/ui/charts.js",
             get(|| async { asset(JS, include_str!("../ui/charts.js")) }),
         )

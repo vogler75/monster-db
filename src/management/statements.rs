@@ -60,6 +60,9 @@ struct Tagged<'a> {
 }
 #[async_trait::async_trait]
 impl Backend for Tagged<'_> {
+    fn query_log(&self) -> Option<&crate::query_log::QueryLog> {
+        self.node.query_log()
+    }
     async fn read(&self) -> Result<Arc<State>> {
         Ok(self.state.clone())
     }
@@ -106,10 +109,28 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
     if params::infer(&sql, db, &[])?.len() != bindings.len() {
         return Err(Error::new("42P02", "parameter count mismatch"));
     }
-    let _slot = app
+    let running = app.node.queries.begin(
+        crate::query_log::Origin {
+            user: id.id.clone(),
+            admin: id.admin(),
+            database: db.name.clone(),
+            source: "api",
+            ..Default::default()
+        },
+        text,
+        bindings.len(),
+    );
+    let slot = app
         .slots
         .try_acquire()
-        .map_err(|_| Error::new("53300", "no query slots available"))?;
+        .map_err(|_| Error::new("53300", "no query slots available"));
+    let _slot = match slot {
+        Ok(slot) => slot,
+        Err(e) => {
+            running.fail(&e);
+            return Err(e);
+        }
+    };
     let _timer = app.node.monitor.measure();
     let mut session = Session::for_identity(&db.name, id);
     let backend = Tagged {
@@ -134,6 +155,7 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
             "statement timed out, nothing was changed",
         )),
     };
+    running.finish(&result);
     match result {
         Ok(out) => {
             let mut done = receipt(

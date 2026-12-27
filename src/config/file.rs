@@ -24,6 +24,9 @@ pub struct NodeFile {
     /// Cross-origin policy for the management API.
     #[serde(default)]
     pub graphql: Graphql,
+    /// Log of the last SQL statements, in memory only.
+    #[serde(default, skip_serializing_if = "QueryLogging::is_default")]
+    pub query_log: QueryLogging,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -238,6 +241,7 @@ impl NodeFile {
             },
             security: Security::default(),
             graphql: Graphql::default(),
+            query_log: QueryLogging::default(),
         })
     }
 
@@ -301,6 +305,7 @@ impl From<NodeFile> for Config {
             storage,
             security,
             graphql,
+            query_log,
         } = file;
         let Cluster {
             pair,
@@ -356,6 +361,7 @@ impl From<NodeFile> for Config {
             election: election.unwrap_or_default(),
             database,
             graphql,
+            query_log,
             cluster_id,
             node_id,
             voters,

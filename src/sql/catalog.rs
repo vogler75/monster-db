@@ -10,6 +10,7 @@ use crate::{
     engine::Database,
     error::{Error, Result},
     postgres::codec::pg_type,
+    query_log::Viewer,
     schema::Schema,
     value::{Kind, Row, Value},
 };
@@ -146,6 +147,7 @@ fn mem(columns: &str, rows: Vec<Row>, expand_index: bool) -> Result<Arc<MemTable
                 "l" => Kind::I64,
                 "t" => Kind::Time,
                 "b" => Kind::Bool,
+                "f" => Kind::F64,
                 _ => Kind::Text,
             };
             (Field::new(name, kind.arrow(), true), kind)
@@ -1138,7 +1140,10 @@ impl VisitorMut for Rewrite<'_> {
             && let Some(s) = n.0[0].as_ident().map(syntax::ident)
             && (matches!(s.as_str(), "pg_catalog" | "information_schema")
                 || (s == "monsterdb"
-                    && matches!(name.as_str(), "segments" | "measurement_conflicts")))
+                    && matches!(
+                        name.as_str(),
+                        "segments" | "measurement_conflicts" | "query_log"
+                    )))
         {
             self.relations.insert((s, name));
         }
@@ -1237,6 +1242,43 @@ fn conflicts(db: &Database) -> Result<Arc<MemTable>> {
     )
 }
 
+fn query_log(log: Option<&Viewer<'_>>) -> Result<Arc<MemTable>> {
+    let text = |s: &str| Value::Text(s.to_owned());
+    let filled = |s: &str| if s.is_empty() { Value::Null } else { text(s) };
+    let rows = log
+        .map(Viewer::entries)
+        .unwrap_or_default()
+        .iter()
+        .map(|e| {
+            let end = e.end();
+            let error = end.and_then(|e| e.error.as_ref());
+            let o = &e.origin;
+            vec![
+                Value::Int(e.id),
+                Value::Time(e.started),
+                Value::Float(e.milliseconds()),
+                text(e.state()),
+                end.and_then(|e| e.rows).map_or(Value::Null, Value::Int),
+                text(&e.sql),
+                Value::Int(e.parameters as i64),
+                text(&o.user),
+                text(&o.database),
+                filled(&o.application),
+                o.client.as_deref().map_or(Value::Null, text),
+                text(o.source),
+                Value::Bool(o.in_transaction),
+                error.map_or(Value::Null, |e| text(&e.0)),
+                error.map_or(Value::Null, |e| text(&e.1)),
+            ]
+        })
+        .collect();
+    mem(
+        "id:l started_at:t duration_ms:f state row_count:l sql parameter_count:l user_name database_name application_name client_address source in_transaction:b error_code error_message",
+        rows,
+        false,
+    )
+}
+
 fn segments(db: &Database) -> Result<Arc<MemTable>> {
     let mut rows = Vec::new();
     for table in db
@@ -1269,6 +1311,7 @@ pub fn register(
     ctx: &SessionContext,
     db: &Database,
     user: &str,
+    log: Option<&Viewer<'_>>,
     stmt: &mut Statement,
 ) -> Result<BTreeMap<String, String>> {
     let original = db;
@@ -1316,10 +1359,10 @@ pub fn register(
             .entry(schema)
             .or_insert_with(|| Arc::new(MemorySchemaProvider::new()));
         if system {
-            let table = if name == "measurement_conflicts" {
-                conflicts(original)?
-            } else {
-                segments(original)?
+            let table = match name.as_str() {
+                "measurement_conflicts" => conflicts(original)?,
+                "query_log" => query_log(log)?,
+                _ => segments(original)?,
             };
             schema.register_table(name, table).map_err(df_error)?;
         } else if let Some(table) = catalog.table(&name)? {

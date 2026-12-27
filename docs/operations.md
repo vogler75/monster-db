@@ -174,6 +174,36 @@ The two content-free health probes, HTTP `/ping` and console assets are public o
 
 Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including catalog and settings changes. Explicit filters at `warn` or above can suppress these events. Capture the process output, restrict access to logs and monitor available disk, pending data, log flush latency, progress gaps and quorum. The dashboard reads recent per-process metrics. Export externally for a longer audit history. Use the same binary version on all nodes. [Other versions are refused](#one-version-on-all-nodes). Test upgrades and restores on isolated copies before changing production storage.
 
+### SQL statement log
+
+Each node keeps its last 1,000 SQL statements in memory, with their duration and result. Open **SQL log** in the console to see the newest or slowest ones, filter them by state or text, and open one in the query editor. The page updates every five seconds and can show any node of the cluster. API clients call `sqlStatements`.
+
+Or read them with SQL from any client:
+
+```sql
+SELECT started_at, duration_ms, state, row_count, user_name, sql
+FROM monsterdb.query_log
+ORDER BY duration_ms DESC LIMIT 20;
+```
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Number of the statement since the start of the node |
+| `started_at`, `duration_ms` | Start in UTC and time on the server. For a running statement, the time so far |
+| `state` | `running`, `succeeded`, `failed` or `cancelled`. A timeout is `failed` with code `57014`. |
+| `row_count` | Rows returned or changed |
+| `sql`, `parameter_count` | The first 4,096 bytes of the text, and the number of parameters. Parameter values are not recorded. |
+| `user_name`, `database_name`, `application_name`, `client_address` | Who sent the statement. The address is known for PostgreSQL connections only. |
+| `source` | `postgres`, or `api` for the console and GraphQL |
+| `in_transaction` | Whether the statement ran inside an open transaction |
+| `error_code`, `error_message` | SQLSTATE and message of a failed statement |
+
+- **Size.** Set [`query_log.entries`](configuration.md#sql-statement-log) from 0 to 10,000. 0 turns the log off.
+- **Access.** Administrators see all statements in their databases. Other accounts see only their own. Constants in the text of a statement are visible, so use parameters for sensitive values.
+- **Own entries.** Reading `monsterdb.query_log` is a statement too and appears in the log. The console page and `sqlStatements` do not add entries.
+- **Scope.** The log is local to the node that ran the statement and is empty after a restart. InfluxQL, PromQL and Line Protocol are not included.
+- **Prepared statements.** Each execution is one entry. Its duration excludes the earlier planning. A statement that fails during planning is logged too.
+
 ### Configuration limits
 
 The following settings in `node.yaml` require a restart. Place them under `storage` as unquoted integers.

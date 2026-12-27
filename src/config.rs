@@ -192,10 +192,30 @@ fn reserve_bytes() -> u64 {
     1 << 30
 }
 
+/// SQL statements that `monsterdb.query_log` shows.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct QueryLogging {
+    /// Last statements to keep in the memory of this node. 0 turns the log off.
+    #[schemars(range(min = 0, max = 10000))]
+    pub entries: usize,
+}
+impl Default for QueryLogging {
+    fn default() -> Self {
+        Self { entries: 1000 }
+    }
+}
+impl QueryLogging {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Validated runtime settings. NodeFile owns the external configuration format.
 #[derive(Clone)]
 pub struct Config {
     pub graphql: Graphql,
+    pub query_log: QueryLogging,
     pub anonymous_read_access: Option<AnonymousAccess>,
     pub anonymous_write_access: Option<AnonymousAccess>,
     pub password_access: Option<PasswordAccess>,
@@ -495,6 +515,9 @@ impl Config {
             ));
         }
         self.election.validate()?;
+        if self.query_log.entries > 10_000 {
+            return Err(Error::invalid("query_log.entries must be within 0..10000"));
+        }
         if self.election != Election::default() && (self.pair() || self.dual() || self.single()) {
             return Err(Error::invalid(
                 "cluster.election applies to majority clusters only",

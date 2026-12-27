@@ -155,6 +155,7 @@ pub(super) fn parameters(input: &J) -> Result<Vec<(Kind, Value)>> {
     Ok(args.into_iter().flatten().collect())
 }
 async fn run(
+    log: &crate::query_log::QueryLog,
     state: Arc<State>,
     id: Identity,
     input: J,
@@ -178,7 +179,13 @@ async fn run(
         if crate::sql::params::infer(&stmt, db, &[])?.len() != params.len() {
             return Err(Error::new("42P02", "parameter count mismatch"));
         }
-        return query::read_as(db, &stmt, &params, limit, false, &id.id).await;
+        let viewer = crate::query_log::Viewer {
+            log,
+            user: &id.id,
+            admin: id.admin(),
+            databases: &id.databases,
+        };
+        return query::read_as(db, &stmt, &params, limit, false, &id.id, Some(&viewer)).await;
     }
     if !params.is_empty() {
         return Err(Error::unsupported("parameters are supported for SQL only"));
@@ -264,6 +271,20 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
         list.insert(job_id.clone(), job);
         info
     };
+    let running = (str_field(input, "language")? == "SQL").then(|| {
+        app.node.queries.begin(
+            crate::query_log::Origin {
+                user: id.id.clone(),
+                admin: id.admin(),
+                database: db.name.clone(),
+                source: "api",
+                ..Default::default()
+            },
+            statement,
+            input["parameters"].as_array().map_or(0, Vec::len),
+        )
+    });
+    let log = app.node.queries.clone();
     let id = id.clone();
     let input = input.clone();
     let timer = app.node.monitor.measure();
@@ -271,8 +292,8 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
         use futures::FutureExt;
         let _slot = permit;
         let _timer = timer;
-        let task =
-            std::panic::AssertUnwindSafe(run(s, id, input, limit, cancel.clone())).catch_unwind();
+        let task = std::panic::AssertUnwindSafe(run(&log, s, id, input, limit, cancel.clone()))
+            .catch_unwind();
         let result = tokio::select! {
             _=cancel.cancelled()=>return,
             result=tokio::time::timeout(Duration::from_millis(timeout as u64),task)=>match result{
@@ -280,6 +301,9 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
                 Err(_)=>{cancel.cancel();Err(Error::new("57014","query timed out"))}
             },
         };
+        if let Some(running) = running {
+            running.finish(&result)
+        }
         jobs.finish(&job_id, result)
     });
     Ok(info)

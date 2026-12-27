@@ -59,6 +59,18 @@ type Query {
   queryJob(id: ID!): QueryJob
   queryPage(id: ID!, first: Int! = 100, after: String): ResultPage!
   activeQueries(first: Int! = 50, after: String): QueryJobPage!
+  """
+  The last SQL statements of one node, from its memory. Administrators see the statements in
+  their databases, other accounts only their own. Defaults to the responding node, at most 500.
+  """
+  sqlStatements(
+    nodeId: ID
+    order: StatementOrder! = NEWEST
+    state: StatementState
+    "Text in the statement, user, database or application name. Ignores case."
+    search: String
+    first: Int! = 50
+  ): SqlStatementLog!
   operation(requestId: ID!): Receipt
 }
 
@@ -703,6 +715,40 @@ type QueryJob {
   rowsProduced: UInt64!
   truncated: Boolean!
   issue: Issue
+}
+
+enum StatementOrder { NEWEST SLOWEST }
+enum StatementState { RUNNING SUCCEEDED FAILED CANCELLED }
+enum StatementSource { POSTGRES API }
+type SqlStatementLog {
+  nodeId: ID!
+  "Statements this node keeps. 0 if the log is turned off."
+  capacity: Int!
+  totalCount: Int!
+  matchCount: Int!
+  items: [SqlStatement!]!
+}
+type SqlStatement {
+  id: ID!
+  startedAt: Instant!
+  "Time on the server, or the time so far of a running statement."
+  durationMs: Float!
+  state: StatementState!
+  statement: String!
+  "Only the first 4,096 bytes of the statement were kept."
+  truncated: Boolean!
+  parameterCount: Int!
+  "Rows returned or changed."
+  rowCount: UInt64
+  user: String!
+  database: String!
+  application: String
+  "Known for PostgreSQL connections only."
+  clientAddress: String
+  source: StatementSource!
+  inTransaction: Boolean!
+  errorCode: String
+  errorMessage: String
 }
 
 type ResultColumn { name: String!, dataType: DataType!, nullable: Boolean! }

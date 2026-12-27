@@ -10,6 +10,7 @@ use crate::{
     engine::Database,
     error::{Error, Result},
     influx::{names::Stored, shared},
+    query_log::Viewer,
     schema::Column,
     value::{Field, Kind, Output, Value},
 };
@@ -316,7 +317,7 @@ pub async fn read(
     limit: usize,
     describe: bool,
 ) -> Result<Output> {
-    read_as(db, sql, params, limit, describe, "monsterdb").await
+    read_as(db, sql, params, limit, describe, "monsterdb", None).await
 }
 
 pub async fn read_as(
@@ -326,13 +327,14 @@ pub async fn read_as(
     limit: usize,
     describe: bool,
     user: &str,
+    log: Option<&Viewer<'_>>,
 ) -> Result<Output> {
     if !sql.read_only() {
         return Err(Error::new("25006", "expected a read-only query"));
     }
     let mut statement = sql.statement().unwrap().clone();
     params::bind(&mut statement, params)?;
-    execute_as(db, statement, limit, describe, user).await
+    execute_as(db, statement, limit, describe, user, log).await
 }
 
 pub async fn execute(
@@ -341,7 +343,7 @@ pub async fn execute(
     limit: usize,
     describe: bool,
 ) -> Result<Output> {
-    execute_as(db, statement, limit, describe, "monsterdb").await
+    execute_as(db, statement, limit, describe, "monsterdb", None).await
 }
 
 async fn execute_as(
@@ -350,11 +352,12 @@ async fn execute_as(
     limit: usize,
     describe: bool,
     user: &str,
+    log: Option<&Viewer<'_>>,
 ) -> Result<Output> {
     let hints = hints(&statement, db);
     let ctx = context(db)?;
     super::views::register(&ctx, db, &statement).await?;
-    let labels = super::catalog::register(&ctx, db, user, &mut statement)?;
+    let labels = super::catalog::register(&ctx, db, user, log, &mut statement)?;
     let plan = plan(&ctx, statement).await?;
     let fields = plan
         .schema()
