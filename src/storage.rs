@@ -440,7 +440,7 @@ impl Block {
     fn reader(&self, schema: &Schema) -> Result<ParquetRecordBatchReaderBuilder<ParquetSource>> {
         let file = self.checked_file(false)?;
         #[cfg(feature = "test-controls")]
-        let file = crate::scan_stats::Source(file);
+        let file = crate::scan_stats::Source(file, schema.series);
         // A segment is immutable, including its footer. Cache validated Arrow
         // metadata and page offsets while readers keep their own handles.
         if self.metadata.get().is_none() {
@@ -582,15 +582,17 @@ impl Block {
         let b = self.reader(schema)?;
         let mask = ProjectionMask::roots(b.parquet_schema(), project.iter().map(|i| i + SYSTEM));
         #[cfg(feature = "test-controls")]
-        crate::scan_stats::project(
-            self,
-            offsets,
-            project.iter().map(|&i| schema.columns[i].name.clone()),
-            b.metadata()
-                .row_groups()
-                .iter()
-                .map(|g| g.num_rows() as usize),
-        );
+        if crate::scan_stats::recording(schema.series) {
+            crate::scan_stats::project(
+                self,
+                offsets,
+                project.iter().map(|&i| schema.columns[i].name.clone()),
+                b.metadata()
+                    .row_groups()
+                    .iter()
+                    .map(|g| g.num_rows() as usize),
+            );
+        }
         let selection = RowSelection::from_consecutive_ranges(
             offsets.iter().map(|i| *i..*i + 1),
             self.meta.rows,

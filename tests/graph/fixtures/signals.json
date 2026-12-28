@@ -1,0 +1,91 @@
+[
+  {
+    "id": "t1",
+    "name": "D1 temperature",
+    "quantity": "temperature",
+    "unit": "°C",
+    "binding": {
+      "source": "climate",
+      "field": "temperature",
+      "deviceId": "D1",
+      "tags": [
+        {
+          "name": "device",
+          "value": "D1"
+        }
+      ]
+    }
+  },
+  {
+    "id": "h1",
+    "name": "D1 humidity",
+    "quantity": "humidity",
+    "unit": "%",
+    "binding": {
+      "source": "climate",
+      "field": "humidity",
+      "deviceId": "D1",
+      "tags": [
+        {
+          "name": "device",
+          "value": "D1"
+        }
+      ]
+    }
+  },
+  {
+    "id": "t2",
+    "name": "D2 temperature",
+    "quantity": "temperature",
+    "unit": "°C",
+    "binding": {
+      "source": "climate",
+      "field": "temperature",
+      "deviceId": "D2",
+      "tags": [
+        {
+          "name": "device",
+          "value": "D2"
+        }
+      ]
+    }
+  },
+  {
+    "id": "p3",
+    "name": "D3 power",
+    "quantity": "power",
+    "unit": "W",
+    "binding": {
+      "source": "Meter_Input.Watt",
+      "field": "value",
+      "deviceId": "D3",
+      "tags": [
+        {
+          "name": "Type",
+          "value": "live"
+        }
+      ]
+    }
+  },
+  {
+    "id": "t4",
+    "name": "D4 temperature",
+    "quantity": "temperature",
+    "unit": "°C",
+    "binding": {
+      "source": "events",
+      "field": "value",
+      "deviceId": "D4",
+      "tags": [
+        {
+          "name": "Type",
+          "value": "live"
+        },
+        {
+          "name": "measurement",
+          "value": "Bedroom.Temp"
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,9 @@
+{
+  "database":"lab", "requestId":"home-move-01",
+  "graphId":"home", "expectedRevision":"1",
+  "effectiveAt":"2026-01-01T12:00:30Z",
+  "moves":[
+    {"linkId":"lt","newParent":"kitchen"},
+    {"linkId":"lh","newParent":"kitchen"}
+  ]
+}

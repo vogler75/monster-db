@@ -1,4 +1,164 @@
 {
+  "Graphs": {
+    "databaseId": "db-lab"
+  },
+  "Graph": {
+    "databaseId": "db-lab",
+    "graphId": "home"
+  },
+  "GraphNodes": {
+    "input": {
+      "databaseId": "db-lab",
+      "graphId": "home",
+      "search": "Living Room",
+      "asOf": "2026-01-01T12:00:29Z"
+    }
+  },
+  "Neighborhood": {
+    "input": {
+      "databaseId": "db-lab",
+      "graphId": "home",
+      "nodeId": "living",
+      "maxDepth": 2,
+      "asOf": "2026-01-01T12:00:29Z"
+    }
+  },
+  "GraphLinks": {
+    "input": {
+      "databaseId": "db-lab",
+      "graphId": "home",
+      "nodeId": "living",
+      "direction": "OUT",
+      "asOf": "2026-01-01T12:00:29Z",
+      "first": 2
+    }
+  },
+  "Memberships": {
+    "input": {
+      "databaseId": "db-lab",
+      "signalId": "t1",
+      "asOf": "2026-01-01T12:00:29Z"
+    }
+  },
+  "GraphSources": {
+    "input": {
+      "databaseId": "db-lab",
+      "search": "climate"
+    }
+  },
+  "PreviewBinding": {
+    "input": {
+      "databaseId": "db-lab",
+      "binding": {
+        "source": "climate",
+        "field": "temperature",
+        "deviceId": "D1",
+        "tags": [
+          {
+            "name": "device",
+            "mode": "EXACT",
+            "value": "D1"
+          }
+        ]
+      }
+    }
+  },
+  "ResolveGraph": {
+    "input": {
+      "databaseId": "db-lab",
+      "selectors": [
+        {
+          "graphId": "home",
+          "nodeId": "living"
+        },
+        {
+          "graphId": "functions",
+          "nodeId": "temp"
+        }
+      ],
+      "combine": "ALL",
+      "start": "2026-01-01T12:00:00Z",
+      "end": "2026-01-01T12:01:00Z",
+      "bucket": "1 minute",
+      "aggregate": "AVG"
+    }
+  },
+  "NewMappedGraph": {
+    "input": {
+      "databaseId": "db-lab",
+      "requestId": "plant-01",
+      "expectedRevision": "ABSENT",
+      "statement": "CREATE PROPERTY GRAPH plant\n    VERTEX TABLES (\n        assets KEY (id) LABEL asset PROPERTIES (id, kind, name)\n    )\n    EDGE TABLES (\n        links KEY (id)\n            SOURCE KEY (src) REFERENCES assets (id)\n            DESTINATION KEY (dst) REFERENCES assets (id)\n            LABEL plant_link PROPERTIES (id, kind, valid_from, valid_to)\n    );"
+    }
+  },
+  "DropGraph": {
+    "input": {
+      "databaseId": "db-lab",
+      "requestId": "plant-02",
+      "graphId": "plant",
+      "definitionId": "use-id-from-Graph",
+      "expectedRevision": "1",
+      "dryRun": true
+    }
+  },
+  "PreviewGraph": {
+    "input": {
+      "databaseId": "db-lab",
+      "requestId": "house-01",
+      "graph": "home",
+      "createIfMissing": true,
+      "expectedRevision": "ABSENT",
+      "mode": "TREE",
+      "root": "house",
+      "effectiveAt": "2026-01-01T00:00:00Z",
+      "nodes": [
+        {
+          "id": "house",
+          "name": "House"
+        },
+        {
+          "id": "living",
+          "name": "Living Room",
+          "kind": "ROOM"
+        }
+      ],
+      "edges": [
+        {
+          "from": "house",
+          "to": "living"
+        }
+      ]
+    }
+  },
+  "ApplyGraph": {
+    "input": {
+      "databaseId": "db-lab",
+      "requestId": "house-01",
+      "graph": "home",
+      "createIfMissing": true,
+      "expectedRevision": "ABSENT",
+      "mode": "TREE",
+      "root": "house",
+      "effectiveAt": "2026-01-01T00:00:00Z",
+      "nodes": [
+        {
+          "id": "house",
+          "name": "House"
+        },
+        {
+          "id": "living",
+          "name": "Living Room",
+          "kind": "ROOM"
+        }
+      ],
+      "edges": [
+        {
+          "from": "house",
+          "to": "living"
+        }
+      ]
+    }
+  },
   "ActiveActiveChanged": {},
   "ActiveActiveIncidents": {},
   "ActiveActiveBatch": { "token": "1:42:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "wait": 1000 },
@@ -222,6 +382,10 @@
         }
       ]
     }
+  },
+  "CheckGraphOperation": {
+    "requestId": "house-01",
+    "graphDatabaseId": "db-lab"
   },
   "CheckOperation": {
     "requestId": "req-settings"

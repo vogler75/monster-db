@@ -1367,11 +1367,16 @@ pub fn register(
 ) -> Result<BTreeMap<String, String>> {
     let original = db;
     let mut extended;
-    let db = if let Some(a) = crate::archive::mounted(db) {
+    let db = if db.tables.contains_key(crate::graph::REGISTRY)
+        || crate::archive::mounted(db).is_some()
+    {
         extended = db.clone();
-        extended
-            .tables
-            .insert(a.catalog.schema.name.clone(), a.catalog.clone());
+        extended.tables.remove(crate::graph::REGISTRY);
+        if let Some(a) = crate::archive::mounted(db) {
+            extended
+                .tables
+                .insert(a.catalog.schema.name.clone(), a.catalog.clone());
+        }
         &extended
     } else {
         db

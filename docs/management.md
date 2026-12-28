@@ -51,11 +51,22 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
+| [Graphs](graphs.md) | `Graphs`, `Graph`, `GraphNodes`, `Neighborhood`, `GraphLinks`, `Memberships` | Browse a tree or network at a UTC instant and look up a signal across projections. |
+| Graph editing | `GraphSources`, `PreviewBinding`, `NewMappedGraph`, `PreviewGraph`, `ApplyGraph`, `DropGraph`, `CheckGraphOperation` | Inspect and validate bindings, apply a batch and recover its receipt. |
+| Graph queries | `ResolveGraph`, `Execute`, `Poll`, `Results`, `Cancel` | Resolve groups into channels, inspect paths and send the generated SQL with its typed parameters to a query job. |
 | Query editor | `Execute`, `RunStatement`, `RunningQueries`, `Poll`, `Results`, `Cancel`, `WatchQuery` | SQL, InfluxQL and PromQL. Run time, [query plan](#query-plan), cancellation, tables, time charts and bounded results. [SQL changes](#changes-in-the-query-editor) after a confirmation. |
 | Query log | `SqlStatements` | [Recent and slow SQL, InfluxQL and PromQL statements](operations.md#query-log) of any node, with filters, details and errors |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
 The embedded [console](../ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](operations.md) for operator tasks.
+
+### Editing and querying graphs
+
+Open **Graphs** or follow **Used in graphs** from a table. The [walkthrough](graphs.md#try-the-two-trees) shows how a signal can appear in both a room and a sensor class. Use an effective UTC instant to browse the topology. A separate chart interval controls which readings are loaded.
+
+For external clients, start with the [examples and fragments](../api/examples/dashboard.graphql) and [input values](../api/examples/variables.json). Use the database ID from `DatabaseList`. A returned `graphId` selects the named projection. Include its current `id` as `definitionId` when editing to guard against a replacement with the same name. Supply `expectedRevision` and, for shared changes, `expectedRegistryRevision`. Both values are opaque. To recover a lost graph change reply, use `CheckGraphOperation` with the original request ID and `graphDatabaseId` on the submitting node.
+
+A resolved SQL template covers all qualifying signals. Keep its parameters separate from the SQL text. Pagination limits the visible inventory, independent of how many signals the SQL query evaluates. If a revision changes, reload the selection before replay. See [diagnostics](graphs.md#inventory-and-diagnostics) for invalid links, missing data and stale readers.
 
 ## Parquet files per table
 

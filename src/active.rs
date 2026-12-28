@@ -283,6 +283,9 @@ impl Journal {
                         "cannot mix active-active observations and ordinary writes",
                     ));
                 }
+                Change::Graph(g) if !g.ddl() || origin == p.owner => (),
+                Change::Write { table, .. }
+                    if table == crate::graph::REGISTRY && crate::graph::guarded(&cmd.changes) => {}
                 Change::Write { table, .. } if !state.table(&cmd.db, table)?.schema.series => (),
                 _ if origin != p.owner => {
                     return Err(Error::new(
@@ -329,6 +332,9 @@ impl State {
         );
         hash.update(rmp_serde::to_vec(&j.sql.order(&j.heads)).map_err(Error::internal)?);
         for db in self.databases.values() {
+            if !db.graphs.is_empty() {
+                hash.update(rmp_serde::to_vec(&db.graphs).map_err(Error::internal)?);
+            }
             hash.update(
                 rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx, &db.sql_views))
                     .map_err(Error::internal)?,
@@ -445,7 +451,7 @@ impl State {
                     }
                 }
             }
-            self.execute(&cmd)?
+            self.execute_merged(&cmd, !local)?
         };
         applied.batch = Some(frame.id(local));
         if !local && let Some(t) = &cmd.token {

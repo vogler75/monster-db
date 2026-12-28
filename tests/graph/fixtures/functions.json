@@ -1,0 +1,74 @@
+{
+  "database": "lab",
+  "requestId": "functions-01",
+  "graph": "functions",
+  "createIfMissing": true,
+  "expectedRevision": "ABSENT",
+  "mode": "TREE",
+  "root": "groups",
+  "edgeKind": "GROUPS",
+  "effectiveAt": "2026-01-01T00:00:00Z",
+  "nodes": [
+    {
+      "id": "groups",
+      "name": "Sensor groups"
+    },
+    {
+      "id": "temp",
+      "name": "Temperature-Sensors",
+      "aliases": [
+        "temp sensors",
+        "temperature sensors"
+      ]
+    },
+    {
+      "id": "humidity",
+      "name": "Humidity-Sensors"
+    },
+    {
+      "id": "power",
+      "name": "Power-Meters"
+    }
+  ],
+  "edges": [
+    {
+      "from": "groups",
+      "to": "temp"
+    },
+    {
+      "from": "groups",
+      "to": "humidity"
+    },
+    {
+      "from": "groups",
+      "to": "power"
+    }
+  ],
+  "measurements": [
+    {
+      "id": "category-t1",
+      "parent": "temp",
+      "signalId": "t1"
+    },
+    {
+      "id": "category-h1",
+      "parent": "humidity",
+      "signalId": "h1"
+    },
+    {
+      "id": "category-t2",
+      "parent": "temp",
+      "signalId": "t2"
+    },
+    {
+      "id": "category-p3",
+      "parent": "power",
+      "signalId": "p3"
+    },
+    {
+      "id": "category-t4",
+      "parent": "temp",
+      "signalId": "t4"
+    }
+  ]
+}

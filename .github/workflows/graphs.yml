@@ -1,0 +1,51 @@
+name: Graph acceptance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  graphs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: "2"
+      GRAPH_REPEATS: "2"
+      GRAPH_BENCH_UI: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install build tools and locate Chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake nasm
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          browser=$(command -v google-chrome || command -v chromium)
+          test -x "$browser"
+          echo "MDB_CHROME=$browser" >> "$GITHUB_ENV"
+          npm ci --prefix api --ignore-scripts
+
+      - name: Contract and SQL tests
+        run: |
+          npm --prefix api test
+          npm --prefix api run format:check
+          cargo test --locked --lib
+
+      - name: Embedded dashboard, SDK, SQL, replication and both SCADA samples
+        run: |
+          cargo build --locked --bin monsterdb --features test-controls
+          npm --prefix api run test:graphs

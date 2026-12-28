@@ -157,10 +157,13 @@ async function test() {
     assert.match(c.getInstructions(), /get_sql_help/)
     assert.ok((await call(c, "get_status")).ready)
     const tools = (await c.listTools()).tools
-    assert.equal(tools.length, 15)
+    assert.equal(tools.length, 18)
     for (const t of tools) {
       assert.ok(t.description && t.inputSchema.type === "object" && t.outputSchema.type === "object")
-      assert.equal(t.annotations.readOnlyHint, !["cancel_query", "execute_change"].includes(t.name))
+      assert.equal(
+        t.annotations.readOnlyHint,
+        !["cancel_query", "execute_change", "apply_graph_changes"].includes(t.name)
+      )
     }
     assert.deepEqual((await names(monitor)).sort(), ["get_replication", "get_sql_help", "get_status"])
     assert.ok(!(await names(r)).includes("execute_change"))

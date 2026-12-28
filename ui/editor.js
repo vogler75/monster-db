@@ -296,7 +296,7 @@ function showPage(target, job, page, trail, load) {
 function parameters() {
   const values = []
   const list = div("params")
-  function add() {
+  function add(initial) {
     const name = mono("$" + (values.length + 1))
     const type = select(types, "TEXT", { "aria-label": "Parameter type" })
     const val = input({ placeholder: "Value", "aria-label": "Parameter value" })
@@ -326,7 +326,11 @@ function parameters() {
     )
     list.append(row)
     values.push({ name, type, val, missing })
-    val.focus()
+    if (initial?.dataType) {
+      type.value = initial.dataType
+      val.value = initial.value ?? ""
+      missing.checked = val.disabled = initial.value == null
+    } else val.focus()
   }
   return {
     list,
@@ -447,6 +451,7 @@ export async function editor(root, reload) {
   )
   const results = div("card results", empty("Run a query to see results here."))
   const params = parameters()
+  for (const p of draft?.parameters || []) params.add(p)
   const add = button("Parameter", params.add, "add", "bare")
   const limits = state.status.capabilities
   const at = input({

@@ -106,6 +106,9 @@ pub(crate) fn empty_context() -> Result<SessionContext> {
 fn context(db: &Database) -> Result<SessionContext> {
     let ctx = empty_context()?;
     for (name, t) in &db.tables {
+        if name == crate::graph::REGISTRY {
+            continue;
+        }
         ctx.register_table(TableReference::bare(name.clone()), Arc::new(Source::new(t)))
             .map_err(df_error)?;
     }
@@ -127,7 +130,7 @@ fn context(db: &Database) -> Result<SessionContext> {
 }
 
 /// Plan a statement that may only read.
-async fn plan(ctx: &SessionContext, mut statement: Statement) -> Result<LogicalPlan> {
+pub(super) async fn plan(ctx: &SessionContext, mut statement: Statement) -> Result<LogicalPlan> {
     let rules = json::Rewriter::run(&mut statement)?;
     json::register(ctx, &rules);
     text::register(ctx);
@@ -147,7 +150,7 @@ async fn plan(ctx: &SessionContext, mut statement: Statement) -> Result<LogicalP
     Ok(plan)
 }
 /// Plan the stored text of a view with the relations of its session.
-pub(super) async fn plan_text(ctx: &SessionContext, sql: &str) -> Result<(LogicalPlan, Statement)> {
+pub(crate) async fn plan_text(ctx: &SessionContext, sql: &str) -> Result<(LogicalPlan, Statement)> {
     let parsed = syntax::one(sql)?;
     let Some(statement @ Statement::Query(_)) = parsed.statement() else {
         return Err(Error::syntax("expected a SELECT statement"));
@@ -193,7 +196,7 @@ pub(super) fn kinds(plan: &LogicalPlan, hints: &[Option<Kind>]) -> Vec<Kind> {
         .collect()
 }
 /// Give the result of a plan exactly these column names and types.
-pub(super) fn typed(plan: LogicalPlan, columns: &[Column]) -> Result<LogicalPlan> {
+pub(crate) fn typed(plan: LogicalPlan, columns: &[Column]) -> Result<LogicalPlan> {
     use datafusion::{
         arrow::compute::can_cast_types,
         common::metadata::FieldMetadata,
@@ -236,7 +239,7 @@ pub(super) fn typed(plan: LogicalPlan, columns: &[Column]) -> Result<LogicalPlan
 }
 
 /// Plan the text of a stored Influx query against one read view.
-async fn stored_plan(db: &Database, sql: &str) -> Result<(LogicalPlan, Statement)> {
+async fn stored_plan(db: &Database, sql: &str, describe: bool) -> Result<(LogicalPlan, Statement)> {
     let parsed = syntax::one(sql)?;
     let Some(statement @ Statement::Query(q)) = parsed.statement() else {
         return Err(Error::syntax("expected a SELECT statement"));
@@ -263,7 +266,7 @@ async fn stored_plan(db: &Database, sql: &str) -> Result<(LogicalPlan, Statement
     let original = statement.clone();
     let statement = original.clone();
     let ctx = context(db)?;
-    super::views::register(&ctx, db, &statement).await?;
+    super::views::register(&ctx, db, &statement, describe).await?;
     Ok((plan(&ctx, statement).await?, original))
 }
 fn output_columns(plan: &LogicalPlan) -> Vec<(String, Option<Kind>)> {
@@ -286,7 +289,7 @@ fn output_columns(plan: &LogicalPlan) -> Vec<(String, Option<Kind>)> {
 }
 /// Check a query for an Influx database and describe its result.
 pub async fn inspect(db: &Database, sql: &str) -> Result<Stored> {
-    let (plan, statement) = stored_plan(db, sql).await?;
+    let (plan, statement) = stored_plan(db, sql, true).await?;
     let columns = shared::roles(output_columns(&plan))?;
     let mut relations = std::collections::BTreeSet::new();
     let _ = sqlparser::ast::visit_relations(&statement, |name| {
@@ -307,7 +310,7 @@ pub async fn inspect(db: &Database, sql: &str) -> Result<Stored> {
 }
 /// The rows of a stored query with exactly the column types of its description.
 pub async fn stored(db: &Database, q: &Stored) -> Result<Arc<dyn TableProvider>> {
-    let (plan, _) = stored_plan(db, &q.sql).await?;
+    let (plan, _) = stored_plan(db, &q.sql, false).await?;
     shared::check(q, output_columns(&plan))?;
     let plan = typed(plan, &q.columns)?;
     Ok(Arc::new(ViewTable::new(plan, None)))
@@ -336,8 +339,13 @@ pub async fn read_as(
         return Err(Error::new("25006", "expected a read-only query"));
     }
     let mut statement = sql.statement().unwrap().clone();
+    let selection = if describe || db.graphs.is_empty() {
+        None
+    } else {
+        crate::graph::optimize::detect(db, &statement, params)
+    };
     params::bind(&mut statement, params)?;
-    execute_as(db, statement, limit, describe, user, log).await
+    execute_as(db, statement, limit, describe, user, log, selection).await
 }
 
 pub async fn execute(
@@ -346,7 +354,7 @@ pub async fn execute(
     limit: usize,
     describe: bool,
 ) -> Result<Output> {
-    execute_as(db, statement, limit, describe, "monsterdb", None).await
+    execute_as(db, statement, limit, describe, "monsterdb", None, None).await
 }
 
 async fn execute_as(
@@ -356,11 +364,13 @@ async fn execute_as(
     describe: bool,
     user: &str,
     log: Option<&Viewer<'_>>,
+    selection: Option<crate::graph::optimize::Selection>,
 ) -> Result<Output> {
     let hints = hints(&statement, db);
     let ctx = context(db)?;
-    super::views::register(&ctx, db, &statement).await?;
+    super::views::register(&ctx, db, &statement, describe).await?;
     let labels = super::catalog::register(&ctx, db, user, log, &mut statement)?;
+    let graph = crate::graph::sql::register(&ctx, db, &mut statement, describe, selection).await?;
     let plan = plan(&ctx, statement).await?;
     let fields = plan
         .schema()
@@ -378,6 +388,15 @@ async fn execute_as(
     }
     let kinds = fields.iter().map(|f| f.kind).collect::<Vec<_>>();
     let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
+    let annotate = |mut out: Output| {
+        if explain && !graph.is_empty() && out.fields.len() == 2 {
+            out.rows.insert(
+                0,
+                vec![Value::Text("graph".into()), Value::Text(graph.join("\n"))],
+            );
+        }
+        out
+    };
     // EXPLAIN shows how the query itself runs, with the same shortcuts.
     let query = match &plan {
         LogicalPlan::Explain(e) => &*e.plan,
@@ -396,7 +415,9 @@ async fn execute_as(
         if !limited && let Some(mut newest) = Newest::find(&ctx, query) {
             while let Some(window) = newest.window().await? {
                 if count(&ctx, window.clone(), newest.rows).await? >= newest.rows {
-                    return run(&ctx, analyze(window), fields, &kinds, limit, true).await;
+                    return run(&ctx, analyze(window), fields, &kinds, limit, true)
+                        .await
+                        .map(annotate);
                 }
             }
         }
@@ -404,7 +425,9 @@ async fn execute_as(
             .limit(0, Some(limit.saturating_add(1)))
             .and_then(|b| b.build())
             .map_err(df_error)?;
-        return run(&ctx, analyze(input), fields, &kinds, limit, true).await;
+        return run(&ctx, analyze(input), fields, &kinds, limit, true)
+            .await
+            .map(annotate);
     }
     if !limited
         && !explain
@@ -417,7 +440,9 @@ async fn execute_as(
             }
         }
     }
-    run(&ctx, plan, fields, &kinds, limit, explain).await
+    run(&ctx, plan, fields, &kinds, limit, explain)
+        .await
+        .map(annotate)
 }
 /// Rows of a plan, or at least `enough` of them.
 async fn count(ctx: &SessionContext, plan: LogicalPlan, enough: usize) -> Result<usize> {

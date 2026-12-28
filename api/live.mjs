@@ -14,6 +14,7 @@ import {
   lexicographicSortSchema,
 } from "graphql"
 import { fixture, testLab, until, subscribeOnce } from "./lab.mjs"
+import { asInput, fixture as graphFixture, home, load as graphFile, script } from "./graph-lab.mjs"
 
 const load = (path) => readFile(new URL(path, import.meta.url), "utf8")
 const operations = separateOperations(parse(await load("examples/dashboard.graphql")))
@@ -503,6 +504,39 @@ await testLab(async (lab, leader) => {
   assert.deepEqual(await call(a, "CheckOperation", { requestId: "valid" }), settings)
   const from = await lab.ready()
   const to = lab.live().find((n) => n !== from)
+  // Exercise the same dashboard documents against the elected writer and
+  // a different reader, including catalog-only and managed graph changes.
+  const source = await from.pg()
+  await script(source, "sources")
+  for (const ddl of (await graphFile("plant.sql")).split("CREATE PROPERTY GRAPH")[0].split(";"))
+    if (ddl.trim()) await source.query(ddl)
+  const projected = applied(await call(from, "NewMappedGraph"))
+  applied(
+    await call(from, "DropGraph", {
+      input: { ...variables.DropGraph.input, definitionId: projected.graph.definitionId, dryRun: false },
+    })
+  )
+  const input = asInput(await home())
+  assert.equal((await call(from, "PreviewGraph", { input })).state, "PREVIEW")
+  const built = applied(await call(from, "ApplyGraph", { input }))
+  applied(await call(from, "ApplyGraph", { input: asInput(await graphFixture("functions")) }))
+  await lab.ready()
+  const checked = await call(to, "CheckGraphOperation", {
+    requestId: built.requestId,
+    graphDatabaseId: input.databaseId,
+  })
+  assert.equal(checked.graph.definitionId, built.graph.definitionId)
+  assert.equal((await call(to, "Graph")).id, built.graph.definitionId)
+  assert.equal((await call(to, "Graphs")).totalCount, 2)
+  assert.equal((await call(to, "GraphNodes")).items[0].nodeId, "living")
+  assert.equal((await call(to, "Neighborhood")).edges.length, 3)
+  const links = await call(to, "GraphLinks")
+  assert.equal(links.totalCount, 3)
+  assert(links.pageInfo.hasNextPage && links.items.every((l) => l.active && l.neighborName))
+  assert.equal((await call(to, "Memberships")).totalCount, 2)
+  assert((await call(to, "GraphSources")).items.some((s) => s.name === "climate"))
+  assert((await call(to, "PreviewBinding")).overlaps.includes("t1"))
+  assert.equal((await call(to, "ResolveGraph")).items[0].signalId, "t1")
   const moved = await call(to, "TransferLeadership", {
     input: {
       clusterId: from.config.cluster_id,

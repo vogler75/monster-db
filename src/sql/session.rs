@@ -355,7 +355,7 @@ impl Session {
         }
         if matches!(
             sql,
-            Sql::DropView(_) | Sql::DropInflux(_) | Sql::DropSqlView { .. }
+            Sql::DropView(_) | Sql::DropInflux(_) | Sql::DropSqlView { .. } | Sql::DropGraph(_)
         ) || matches!(sql.statement(), Some(Statement::Drop { .. }))
         {
             if !self.drop_objects {

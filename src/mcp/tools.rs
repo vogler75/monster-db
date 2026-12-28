@@ -8,6 +8,13 @@ pub fn visible(p: &Principal, name: &str) -> bool {
     match name {
         "get_replication" => p.monitor,
         "get_status" | "get_sql_help" => true,
+        "apply_graph_changes" | "find_graph_nodes" | "resolve_graph_measurements" => {
+            p.grants.keys().any(|db| {
+                p.allows(db, Scope::Read)
+                    && p.allows(db, Scope::CatalogRead)
+                    && (name != "apply_graph_changes" || p.allows(db, Scope::Write))
+            })
+        }
         "list_databases" | "list_objects" | "describe_object" => p.any(Scope::CatalogRead),
         "prepare_change" | "execute_change" | "get_operation" => p.changes(),
         _ => p.any(Scope::Read),
@@ -21,6 +28,15 @@ pub fn authorized(p: &Principal, name: &str, a: &J) -> bool {
         return true;
     };
     match name {
+        "apply_graph_changes" => {
+            p.allows(db, Scope::Write)
+                && p.allows(db, Scope::Read)
+                && p.allows(db, Scope::CatalogRead)
+                && (a["createIfMissing"] != true || p.allows(db, Scope::Ddl))
+        }
+        "find_graph_nodes" | "resolve_graph_measurements" => {
+            p.allows(db, Scope::Read) && p.allows(db, Scope::CatalogRead)
+        }
         "list_objects" | "describe_object" => p.allows(db, Scope::CatalogRead),
         "prepare_change" | "execute_change" | "get_operation" => p
             .grants
@@ -68,7 +84,7 @@ fn tool(name: &'static str, desc: &'static str, required: &[&str], props: J, out
         .extend(out.as_object().unwrap().clone());
     let schema = json!({"type":"object","properties":props,"required":required,"additionalProperties":false});
     let result = json!({"type":"object","properties":fields,"required":["nodeId","observedAt"]});
-    let mutates = name == "execute_change";
+    let mutates = matches!(name, "execute_change" | "apply_graph_changes");
     Tool::new(name, desc, schema.as_object().unwrap().clone())
         .with_raw_output_schema(std::sync::Arc::new(result.as_object().unwrap().clone()))
         .with_annotations(
@@ -92,6 +108,7 @@ pub fn definitions() -> &'static [Tool] {
             "SQL_VIEW",
             "MEASUREMENT",
             "INFLUX_DATABASE",
+            "GRAPH",
         ]);
         let req = string(
             "Client-chosen unique ID up to 128 bytes. Reuse only for the identical operation on its original writer.",
@@ -139,6 +156,9 @@ pub fn definitions() -> &'static [Tool] {
             "previewPage":{"type":"integer"},"previewPages":{"type":"integer"},"encoding":{"type":"string"},"data":{"type":"string"}
         });
         vec![
+            graph_search(),
+            graph_resolve(),
+            graph_changes(),
             tool(
                 "get_status",
                 "Check MonsterDB version, limits, health, write routing and effective permissions.",
@@ -165,7 +185,7 @@ pub fn definitions() -> &'static [Tool] {
             ),
             tool(
                 "list_objects",
-                "Discover physical tables, SQL views, measurements or Influx mappings. Each signature lists [name, dataType, role, nullable]. Follow all pages before composing SQL.",
+                "Discover physical tables, SQL views, measurements, property graphs or Influx mappings. Each signature lists [name, dataType, role, nullable]. Follow all pages before composing SQL.",
                 &["database"],
                 page(
                     json!({"database":db,"kind":kind,"prefix":string("Case-sensitive name prefix")}),
@@ -322,4 +342,110 @@ fn check_value(k: &str, s: &J, v: &J) -> Result<()> {
         return Err(Error::invalid(format!("invalid value for {k}")));
     }
     Ok(())
+}
+
+fn array(item: J, limit: usize) -> J {
+    json!({"type":"array","maxItems":limit,"items":item})
+}
+fn object(required: &[&str], props: J) -> J {
+    json!({"type":"object","required":required,"additionalProperties":false,"properties":props})
+}
+fn graph_result() -> J {
+    json!({"items":{"type":"array","items":{"type":"object"}},"revision":{"type":"string"},
+    "pageInfo":{"type":"object"},"totalCount":{"type":"integer"},"nextCursor":{"type":["string","null"]},
+    "asOf":{"type":["string","null"]},"ambiguous":{"type":"boolean"},"elapsedMs":{"type":"number"},
+    "templates":{"type":"array","items":{"type":"object"}},"selectors":{"type":"array"},"deviceCount":{"type":"integer"},
+    "signalCount":{"type":"integer"},"unmappedCount":{"type":"integer"}})
+}
+fn graph_search() -> Tool {
+    tool(
+        "find_graph_nodes",
+        "Find groups and signals by name, alias or ID. Inspect paths, clarify ambiguous matches, then reuse the graphId, nodeId and asOf. No readings scanned.",
+        &["database", "search"],
+        page(
+            json!({"database":string("Native database"),"search":string("Label, ID or alias"),"graphId":string("Exact graph name"),
+            "kind":string("Node kind"),"deviceId":string("Exact device ID at asOf"),"asOf":string("UTC timestamp")}),
+        ),
+        graph_result(),
+    )
+}
+fn graph_resolve() -> Tool {
+    let selector = object(
+        &["graphId", "nodeId"],
+        json!({"graphId":string("Exact graph name"),"nodeId":string("Exact local ID"),
+        "edgeKinds":array(string("Allowed relationship kind"),16),"direction":choices(&["OUT","IN","BOTH"]),"maxDepth":integer(32)}),
+    );
+    tool(
+        "resolve_graph_measurements",
+        "Inventory SIGNALs or distinct DEVICEs. Combine paths by signal first. Choose asOf or a [start,end) interval. Run or explain the full returned SQL template and parameters to get readings.",
+        &["database", "selectors"],
+        page(
+            json!({"database":string("Native database"),"selectors":array(selector,16),"combine":choices(&["ANY","ALL"]),
+        "resultKind":choices(&["SIGNAL","DEVICE"]),"asOf":string("Instant for inventory"),"start":string("UTC inclusive"),"end":string("UTC exclusive"),
+        "freezeAt":string("Override sample-time membership only"),"bucket":choices(&["1 second","10 seconds","30 seconds","1 minute","5 minutes","15 minutes","30 minutes","1 hour","1 day"]),
+        "aggregate":choices(&["RAW","LATEST","AVG","MIN","MAX","COUNT","SUM"]),"signalIds":array(string("Explicit channel subset for charts"),128),
+        "unit":string("Optional unit for chart")}),
+        ),
+        graph_result(),
+    )
+}
+fn graph_changes() -> Tool {
+    let id = string("Exact ID");
+    let name = string("Display name");
+    let date = string("Effective timestamp UTC");
+    let aliases = array(string("Search alias"), 32);
+    let tag = object(
+        &["name"],
+        json!({"name":string("Tag"),"mode":choices(&["ABSENT","EXACT","ANY"]),"value":string("Exact tag value")}),
+    );
+    let binding = object(
+        &["source", "field"],
+        json!({"source":string("Published measurement or Influx database"),"sourceId":id,"field":string("Published field"),
+        "deviceId":id,"sourceKind":choices(&["MEASUREMENT","TIME_SERIES","INFLUX_DATABASE"]),"measurement":string("Influx measurement"),
+        "tags":array(tag,256),"allowFanout":boolean("Explicitly allow ANY"),"validFrom":date,"validTo":date}),
+    );
+    let signal = object(
+        &["id", "name"],
+        json!({"id":id,"name":name,"binding":binding,"valueType":string("Scalar type for unbound channel"),
+        "unit":string("Physical unit"),"quantity":string("Quantity")}),
+    );
+    let properties = string("JSON object encoded as text, up to 16 KiB");
+    let rename = object(
+        &["id", "name"],
+        json!({"id":id,"name":name,"aliases":aliases,"properties":properties}),
+    );
+    let node = object(
+        &["id", "name"],
+        json!({"id":id,"name":name,"kind":string("Node kind"),"aliases":aliases,"validFrom":date,"validTo":date,"properties":properties}),
+    );
+    let edge = object(
+        &["from", "to"],
+        json!({"id":id,"from":id,"to":id,"kind":string("Edge kind"),"validFrom":date,"validTo":date,"properties":properties}),
+    );
+    let placement = object(
+        &["id", "parent"],
+        json!({"id":id,"parent":id,"kind":string("Edge kind"),"signalId":id,"newSignal":signal,"validFrom":date,"validTo":date,"properties":properties}),
+    );
+    let movement = object(
+        &["linkId", "newParent"],
+        json!({"linkId":id,"newParent":id,"id":id}),
+    );
+    let rebind = object(
+        &["signalId"],
+        json!({"signalId":id,"bindingId":id,"binding":binding}),
+    );
+    tool(
+        "apply_graph_changes",
+        "One atomic managed graph change. Create with graph, createIfMissing, expectedRevision ABSENT, root and nodes. Patch with graphId and expectedRevision. Each placement needs signalId or newSignal. Optional dryRun previews the whole batch. Reuse requestId for identical retries only. Check get_operation after a lost reply.",
+        &["database", "requestId", "expectedRevision"],
+        json!({"database":string("Native database"),"requestId":id,"expectedRevision":string("ABSENT or current revision"),"expectedRegistryRevision":string("Shared signal registry revision"),
+        "graph":string("Name for new graph"),"createIfMissing":boolean("Require a new graph"),"graphId":id,"definitionId":id,"mode":choices(&["TREE","NETWORK"]),
+        "description":string("Description"),"aliases":aliases,"root":id,"edgeKind":string("Default relationship kind"),"edgeLabel":string("Static SQL/PGQ label"),
+        "effectiveAt":date,"dryRun":boolean("Validate without committing"),"nodes":array(node,2048),"edges":array(edge,2048),
+        "measurements":array(placement,2048),"moves":array(movement,2048),"renames":array(rename.clone(),2048),"signals":array(signal,2048),
+        "rebind":array(rebind,2048),"retire":array(id.clone(),2048),"renameSignals":array(rename,2048),"unlinks":array(id,2048)}),
+        json!({"state":choices(&["PREVIEW","APPLIED","PENDING","REJECTED"]),"requestId":{"type":"string"},"graphId":{"type":"string"},
+         "revision":{"type":"string"},"registryRevision":{"type":"string"},"resolvedIds":{"type":"object"},"counts":{"type":"object"},
+         "elapsedMs":{"type":"number"},"issues":{"type":"array"},"commitIndex":{"type":"string"}}),
+    )
 }

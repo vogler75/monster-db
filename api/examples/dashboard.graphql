@@ -170,6 +170,10 @@ query CheckOperation($requestId: ID!) {
   operation(requestId: $requestId) { ...WriteOutcome }
 }
 
+query CheckGraphOperation($requestId: ID!, $graphDatabaseId: ID!) {
+  operation(requestId: $requestId, graphDatabaseId: $graphDatabaseId) { ...GraphReceipt }
+}
+
 fragment WriteOutcome on Receipt {
   state requestId resourceId revision commitIndex issues { code path message }
 }
@@ -244,3 +248,132 @@ mutation SwitchActive($input: SwitchActiveInput!) { switchActive(input: $input) 
 mutation PromotePassive($input: PromotePassiveInput!) { promotePassive(input: $input) { requestId phase epoch activeNodeId errorCode } }
 mutation ConfirmActive($input: ConfirmActiveInput!) { confirmActive(input: $input) { requestId phase epoch activeNodeId errorCode } }
 mutation PairSettings($input: RedundancySettingsInput!) { updateRedundancySettings(input: $input) { requestId phase epoch activeNodeId errorCode } }
+
+fragment GraphDetails on PropertyGraph {
+  id graphId name quotedName managed mode description aliases edgeKind edgeLabel root
+  vertex { table key label properties { name valueType } }
+  edge { table key label properties { name valueType } }
+  sourceKey destinationKey definition dated scope maxDepth revision registryRevision nodeCount linkCount warnings
+}
+
+query Graphs($databaseId: ID!, $after: String) {
+  graphs(databaseId: $databaseId, after: $after) {
+    items { ...GraphDetails }
+    pageInfo { endCursor hasNextPage }
+    observedAt revision totalCount
+  }
+}
+
+query Graph($databaseId: ID!, $graphId: ID!) {
+  graph(databaseId: $databaseId, graphId: $graphId) { ...GraphDetails }
+}
+
+fragment GraphLinkFields on GraphLink {
+  id from to kind validFrom validTo properties
+}
+
+fragment GraphNodeList on GraphNodePage {
+  items {
+    nodeId graphId name kind signalId deviceId unit aliases validFrom validTo path pathNames children parentCount properties
+    parents { ...GraphLinkFields }
+  }
+  edges { ...GraphLinkFields }
+  warnings ambiguous totalCount asOf observedAt revision
+  pageInfo { endCursor hasNextPage }
+}
+
+query GraphNodes($input: GraphNodesInput!) {
+  graphNodes(input: $input) { ...GraphNodeList }
+}
+
+query Neighborhood($input: NeighborhoodInput!) {
+  graphNeighborhood(input: $input) { ...GraphNodeList }
+}
+
+query GraphLinks($input: GraphLinksInput!) {
+  graphLinks(input: $input) {
+    items { ...GraphLinkFields neighborName active }
+    asOf observedAt revision totalCount
+    pageInfo { endCursor hasNextPage }
+  }
+}
+
+query Memberships($input: MembershipInput!) {
+  signalMemberships(input: $input) { ...GraphNodeList }
+}
+
+fragment GraphBindingFields on GraphBinding {
+  id source sourceKind sourceId quotedName field valueType deviceId
+  tags { name mode value }
+  validFrom validTo effective { validFrom validTo }
+}
+
+query GraphSources($input: GraphSourcesInput!) {
+  graphSources(input: $input) {
+    items {
+      id name sourceKind quotedName influxNames advisory tags fields { name valueType } signals
+      unit quantity valueType bindings { ...GraphBindingFields }
+    }
+    pageInfo { endCursor hasNextPage }
+    observedAt revision totalCount
+  }
+}
+
+fragment GraphSql on GraphTemplate {
+  kind valueType sampleRelation aggregate statement parameters { name dataType value }
+}
+
+query PreviewBinding($input: PreviewBindingInput!) {
+  previewSignalBinding(input: $input) {
+    ...GraphBindingFields
+    seriesCount overlaps aggregations preview { ...GraphSql }
+  }
+}
+
+query ResolveGraph($input: ResolveGraphInput!) {
+  resolveGraphMeasurements(input: $input) {
+    totalCount deviceCount signalCount unmappedCount unmappedSignalIds warnings combine
+    asOf start end freezeAt observedAt revision
+    selectors { graphId nodeId direction edgeKinds maxDepth }
+    items {
+      id name signalId unit quantity valueType sampleRelation status deviceIds deviceId
+      signals {
+        id name quantity unit valueType sampleRelation status
+        bindings { id source field deviceId }
+        intervals { validFrom validTo }
+        paths { graphId nodeId path pathNames validFrom validTo }
+      }
+      bindings { ...GraphBindingFields }
+      intervals { validFrom validTo }
+      paths { graphId nodeId path pathNames validFrom validTo }
+    }
+    templates { ...GraphSql }
+    pageInfo { endCursor hasNextPage }
+  }
+}
+
+fragment GraphReceipt on Receipt {
+  state requestId resourceId revision commitIndex elapsedMs
+  issues { code message path }
+  graph {
+    graphId definitionId revision registryRevision created ddl signalIds affectedGraphs effectiveAt warnings
+    ids { key id }
+    counts { nodes links items placements }
+  }
+}
+
+mutation NewMappedGraph($input: CreateGraph!) {
+  createGraph(input: $input) { ...GraphReceipt }
+}
+
+mutation DropGraph($input: DropGraph!) {
+  dropGraph(input: $input) { ...GraphReceipt }
+}
+
+mutation PreviewGraph($input: GraphEdits!) {
+  previewGraphEdits(input: $input) { ...GraphReceipt }
+}
+
+mutation ApplyGraph($input: GraphEdits!) {
+  applyGraphEdits(input: $input) { ...GraphReceipt }
+}

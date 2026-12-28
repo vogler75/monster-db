@@ -586,8 +586,10 @@ impl Table {
                 continue;
             }
             opened(r.meta.start);
-            let reader = ParquetRecordBatchReaderBuilder::try_new(r.block.checked_file(false)?)
-                .map_err(Error::internal)?;
+            let file = r.block.checked_file(false)?;
+            #[cfg(feature = "test-controls")]
+            let file = crate::scan_stats::Source(file, true);
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(Error::internal)?;
             let mut needed = cols.to_vec();
             if time {
                 needed.push(time_idx)
@@ -598,7 +600,7 @@ impl Table {
             needed.retain(|&i| i < stored);
             needed.sort_unstable();
             needed.dedup();
-            let groups = reader
+            let groups: Vec<usize> = reader
                 .metadata()
                 .row_groups()
                 .iter()
@@ -638,6 +640,12 @@ impl Table {
                     Some(i)
                 })
                 .collect();
+            #[cfg(feature = "test-controls")]
+            crate::scan_stats::bulk_project(
+                &r.block,
+                needed.iter().map(|&i| self.schema.columns[i].name.clone()),
+                &groups,
+            );
             let mask = ProjectionMask::roots(reader.parquet_schema(), needed.iter().copied());
             let ix = |i: usize| needed.binary_search(&i).unwrap();
             for batch in reader
@@ -648,6 +656,8 @@ impl Table {
                 .map_err(Error::internal)?
             {
                 let mut b = batch.map_err(Error::internal)?;
+                #[cfg(feature = "test-controls")]
+                crate::scan_stats::bulk_decoded(b.num_rows());
                 if time || tags {
                     let text = |i| {
                         b.column(ix(i))
@@ -687,6 +697,8 @@ impl Table {
                     }));
                     b = filter_record_batch(&b, &keep).map_err(Error::internal)?;
                 }
+                #[cfg(feature = "test-controls")]
+                crate::scan_stats::tally(true, 0, b.num_rows());
                 if b.num_rows() == 0 {
                     continue;
                 }

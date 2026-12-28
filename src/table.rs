@@ -846,7 +846,7 @@ impl Table {
                     && (!self.schema.series || filter.matches(&key.bytes))
             });
             #[cfg(feature = "test-controls")]
-            crate::scan_stats::tally(1, usize::from(e.is_some()));
+            crate::scan_stats::tally(self.schema.series, 1, usize::from(e.is_some()));
             if let Some(e) = e {
                 emit(materialize(&self.schema, std::iter::once(e), cols)?)?;
             }
@@ -924,7 +924,7 @@ impl Table {
                 }
                 let out = materialize(&self.schema, selected.drain(..), cols)?;
                 #[cfg(feature = "test-controls")]
-                crate::scan_stats::tally(0, out.len());
+                crate::scan_stats::tally(self.schema.series, 0, out.len());
                 if out.is_empty() { Ok(true) } else { emit(out) }
             };
             for (key, entry) in range {
@@ -941,12 +941,12 @@ impl Table {
                 selected.push(entry);
                 if selected.len() == batch && !flush(&mut selected, &mut emit)? {
                     #[cfg(feature = "test-controls")]
-                    crate::scan_stats::tally(examined, 0);
+                    crate::scan_stats::tally(self.schema.series, examined, 0);
                     return Ok(());
                 }
             }
             #[cfg(feature = "test-controls")]
-            crate::scan_stats::tally(examined, 0);
+            crate::scan_stats::tally(self.schema.series, examined, 0);
             if !flush(&mut selected, &mut emit)? {
                 break;
             }

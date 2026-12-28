@@ -6,7 +6,7 @@
 
 MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
 
-[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering vs. redundancy](docs/replication-modes.md) · [Test a failover](#test-a-failover) · [Documentation](#documentation)
+[Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Property graphs](#connect-measurements-with-property-graphs) · [Clustering vs. redundancy](docs/replication-modes.md) · [Test a failover](#test-a-failover) · [Documentation](#documentation)
 
 [Node configuration](docs/configuration.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json) | [MCP server for AI clients](docs/mcp.md)
 
@@ -104,6 +104,12 @@ To check the InfluxQL endpoint directly, run this in PowerShell.
 Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='lab'; q='SELECT mean(temperature) FROM readings GROUP BY machine'} | ConvertTo-Json -Depth 10
 ```
 
+## Connect measurements with property graphs
+
+Which temperature sensors were in the living room when the readings arrived? Place the same channels in a location tree and a sensor group. The embedded **Graphs** page can intersect the two, chart one-minute means and open the generated SQL in the editor. Dated links also model industrial networks, such as a feeder switching from one meter to another.
+
+[Try the two-tree demo](docs/graphs.md#try-the-two-trees) · [Query a plant with SQL/PGQ](docs/graphs.md#sql-and-time) · [Build a graph through MCP](docs/mcp.md#graph-tools)
+
 ## Query MonsterDB from an AI client
 
 The optional [MCP server](docs/mcp.md) lets a client learn the SQL dialect, inspect time-series and relational tables, run SQL, InfluxQL and PromQL, and explain query plans. For example, ask it to find a meter's numeric field, calculate one-minute averages for yesterday and report the server execution time.
@@ -156,6 +162,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Find slow or failed queries | [Query log](docs/operations.md#query-log) |
 | Write points, batch SQL inserts and retry safely | [Ingestion guide](docs/ingestion.md) |
 | Check SQL, driver, InfluxQL and PromQL support | [Compatibility](docs/compatibility.md) |
+| Group measurements, traverse networks and query past membership | [Property graphs](docs/graphs.md) · [Validation and benchmarks](docs/graph-validation.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |
 | Copy tables to Parquet files and back | [Export and import](docs/export-import.md) |
 | Import historical measurements | [Native Parquet import](docs/bulk-import.md) · [SCADA examples](docs/scada-import.md) |

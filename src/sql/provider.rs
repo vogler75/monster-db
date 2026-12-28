@@ -164,7 +164,13 @@ impl Source {
             return None;
         }
         for e in &p.expr {
-            let Expr::Column(c) = e else { return None };
+            // A result alias changes the display name only. Check the
+            // original column role even if the alias itself looks like a tag.
+            let field = match e {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                _ => e,
+            };
+            let Expr::Column(c) = field else { return None };
             if joined.is_some_and(|j| j.lookup_column(&c.name)) {
                 continue;
             }

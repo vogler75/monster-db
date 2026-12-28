@@ -824,3 +824,50 @@ fn archives_of_the_former_review_load_once_every_dispute_is_decided() {
         }
     }
 }
+
+#[test]
+fn graph_drop_racing_a_peer_edit_preserves_shared_signals() -> Result<()> {
+    use crate::graph::{
+        drop_graph,
+        edits::{Edit, Registry},
+    };
+    use serde_json::json;
+    let (mut owner, mut peer) = pair();
+    let create = |s: &State, root: &str| -> Result<Command> {
+        let edit: Edit = serde_json::from_value(json!({
+            "graph":"floor", "createIfMissing":true,"root":root,"expectedRevision":"ABSENT",
+            "nodes":[{"id":root,"name":"Room"}]
+        }))
+        .unwrap();
+        Ok(edit.plan(s.database("plant")?, s.index, 100)?.0)
+    };
+    publish(&mut owner, create(&peer, "old")?)?;
+    exchange(&mut owner, &mut peer);
+    let edit: Edit = serde_json::from_value(json!({
+        "graphId":"floor","expectedRevision":"1",
+        "measurements":[{"id":"meter","parent":"old","newSignal":{
+            "id":"watts","name":"Power","valueType":"FLOAT64"
+        }}]
+    }))
+    .unwrap();
+    let (patch, _) = edit.plan(peer.database("plant")?, peer.index, 200)?;
+    publish(&mut peer, patch.clone())?;
+    let drop = drop_graph(owner.database("plant")?, owner.index, "floor")?;
+    publish(&mut owner, drop)?;
+    let replacement = create(&owner, "new")?;
+    publish(&mut owner, replacement)?;
+    assert!(publish(&mut owner, patch).is_err());
+    exchange(&mut owner, &mut peer);
+    exchange(&mut peer, &mut owner);
+    for s in [&owner, &peer] {
+        let db = s.database("plant")?;
+        let r = Registry::load(db)?;
+        assert!(r.signals.contains_key("watts"));
+        let floor = r.topology(db, db.graph("floor")?)?;
+        assert_eq!(floor.nodes.len(), 1);
+        assert!(floor.nodes.contains_key("new"));
+        assert!(floor.links.is_empty());
+    }
+    assert_eq!(owner.active_digest()?, peer.active_digest()?);
+    Ok(())
+}

@@ -2,8 +2,9 @@
 // keys and access tokens are generated per run and never copied into examples.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { createHash, randomBytes, X509Certificate } from "node:crypto"
-import { writeFile, readFile } from "node:fs/promises"
+import { createHash, randomBytes } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { provisionTLS } from "./lab-tls.mjs"
 import https from "node:https"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -18,8 +19,6 @@ const pair = process.argv.includes("--pair")
 const active = process.argv.includes("--active-active")
 const lab = await Lab.create({ size: pair || active ? 2 : 3, controls: false })
 const file = (name) => join(lab.dir, name)
-const openssl = (...args) =>
-  promisify(execFile)("openssl", args, { cwd: lab.dir, windowsHide: true, timeout: 30000 })
 const tokens = {}
 const accounts = Object.entries({
   root: "admin",
@@ -33,72 +32,7 @@ const accounts = Object.entries({
   return { id, token_hash: hash(tokens[id]), role, databases: id === "root" ? [] : ["lab"] }
 })
 async function pki() {
-  await writeFile(
-    file("issuer.cnf"),
-    [
-      "[req]",
-      "distinguished_name=names",
-      "[names]",
-      "[ca]",
-      "basicConstraints=critical,CA:TRUE",
-      "keyUsage=critical,keyCertSign,cRLSign",
-      "subjectKeyIdentifier=hash",
-      "[leaf]",
-      "basicConstraints=critical,CA:FALSE",
-      "keyUsage=critical,digitalSignature,keyEncipherment",
-      "extendedKeyUsage=clientAuth,serverAuth",
-      "subjectAltName=IP:127.0.0.1,DNS:localhost",
-      "subjectKeyIdentifier=hash",
-      "authorityKeyIdentifier=keyid,issuer",
-    ].join("\n")
-  )
-  const gen = (name, ...flags) =>
-    openssl(
-      "req",
-      "-new",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-noenc",
-      "-config",
-      "issuer.cnf",
-      "-subj",
-      "/CN=MDB-test-" + name,
-      "-keyout",
-      name + ".key",
-      ...flags
-    )
-  for (const name of ["clients", "cluster"]) {
-    await gen(name, "-x509", "-days", "2", "-extensions", "ca", "-out", name + ".crt")
-  }
-  async function leaf(base, ca, serial) {
-    await gen(base, "-out", base + ".csr")
-    await openssl(
-      "x509",
-      "-req",
-      "-in",
-      base + ".csr",
-      "-CA",
-      ca + ".crt",
-      "-CAkey",
-      ca + ".key",
-      "-days",
-      "1",
-      "-set_serial",
-      String(serial),
-      "-extfile",
-      "issuer.cnf",
-      "-extensions",
-      "leaf",
-      "-out",
-      base + ".crt"
-    )
-    return hash(new X509Certificate(await readFile(file(base + ".crt"))).raw)
-  }
-  await leaf("public", "clients", 1)
-  const peer_fingerprints = {}
-  for (const n of lab.nodes) peer_fingerprints[n.id] = await leaf("node" + n.id, "cluster", n.id)
+  await provisionTLS(lab)
   for (const n of lab.nodes) {
     n.config.profile = active ? "secure-active-active" : pair ? "secure-pair" : "secure"
     if (active)
@@ -109,15 +43,6 @@ async function pki() {
       }
     n.config.graphql = { allowed_origins: ["https://console.example.org"] }
     n.config.accounts = accounts
-    n.config.tls = {
-      certificate: file("public.crt"),
-      private_key: file("public.key"),
-      ca: file("clients.crt"),
-      peer_ca: file("cluster.crt"),
-      peer_certificate: file("node" + n.id + ".crt"),
-      peer_key: file("node" + n.id + ".key"),
-      peer_fingerprints,
-    }
   }
 }
 let ca, peerCa

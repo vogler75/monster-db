@@ -201,7 +201,9 @@ impl Schema {
             .map(|(i, _)| i)
     }
     pub fn validate(&mut self) -> Result<()> {
-        validate_name(&self.name)?;
+        if !crate::graph::internal(self) {
+            validate_name(&self.name)?;
+        }
         if self.columns.len() > MAX_COLUMNS {
             return Err(Error::limit("too many columns"));
         }

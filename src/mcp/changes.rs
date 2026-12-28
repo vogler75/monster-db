@@ -29,6 +29,8 @@ impl Intent {
     fn parse(sql: &Sql) -> Result<Self> {
         let mut warnings = Vec::new();
         let (target, scope) = match sql {
+            Sql::CreateGraph(g) => (g.name.clone(), Scope::Ddl),
+            Sql::DropGraph(n) => (n.clone(), Scope::Drop),
             Sql::Series(t, _) => (syntax::name(&t.name)?, Scope::Ddl),
             Sql::AddTag(t, _) => (t.clone(), Scope::Ddl),
             Sql::CreateView(v) => (v.name.clone(), Scope::Ddl),
@@ -78,7 +80,9 @@ impl Intent {
                 _ => return Err(Error::unsupported("expected one data or catalog change")),
             },
         };
-        if matches!(scope, Scope::Drop | Scope::DropDatabase) {
+        if matches!(sql, Sql::DropGraph(_)) {
+            warnings.push("Removes the projection and managed memberships. Source rows, shared signals and readings are preserved.");
+        } else if matches!(scope, Scope::Drop | Scope::DropDatabase) {
             warnings
                 .push("Removes an object. Dropping a table or native database deletes its data.");
         }
@@ -124,7 +128,7 @@ pub(super) fn required(a: &J) -> Option<(Scope, String)> {
     Some((intent.scope, intent.target))
 }
 
-fn writer(app: &App, scope: Scope) -> Result<(u64, Option<u64>)> {
+pub(super) fn writer(app: &App, scope: Scope) -> Result<(u64, Option<u64>)> {
     let n = &app.node;
     n.allow_write().map_err(Error::public_write_gate)?;
     if let Some(pair) = &n.pair
@@ -236,7 +240,7 @@ fn expired() -> Error {
         "plan unavailable, check get_operation before preparing again",
     )
 }
-fn actor(p: &Principal, db: &str, node: u64) -> String {
+pub(super) fn actor(p: &Principal, db: &str, node: u64) -> String {
     // Separate durable retry spaces by credential, database and originating node.
     format!("{}:{node}:{}", p.id, token_hash(db.as_bytes()))
 }
@@ -300,6 +304,9 @@ fn effects(cmd: Option<&Command>) -> Vec<J> {
     let Some(cmd) = cmd else { return Vec::new() };
     cmd.changes.iter()
         .map(|c| match c {
+            Change::Graph(g) => json!({"graph":g.name,"drop":g.drop,"preservesSource":true,
+                "dependencies":g.create.as_ref().map(|d|[&d.projection.vertex.table,&d.projection.edge.table])}),
+            Change::Write {table,rows,..} if table==crate::graph::REGISTRY =>json!({"removedMembershipRecords":rows.len()}),
             Change::Schema { schema, .. } => json!({
                 "table":schema.name,
                 "columns":schema.columns.iter().map(|c|&c.name).collect::<Vec<_>>()

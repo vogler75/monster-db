@@ -127,6 +127,13 @@ impl SqlHistory {
             let Change::Write { table, rows, .. } = change else {
                 continue;
             };
+            if table == crate::graph::REGISTRY
+                && !state.database(&cmd.db)?.tables.contains_key(table)
+            {
+                // First-use provisioning occurs in this same atomic command.
+                keys += rows.len() as u64;
+                continue;
+            }
             let t = state.table(&cmd.db, table)?;
             if t.schema.series {
                 continue;

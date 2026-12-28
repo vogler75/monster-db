@@ -14,6 +14,7 @@ import {
   startChecked,
 } from "./mcp-client.mjs"
 import { combine, union } from "./mcp-compose.mjs"
+import { asOf, fixture as graphFixture, graphChange, home, load, minute, script } from "./graph-lab.mjs"
 
 const database = "lab"
 const quote = (s) => '"' + s.replaceAll('"', '""') + '"'
@@ -21,7 +22,7 @@ const lab = await Lab.create({ size: 1, controls: false })
 const [node] = lab.nodes
 const builder = secret()
 const endpoint = await listener(node, [
-  grant("builder", builder, full, [database, "plant"], { database_targets: ["plant"] }),
+  grant("builder", builder, full, [database, "plant", "graph_examples"], { database_targets: ["plant"] }),
 ])
 
 let c
@@ -153,6 +154,73 @@ try {
       checked++
     }
   }
+  // Bind the published graph examples to their documented fixture. Use a
+  // separate database so the graph inputs can never mask an earlier example.
+  const scope = "graph_examples"
+  await pg.query("CREATE DATABASE graph_examples")
+  const graphPg = await node.pg(scope)
+  await script(graphPg, "sources")
+  for (const edit of [await home(), await graphFixture("functions"), await graphFixture("move")])
+    assert.equal((await graphChange(c, { ...edit, database: scope })).state, "APPLIED")
+  for (const ddl of (await load("plant.sql")).split("CREATE PROPERTY GRAPH")[0].split(";"))
+    if (ddl.trim()) await graphPg.query(ddl)
+  await script(graphPg, "plant-data")
+  const timestamp = (i, value) => ({ dataType: "TIMESTAMP_NS", name: "$" + i, value })
+  const cases = [
+    [
+      [],
+      (rows) =>
+        assert.deepEqual(
+          rows.map(([id, n]) => [id, Number(n)]),
+          [["M", 2]]
+        ),
+    ],
+    [
+      [],
+      (rows) =>
+        assert.deepEqual(
+          rows.map((r) => [Number(r[3]), Number(r[4])]),
+          [[1, 10]]
+        ),
+    ],
+    [
+      [parameter("living"), timestamp(2, asOf)],
+      (rows) =>
+        assert.deepEqual(
+          rows.map((r) => r[0]),
+          ["h1", "p3", "t1"]
+        ),
+    ],
+    [
+      [parameter("temp"), timestamp(2, asOf)],
+      (rows) =>
+        assert.deepEqual(
+          rows.map((r) => r[0]),
+          ["D1", "D2", "D4"]
+        ),
+    ],
+    [
+      [
+        parameter("living"),
+        { ...parameter("temp"), name: "$2" },
+        timestamp(3, minute.start),
+        timestamp(4, minute.end),
+      ],
+      (rows) =>
+        assert.deepEqual(
+          rows.map((r) => [r[1], Number(r[4]), Number(r[5])]),
+          [["t1", 1, 20]]
+        ),
+    ],
+  ]
+  for (const statement of examples.graphs) {
+    if (/^(SELECT|WITH)/.test(statement)) {
+      const [parameters, check] = cases.shift()
+      check((await run(statement, { database: scope, parameters })).rows)
+    } else await apply(statement, [], scope)
+    checked++
+  }
+  assert.equal(cases.length, 0)
   assert.equal(checked, Object.values(examples).flat().length)
   console.log("MCP executed all", checked, "published help examples")
 } finally {

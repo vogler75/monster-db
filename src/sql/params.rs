@@ -132,6 +132,16 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
         return Ok(vec![]);
     };
     let mut slots = requested.to_vec();
+    let pgq = if db.graphs.is_empty() {
+        Default::default()
+    } else {
+        crate::graph::pattern::hints(s, db)?
+    };
+    let infer_column = |e: &Expr| {
+        syntax::column(e)
+            .and_then(|c| pgq.output.get(&c).copied().flatten())
+            .or_else(|| hint(e, db))
+    };
     let mut expect = |e: &Expr, kind: Option<Kind>| -> Result<()> {
         if let Some(i) = index(e)? {
             if i >= slots.len() {
@@ -143,6 +153,9 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
         }
         Ok(())
     };
+    for (expr, ty) in &pgq.params {
+        expect(expr, Some(*ty))?;
+    }
     match s {
         Statement::Insert(i) => {
             let table = &db.table(&target(&i.table)?)?.schema;
@@ -186,10 +199,10 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
                                 Some(Kind::Text)
                             }
                             AtArrow | ArrowAt => Some(Kind::Jsonb),
-                            _ => hint(left, db),
+                            _ => infer_column(left),
                         },
                     )?;
-                    expect(left, hint(right, db))?;
+                    expect(left, infer_column(right))?;
                 }
                 _ => (),
             }
@@ -203,6 +216,16 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
     });
     if let ControlFlow::Break(e) = visit {
         return Err(e);
+    }
+    for (expr, ty) in &pgq.params {
+        if let Some(i) = index(expr)?
+            && slots[i] != Some(*ty)
+        {
+            return Err(Error::new(
+                "42804",
+                "graph parameter type does not match the property",
+            ));
+        }
     }
     Ok(slots.into_iter().map(|k| k.unwrap_or(Kind::Text)).collect())
 }

@@ -215,6 +215,7 @@ function copyProject(stage) {
     "api/examples",
     "tests/cluster/src",
     "tests/cluster/fixtures",
+    "tests/graph/fixtures",
     "scripts/notices",
     "tests/evidence",
   ]) {

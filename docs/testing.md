@@ -58,6 +58,12 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 
 Each lab creates unique directories and ports, stops its own processes and preserves failed lab directories for diagnosis. `KEEP_MONSTERDB_LAB=1` also keeps successful labs. Treat saved lab files as private because they can contain disposable keys. For a longer repeatable run set `MDB_SEED=42` and `MDB_ROUNDS=300` before invoking `node api/consistency.mjs`.
 
+## Property graphs
+
+The [graph validation guide](graph-validation.md) lists the SQL/PGQ, managed editing, transport, browser, failure and performance cases. Run `npm --prefix api run test:graphs` against the instrumented build. It creates private loopback labs only. `node api/ui.mjs` also runs the two-tree browser journey after the regular console cases. OpenSSL creates a temporary CA for the reader login test.
+
+To explore the [demo](graphs.md#try-the-two-trees) interactively, run `npm --prefix api run demo:graphs`. To compare to an isolated SCADA restore, use `npm --prefix api run test:graphs:scada -- --disposable-restore PATH NEW_CLUSTER_ID` as described in the [SCADA instructions](graph-validation.md#opt-in-scada-run). This opt-in test changes only its disposable database.
+
 ## MCP server
 
 Install the JavaScript test dependencies with `npm ci --prefix api`. Use Node 22.22 or 24 and put OpenSSL on PATH for the temporary identity provider. The [MCP client tests](../api/mcp.mjs) use the official JavaScript SDK against real Rust server processes. Its transitive dependencies, including `@hono/node-server`, are pinned in [api/package-lock.json](../api/package-lock.json) for testing. The database executable runs independently of npm. The tests pick free loopback ports and generate temporary credentials.

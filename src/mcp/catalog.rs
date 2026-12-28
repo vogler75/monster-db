@@ -173,6 +173,7 @@ fn mapping(m: &InfluxName, detail: bool) -> J {
 
 fn describe(db: &Database, kind: &str, name: &str, dual: bool) -> Result<J> {
     let mut j = match kind {
+        "GRAPH" => crate::graph::resolve::graph_info(db, db.graph(name)?, None)?,
         "SQL_VIEW" => {
             let v = &db.sql_views[name];
             let schema = v.schema();
@@ -217,6 +218,7 @@ fn objects<'a>(db: &'a Database, a: &J, detail: bool) -> Result<Vec<Entry<'a>>> 
     for t in db
         .tables
         .values()
+        .filter(|t| !crate::graph::internal(&t.schema))
         .chain(crate::archive::mounted(db).map(|x| &x.catalog))
     {
         let s = &t.schema;
@@ -229,6 +231,9 @@ fn objects<'a>(db: &'a Database, a: &J, detail: bool) -> Result<Vec<Entry<'a>>> 
             s.name.as_str(),
             s.id.as_str(),
         ));
+    }
+    for g in db.graphs.values() {
+        all.push(("GRAPH", g.name(), g.id.as_str()))
     }
     for v in db.sql_views.values() {
         all.push(("SQL_VIEW", v.name.as_str(), v.id.as_str()))
@@ -284,6 +289,9 @@ fn signature(db: &Database, k: &str, n: &str, id: &str) -> Result<J> {
 }
 
 fn table<'a>(db: &'a Database, name: &str) -> Result<&'a crate::table::Table> {
+    if name == crate::graph::REGISTRY {
+        return Err(Error::missing(name));
+    }
     if let Some(archive) = crate::archive::mounted(db)
         && archive.catalog.schema.name == name
     {
@@ -434,7 +442,22 @@ impl Server {
             let mut size = 0;
             let mut values = Vec::with_capacity(entries.len());
             for (k, n, _) in entries {
-                let item = describe(db, k, n, state.dual.is_some())?;
+                let item = if k == "GRAPH" && p.allows(dbname, Scope::Read) {
+                    let d = db.clone();
+                    let graph = n.to_owned();
+                    let mut out = crate::graph::worker::run(
+                        state.setting(0, "QUERY_TIMEOUT_MS", 30_000),
+                        move || {
+                            let registry = crate::graph::edits::Registry::load(&d)?;
+                            crate::graph::resolve::graph_info(&d, d.graph(&graph)?, Some(&registry))
+                        },
+                    )
+                    .await?;
+                    out["kind"] = json!("GRAPH");
+                    out
+                } else {
+                    describe(db, k, n, state.dual.is_some())?
+                };
                 size += encoded_len(&item) + 1;
                 if size > super::MAX_RESULT - 4096 {
                     return Err(Error::limit("description too large, request fewer IDs"));

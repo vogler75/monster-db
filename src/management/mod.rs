@@ -6,6 +6,7 @@ mod dual;
 mod exports;
 pub(crate) mod files;
 mod gql;
+pub(crate) mod graphs;
 pub(crate) mod jobs;
 pub(crate) mod metrics;
 pub(crate) mod pagination;
@@ -91,7 +92,11 @@ fn issue(e: &Error) -> J {
 fn receipt(key: &str, outcome: Result<engine::Applied>) -> J {
     match outcome {
         Ok(a) => {
-            json!({"state":"APPLIED","requestId":key,"resourceId":a.resource,"revision":a.revision.map(|v|v.to_string()),"commitIndex":a.index.to_string(),"issues":[]})
+            let mut j = json!({"state":"APPLIED","requestId":key,"resourceId":a.resource,"revision":a.revision.map(|v|v.to_string()),"commitIndex":a.index.to_string(),"issues":[]});
+            if let Some(report) = a.graph.and_then(|s| serde_json::from_str::<J>(&s).ok()) {
+                graphs::merge(&mut j, report);
+            }
+            j
         }
         Err(e) => {
             json!({"state":if e.code=="57P03"{"PENDING"}else{"REJECTED"},"requestId":key,"issues":[issue(&e)]})
@@ -150,6 +155,34 @@ async fn change(app: &App, id: &Identity, op: &str, input: &J) -> Result<J> {
 }
 pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     match op {
+        "graphs"
+        | "graph"
+        | "graphNodes"
+        | "graphNeighborhood"
+        | "graphLinks"
+        | "graphSources"
+        | "previewSignalBinding"
+        | "signalMemberships"
+        | "resolveGraphMeasurements" => {
+            let a = if args["input"].is_object() {
+                &args["input"]
+            } else {
+                args
+            };
+            return graphs::read(app, id, op, a, app.jobs.secret).await;
+        }
+        "createGraph" | "dropGraph" | "previewGraphEdits" | "applyGraphEdits" => {
+            let scoped = graphs::scoped(id, str_field(&args["input"], "databaseId")?)?;
+            return graphs::change(
+                app,
+                &scoped,
+                op,
+                &args["input"],
+                op == "previewGraphEdits",
+                None,
+            )
+            .await;
+        }
         "activeActive"
         | "activeActiveChanged"
         | "activeActiveIncidents"
@@ -238,7 +271,12 @@ pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Res
         // Request IDs are scoped to the caller.
         "operation" if id.can_write() => {
             let req = str_field(args, "requestId")?;
-            let token = Token::new(&id.id, req, &[])?;
+            let actor = if let Some(database) = args["graphDatabaseId"].as_str() {
+                graphs::scoped(id, database)?.id
+            } else {
+                id.id.clone()
+            };
+            let token = Token::new(&actor, req, &[])?;
             let Some(stored) = s
                 .receipts
                 .get(&token.key)

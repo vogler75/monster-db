@@ -1,0 +1,7 @@
+{
+  "selectors": [
+    {"graphId":"home","nodeId":"living","direction":"OUT","edgeKinds":["CONTAINS"],"maxDepth":8},
+    {"graphId":"functions","nodeId":"temp","direction":"OUT","edgeKinds":["GROUPS"],"maxDepth":8}
+  ],
+  "combine":"ALL"
+}

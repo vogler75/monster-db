@@ -11,6 +11,7 @@ pub mod engine;
 pub mod error;
 #[cfg(feature = "test-controls")]
 pub mod faults;
+pub mod graph;
 pub mod influx;
 pub mod ingest;
 pub mod management;

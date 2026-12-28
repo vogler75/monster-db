@@ -22,6 +22,8 @@ export function svg(tag, attrs, ...items) {
   return node
 }
 const shapes = {
+  graph:
+    "M5 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6M19 11a3 3 0 1 0 0-6 3 3 0 1 0 0 6M9 22a3 3 0 1 0 0-6 3 3 0 1 0 0 6M8 6l8 1.5M6 8l2.2 8M11 17l6-6",
   grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   db: "M4 6a8 3 0 1 1 16 0 8 3 0 1 1-16 0m0 0v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0",
   server: "M3 4h18v6H3z M3 14h18v6H3z M7 7h1m-1 10h1",
@@ -374,7 +376,13 @@ export async function change(name, body, { reload = true } = {}) {
   for (let i = 0; i < 3 && receipt?.state !== "APPLIED" && receipt?.state !== "REJECTED"; i++) {
     await pause(500 * (i + 1))
     try {
-      receipt = (await api("CheckOperation", { requestId: key })).operation
+      const isGraph = ["ApplyGraph", "NewMappedGraph", "DropGraph"].includes(name)
+      receipt = (
+        await api(isGraph ? "CheckGraphOperation" : "CheckOperation", {
+          requestId: key,
+          graphDatabaseId: isGraph ? body.databaseId : undefined,
+        })
+      ).operation
     } catch {
       break
     }

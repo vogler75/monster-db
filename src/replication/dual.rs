@@ -452,17 +452,19 @@ impl Replica {
         {
             return Err(Error::new("53300", "active-active disk reserve reached"));
         }
-        if matches!(
-            cmd.changes.first(),
-            Some(
-                Change::CreateDatabase
-                    | Change::Schema { .. }
-                    | Change::CreateInflux(_)
-                    | Change::DropInflux { .. }
-                    | Change::CreateSqlView { .. }
-                    | Change::DropSqlView { .. }
-            )
-        ) && !h.connected
+        if (matches!(cmd.changes.first(), Some(Change::Graph(g)) if g.ddl())
+            || matches!(
+                cmd.changes.first(),
+                Some(
+                    Change::CreateDatabase
+                        | Change::Schema { .. }
+                        | Change::CreateInflux(_)
+                        | Change::DropInflux { .. }
+                        | Change::CreateSqlView { .. }
+                        | Change::DropSqlView { .. }
+                )
+            ))
+            && !h.connected
         {
             return Err(Error::unavailable(
                 "active-active schema creation requires both writers",

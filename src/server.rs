@@ -362,7 +362,9 @@ async fn test_control(
         return Err(Error::forbidden());
     }
     match action.as_str() {
-        "scan-start" | "scan-full" => crate::scan_stats::start(action == "scan-full"),
+        "scan-start" | "scan-full" | "scan-samples" => {
+            crate::scan_stats::start(action == "scan-full", action == "scan-samples")
+        }
         "scan-finish" => return Ok(Json(crate::scan_stats::finish())),
         "footprint" | "usage" => {
             let s = n.store.state.load_full();

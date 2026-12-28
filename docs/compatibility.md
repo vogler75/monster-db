@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Test plan](testing.md) · [SQL and JSON](json-sql.md) · [Operations](operations.md)
 
-MonsterDB 0.2 implements the profiles below. All examples use the `lab` database. On the [standalone configuration](../README.md#start-a-local-database), PostgreSQL uses port 8087, Influx and Prometheus use port 8086, and management uses port 8089. The [cluster launcher](../tests/cluster/README.md) uses different ports.
+MonsterDB implements the profiles below. All examples use the `lab` database. On the [standalone configuration](../README.md#start-a-local-database), PostgreSQL uses port 8087, Influx and Prometheus use port 8086, and management uses port 8089. The [cluster launcher](../tests/cluster/README.md) uses different ports.
 
 ## Client evidence
 
@@ -33,6 +33,7 @@ Use a normal driver, set the database and username explicitly, and configure ver
 |---|---|
 | Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME` and `TAGS`. `CREATE DATABASE` and [`DROP DATABASE`](operations.md#dropping-a-database), adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table, optionally [joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table). DDL requires autocommit. |
 | Views | `CREATE [OR REPLACE] VIEW` and `DROP VIEW [IF EXISTS]` for [read-only queries with a name](#views). |
+| Property graphs | [SQL/PGQ subset](graphs.md#sql-and-time) with `CREATE PROPERTY GRAPH`, `DROP PROPERTY GRAPH` and `GRAPH_TABLE` in SQL. Use bounded walks, mapped tables and typed signal relations. The [examples](../tests/graph/fixtures/) run with PostgreSQL clients. |
 | Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505`. |
 | Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets with `date_bin` or [`time_bucket`](#time-buckets). External file and network table functions are disabled. |
 | Text patterns | `LIKE`, `~` and `SUBSTRING(text FROM 'pattern')`. The latter returns the first group of the regular expression, or the whole match without a group. Patterns use the [Rust syntax](https://docs.rs/regex/latest/regex/#syntax), which has no back references. |
@@ -62,7 +63,7 @@ FROM events JOIN tags ON events.tag = tags.name;
 - **Sources.** A view can read tables, measurements joined with a lookup table and other views of its database. System catalogs and parameters are rejected. A view cannot read itself, directly or through other views.
 - **Names.** Views share one namespace with tables and measurements. A list such as `CREATE VIEW v (a, b) AS ...` renames the first columns. Column names must be unique.
 - **Fixed columns.** `SELECT *` keeps the columns that existed at creation. Replace the view to include later ones. A replacement can add columns at the end. To remove, rename or retype a column, drop the view first.
-- **Dependencies.** A table, measurement or view cannot be dropped while a view or [Influx database](architecture.md#influx-database-names) reads it. `CASCADE` is not supported.
+- **Dependencies.** A table, measurement or view cannot be dropped while a view, [graph projection or signal binding](graphs.md#what-gets-bound), or [Influx database](architecture.md#influx-database-names) depends on it. `CASCADE` is not supported.
 - **Roles.** Creating, replacing and dropping a view needs the same role as for tables. Every reader of the database can query it. In active/active mode these changes need the catalog owner and a connection to the other writer.
 - **Clients.** Views appear in `information_schema` and `pg_catalog` with their definition. The definition is stored as parsed text, so formatting and comments are lost. The database tree of the web console does not list them.
 - **Speed.** Filters reach each source of a view if they compare plain source columns. Always limit the time range of a union over many tables, because every query plans all of its branches. `ORDER BY time DESC LIMIT n` reads only the [newest rows](#newest-and-oldest-rows), also through a view. New tables are not added to a union automatically.

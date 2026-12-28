@@ -68,6 +68,19 @@ impl SqlView {
 impl Database {
     /// The columns of anything SQL can read by this name.
     fn relation_columns(&self, name: &str) -> Result<Vec<String>> {
+        if let Some(graph) = name.strip_prefix("__mdb_graph:") {
+            self.graph(graph)?;
+            return Ok(vec![]);
+        }
+        if name
+            .strip_prefix("__mdb_relation:")
+            .is_some_and(crate::graph::sql::system)
+        {
+            return Ok(vec![]);
+        }
+        if name == crate::graph::REGISTRY {
+            return Err(Error::forbidden());
+        }
         let names = |columns: &[Column]| columns.iter().map(|c| c.name.clone()).collect();
         if let Some(v) = self.sql_views.get(name) {
             return Ok(names(&v.columns));
@@ -170,10 +183,15 @@ impl Database {
 /// Names that a statement reads from the user catalog. Names of common table
 /// expressions are already resolved. `None` stands for another schema.
 fn references(statement: &Statement) -> Result<BTreeSet<Option<String>>> {
+    let dependencies = crate::graph::sql::dependencies(statement)?;
     let statement = DFStatement::Statement(Box::new(statement.clone()));
     let (tables, _) = resolve_table_references(&statement, true).map_err(df_error)?;
     Ok(tables
         .into_iter()
+        .filter(|t| {
+            t.table() != crate::graph::pattern::MARKER
+                && !(t.schema() == Some("monsterdb") && crate::graph::sql::system(t.table()))
+        })
         .map(|t| match t {
             TableReference::Bare { table } => Some(table.to_string()),
             TableReference::Partial { schema, table } if &*schema == "public" => {
@@ -181,6 +199,7 @@ fn references(statement: &Statement) -> Result<BTreeSet<Option<String>>> {
             }
             _ => None,
         })
+        .chain(dependencies.into_iter().map(Some))
         .collect())
 }
 fn check_size(plan: &LogicalPlan) -> Result<()> {
@@ -227,11 +246,13 @@ fn restrict(
 struct Planner<'a> {
     db: &'a Database,
     done: BTreeMap<String, Arc<dyn TableProvider>>,
+    describe: bool,
 }
 impl<'a> Planner<'a> {
-    fn new(db: &'a Database) -> Self {
+    fn new(db: &'a Database, describe: bool) -> Self {
         Self {
             db,
+            describe,
             done: BTreeMap::new(),
         }
     }
@@ -272,11 +293,26 @@ impl<'a> Planner<'a> {
         }
         let ctx = query::empty_context()?;
         for r in relations {
+            if r.name.starts_with("__mdb_graph:") || r.name.starts_with("__mdb_relation:") {
+                continue;
+            }
             let provider = restrict(r, self.relation(&r.name, depth).await?)?;
             ctx.register_table(TableReference::bare(r.name.clone()), provider)
                 .map_err(df_error)?;
         }
-        query::plan_text(&ctx, sql).await
+        let parsed = syntax::one(sql)?;
+        let Some(mut statement @ Statement::Query(_)) = parsed.statement().cloned() else {
+            return Err(Error::syntax("expected SELECT"));
+        };
+        Box::pin(crate::graph::sql::register(
+            &ctx,
+            self.db,
+            &mut statement,
+            self.describe,
+            None,
+        ))
+        .await?;
+        Ok((query::plan(&ctx, statement.clone()).await?, statement))
     }
 }
 
@@ -285,11 +321,12 @@ pub(super) async fn register(
     ctx: &SessionContext,
     db: &Database,
     statement: &Statement,
+    describe: bool,
 ) -> Result<()> {
     if db.sql_views.is_empty() {
         return Ok(());
     }
-    let mut planner = Planner::new(db);
+    let mut planner = Planner::new(db, describe);
     for name in references(statement)?.into_iter().flatten() {
         if let Some(v) = db.sql_views.get(&name) {
             let provider = planner.view(v, 1).await?;
@@ -328,7 +365,9 @@ pub async fn define(db: &Database, input: &syntax::NewView) -> Result<SqlView> {
             name,
         });
     }
-    let (plan, statement) = Planner::new(db).body(&input.sql, &relations, 1).await?;
+    let (plan, statement) = Planner::new(db, true)
+        .body(&input.sql, &relations, 1)
+        .await?;
     let kinds = query::kinds(&plan, &query::hints(&statement, db));
     let fields = plan.schema().fields();
     if input.columns.len() > fields.len() {
@@ -431,7 +470,7 @@ mod tests {
             let db = state.database("lab").unwrap();
             let ctx = query::empty_context().unwrap();
             let parsed = syntax::one(sql).unwrap();
-            register(&ctx, db, parsed.statement().unwrap())
+            register(&ctx, db, parsed.statement().unwrap(), false)
                 .await
                 .unwrap();
             let (plan, _) = query::plan_text(&ctx, sql).await.unwrap();

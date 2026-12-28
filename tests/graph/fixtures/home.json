@@ -1,0 +1,23 @@
+{
+  "database":"lab", "requestId":"home-create-01",
+  "graph":"home", "createIfMissing":true, "expectedRevision":"ABSENT",
+  "mode":"TREE", "root":"house", "effectiveAt":"2026-01-01T00:00:00Z",
+  "nodes":[
+    {"id":"house","name":"House"},
+    {"id":"living","name":"Living Room","kind":"ROOM"},
+    {"id":"kitchen","name":"Kitchen","kind":"ROOM"},
+    {"id":"bedroom","name":"Bedroom","kind":"ROOM"}
+  ],
+  "edges":[
+    {"from":"house","to":"living"},
+    {"from":"house","to":"kitchen"},
+    {"from":"house","to":"bedroom"}
+  ],
+  "measurements":[
+    {"id":"lt","parent":"living","signalId":"t1"},
+    {"id":"lh","parent":"living","signalId":"h1"},
+    {"id":"lp","parent":"living","signalId":"p3"},
+    {"id":"kt","parent":"kitchen","signalId":"t2"},
+    {"id":"bt","parent":"bedroom","signalId":"t4"}
+  ]
+}

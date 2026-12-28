@@ -120,7 +120,7 @@ pub(super) fn find_table<'a>(
             d.tables
                 .values()
                 .chain(crate::archive::mounted(d).map(|a| &a.catalog))
-                .find(|t| t.schema.id == raw)
+                .find(|t| t.schema.id == raw && !crate::graph::internal(&t.schema))
                 .map(|t| (d, t))
         })
         .ok_or_else(|| Error::missing(raw))
@@ -198,7 +198,11 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
             let d = database(s, id, str_field(args, "databaseId")?)?;
             let scope = format!("{op}/{}/{}", d.id(), d.revision);
             let len = if op == "tables" {
-                d.tables.len() + usize::from(crate::archive::mounted(d).is_some())
+                d.tables
+                    .values()
+                    .filter(|t| !crate::graph::internal(&t.schema))
+                    .count()
+                    + usize::from(crate::archive::mounted(d).is_some())
             } else {
                 d.views.len()
             };
@@ -206,6 +210,7 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
             let list = if op == "tables" {
                 d.tables
                     .values()
+                    .filter(|t| !crate::graph::internal(&t.schema))
                     .chain(crate::archive::mounted(d).map(|a| &a.catalog))
                     .skip(r.start)
                     .take(r.len())

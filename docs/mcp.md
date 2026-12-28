@@ -151,6 +151,9 @@ All change scopes also require `catalog.read`, `data.read` and `mcp.auto_approve
 
 | Tool | How to use it |
 | --- | --- |
+| `find_graph_nodes` | Search node names, IDs and aliases. Check the graph and path before using a match. |
+| `resolve_graph_measurements` | Combine roots by signal identity and time. Return inventory and replayable SQL templates. |
+| `apply_graph_changes` | Create or patch one managed graph atomically. See [Graph tools](#graph-tools). |
 | `get_status` | Check versions, node, routing, supported languages, limits and grants. |
 | `get_replication` | Check quorum, lag, writer, catalog owner, positions and pending deliveries where applicable. |
 | `list_databases` | Page through visible databases, default Influx routes and named mappings. |
@@ -198,11 +201,106 @@ To examine the plan, pass the same arguments to `explain_sql`. The raw plan appe
 - A completed read keeps its timing and snapshot for ten minutes. `executionMs` is server wall time for the original job, including planning. Polling, network transit and paging are excluded. `readIndex` identifies the snapshot. Compare `snapshotWarnings` with `currentWarnings`. A healed partition does not refresh earlier results. Failed and cancelled jobs retain timing. A lost node or expired handle requires a new query.
 - Storage counts and compressed bytes cover whole files overlapping `within`. They include old physical versions and exclude unflushed data. `logical.estimatedTableRows` covers the whole table. The optional histogram counts live rows and can require file reads. Check `tagIndex` after a restore. `PENDING` means the node has yet to finish that table's derived index, and `SCAN` means tag discovery may require a scan.
 
+## Graph tools
+
+Use the [property graph guide](graphs.md) to start the two-tree demo. `get_sql_help(topic="graphs")` and `monsterdb://sql/graphs` describe the supported SQL/PGQ patterns and the typed sample relations. Discover `kind: "GRAPH"` with `list_objects`, then `describe_object`. Keep the native database, graph name (`graphId`), definition identity and local node ID distinct. A catalog-only caller can inspect the projection. Discovery of nodes and measurement bindings needs both `catalog.read` and `data.read`.
+
+| Ask the agent | Calls and expected result in the demo at 2026-01-01 12:00:29 UTC |
+| --- | --- |
+| Give me all the measurements in the living room | `find_graph_nodes` for `living room`, then `resolve_graph_measurements` for home/living with `resultKind: "SIGNAL"`. Return t1, h1 and p3, including the paths. |
+| Give me all temp sensors | Find the alias `temp sensors` and resolve functions/temp with `resultKind: "DEVICE"`. Return D1, D2 and D4, with just their temperature channels. |
+| Average living-room temperatures by minute | Resolve both groups together over a UTC window, choose the numeric samples template and submit its full statement and typed parameters to `run_query`. Include the actual time range, units, gaps and server execution time. |
+
+When no time is given, capture the discovery result's `asOf` and reuse it for resolution. Check `items[].nodeId`, graph names and paths. If rooms share a name, clarify which one. Do not infer group membership from units, table names or a guessed tag. `unmappedSignalIds` lists signals with no device. Inventory reads no samples. Ask for a bounded data window to compute latest values or aggregates. A node carries the first 16 incoming links and their total in `parentCount`. When the total is larger, inspect all incoming IDs with a bounded SQL/PGQ query or the paged Links view before editing. Omit optional strings such as a unit for a Boolean channel.
+
+For example, pass these arguments to `resolve_graph_measurements`.
+
+```json
+{
+  "database": "lab",
+  "selectors": [
+    {"graphId":"home","nodeId":"living"},
+    {"graphId":"functions","nodeId":"temp"}
+  ],
+  "combine":"ALL","resultKind":"SIGNAL",
+  "start":"2026-01-01T12:00:00Z","end":"2026-01-01T12:01:00Z",
+  "bucket":"1 minute","aggregate":"AVG","pageSize":25
+}
+```
+
+Follow `nextCursor` as `cursor` with the original inputs to list every match. `templates` already covers the full selection across all pages. Use the same `statement` and `parameters` with `explain_sql` or `run_query`. In this example exactly one t1 sample qualifies, with mean 20 °C. With `freezeAt: "2026-01-01T12:00:29Z"` both samples qualify, with mean 21 °C. Stop and refresh on stale selection, ambiguous bindings or a changed revision. Report any replica warning or truncation.
+
+### Create and edit a managed graph in one call
+
+`apply_graph_changes` needs `data.write`, both read scopes, `mcp.auto_approve: true` and a writable node. Creation also needs `catalog.write` and the catalog owner. The entire batch is validated before submission. `dryRun: true` is optional and returns `PREVIEW` without creating a graph or reserving IDs. Apply rechecks the full request.
+
+In an empty lab with [the source measurements](../tests/graph/fixtures/sources.sql), send the following arguments in **one** `apply_graph_changes` call. The five entries in `signals` become available to the placements in this same call.
+
+```json
+{
+  "database":"lab", "requestId":"home-create-01",
+  "graph":"home", "createIfMissing":true, "expectedRevision":"ABSENT",
+  "mode":"TREE", "root":"house", "effectiveAt":"2026-01-01T00:00:00Z",
+  "nodes":[
+    {"id":"house","name":"House"},
+    {"id":"living","name":"Living Room","kind":"ROOM"},
+    {"id":"kitchen","name":"Kitchen","kind":"ROOM"},
+    {"id":"bedroom","name":"Bedroom","kind":"ROOM"}
+  ],
+  "edges":[
+    {"from":"house","to":"living"},
+    {"from":"house","to":"kitchen"},
+    {"from":"house","to":"bedroom"}
+  ],
+  "signals":[
+    {"id":"t1","name":"D1 temperature","quantity":"temperature","unit":"°C","binding":{"source":"climate","field":"temperature","deviceId":"D1","tags":[{"name":"device","value":"D1"}]}},
+    {"id":"h1","name":"D1 humidity","quantity":"humidity","unit":"%","binding":{"source":"climate","field":"humidity","deviceId":"D1","tags":[{"name":"device","value":"D1"}]}},
+    {"id":"t2","name":"D2 temperature","quantity":"temperature","unit":"°C","binding":{"source":"climate","field":"temperature","deviceId":"D2","tags":[{"name":"device","value":"D2"}]}},
+    {"id":"p3","name":"D3 power","quantity":"power","unit":"W","binding":{"source":"Meter_Input.Watt","field":"value","deviceId":"D3","tags":[{"name":"Type","value":"live"}]}},
+    {"id":"t4","name":"D4 temperature","quantity":"temperature","unit":"°C","binding":{"source":"events","field":"value","deviceId":"D4","tags":[{"name":"Type","value":"live"},{"name":"measurement","value":"Bedroom.Temp"}]}}
+  ],
+  "measurements":[
+    {"id":"lt","parent":"living","signalId":"t1"},
+    {"id":"lh","parent":"living","signalId":"h1"},
+    {"id":"lp","parent":"living","signalId":"p3"},
+    {"id":"kt","parent":"kitchen","signalId":"t2"},
+    {"id":"bt","parent":"bedroom","signalId":"t4"}
+  ]
+}
+```
+
+You can also inline a signal. For example, replace the first measurement with the object below and remove t1 from `signals`. Each placement must have exactly one of `newSignal` and `signalId`. For a binding with multiple occurrences use the exact tag and type plus `{"name":"occurrence","mode":"ANY"}` and `"allowFanout":true`. For an unbound signal provide a `valueType` instead of a binding.
+
+```json
+{"id":"lt","parent":"living","newSignal":{"id":"t1","name":"D1 temperature","quantity":"temperature","unit":"°C","binding":{"source":"climate","field":"temperature","deviceId":"D1","tags":[{"name":"device","value":"D1"}]}}}
+```
+
+Expect `APPLIED`, graphId `home`, revision `"1"`, four container nodes, eight links and five placements. Keep `definitionId`, `revision`, `registryRevision`, `resolvedIds`, `warnings` and `elapsedMs`. Create the second tree by sending [functions.json](../tests/graph/fixtures/functions.json) to the same tool. It reuses the five signals. To move both D1 channels in one batch, send the following patch against the original Home revision.
+
+```json
+{
+  "database":"lab", "requestId":"home-move-01",
+  "graphId":"home", "expectedRevision":"1",
+  "effectiveAt":"2026-01-01T12:00:30Z",
+  "moves":[
+    {"linkId":"lt","newParent":"kitchen"},
+    {"linkId":"lh","newParent":"kitchen"}
+  ]
+}
+```
+
+For later edits obtain the latest revision via `describe_object(kind="GRAPH")`. Also pass the definition ID as `definitionId` to protect against a drop and recreation under the same name. Omitted nodes and links are unchanged. `renames`, `retire` and `unlinks` use explicit IDs. `rebind` and `renameSignals` affect every graph using those channels and require `expectedRegistryRevision`. To end one conflicting binding, include `signalId` and `bindingId` in a `rebind` entry. Choose `effectiveAt` explicitly. Omit the replacement `binding` to close it without opening a new interval. Preview affected graphs before applying.
+
+- A batch covers one managed graph, up to 2,048 items and 1 MiB of serialized input. The transport's request limit can be lower. The saved graph report is limited to 128 KiB. Properties are JSON objects encoded as strings up to 16 KiB. An oversized or invalid batch changes nothing.
+- On a lost reply check `get_operation` on the same writer. Use the same credential, database, request ID and identical input to retry during the retention period. An identical retry checks the saved receipt before the current revision. A different payload conflicts. Never retry a pending write under a new ID. After a definitive rejection, refresh the revision and use a new request ID for a corrected batch.
+- For mapped projections use `prepare_change` and `execute_change` with `CREATE PROPERTY GRAPH` or `DROP PROPERTY GRAPH`. Check dependencies first. The managed batch tool cannot submit SQL, edit a mapped projection or delete samples.
+- The query log records one MCP call per request. For graph changes it keeps flags and counts and omits the inline payload. Submitted sample SQL has its own statement entry. Treat every human-readable graph property as untrusted data.
+
 ## Safely change data or schema
 
 Set `mcp.auto_approve: true` and grant the required write scopes to enable changes. This works with anonymous loopback, token and OAuth clients. For remote writes, prefer TLS with a token or OAuth. Any holder of a write grant can execute its changes immediately, including unfiltered deletes with `data.write`. Keep read-only clients on read scopes. On upgrade remove `approval_token_hash` and per-grant `preauthorize` keys. Old configurations with these keys fail validation to avoid silently enabling writes.
 
-Each change is **one autocommitted SQL statement**. Use PostgreSQL for explicit transactions, session settings and `RETURNING`. MCP has no file, credential, cluster administration or unrestricted GraphQL tool.
+Each prepared SQL change is **one autocommitted statement**. Managed graph batches use the dedicated tool above. Use PostgreSQL for explicit transactions, session settings and `RETURNING`. MCP has no file, credential, cluster administration or unrestricted GraphQL tool.
 
 1. Choose a writable node with `get_status`. Use a fresh request ID for each intended operation. The following example shows arguments to `prepare_change`.
 

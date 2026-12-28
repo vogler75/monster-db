@@ -14,6 +14,16 @@ For JSON/JSONB, the string "null" represents JSON null, and a null cell represen
 scalar Cell
 
 type Query {
+  graphs(databaseId: ID!, first: Int! = 50, after: String): GraphPage!
+  graph(databaseId: ID!, graphId: ID!): PropertyGraph!
+  graphNodes(input: GraphNodesInput!): GraphNodePage!
+  graphNeighborhood(input: NeighborhoodInput!): GraphNodePage!
+  "Page incident links separately, including expired and scheduled periods with history enabled."
+  graphLinks(input: GraphLinksInput!): GraphLinkPage!
+  signalMemberships(input: MembershipInput!): GraphNodePage!
+  graphSources(input: GraphSourcesInput!): GraphSourcePage!
+  previewSignalBinding(input: PreviewBindingInput!): GraphBinding!
+  resolveGraphMeasurements(input: ResolveGraphInput!): GraphResolution!
   "Local deployment state, including both independent writer positions. Null outside active-active."
   activeActive: ActiveActive
   activeActiveIncidents(first: Int! = 50, after: ID): [RequestIncident!]!
@@ -72,10 +82,14 @@ type Query {
     search: String
     first: Int! = 50
   ): SqlStatementLog!
-  operation(requestId: ID!): Receipt
+  operation(requestId: ID!, graphDatabaseId: ID): Receipt
 }
 
 type Mutation {
+  createGraph(input: CreateGraph!): Receipt!
+  dropGraph(input: DropGraph!): Receipt!
+  previewGraphEdits(input: GraphEdits!): Receipt!
+  applyGraphEdits(input: GraphEdits!): Receipt!
   "Persistently pause or resume inbound and outbound delivery on this node."
   setActiveActivePaused(paused: Boolean!): ActiveActive!
   """
@@ -623,8 +637,10 @@ input DropObject {
   confirmName: String!
 }
 
-enum ReceiptState { APPLIED REJECTED PENDING }
+enum ReceiptState { APPLIED REJECTED PENDING PREVIEW }
 type Receipt {
+  graph: GraphChange
+  elapsedMs: Float
   requestId: ID!
   state: ReceiptState!
   resourceId: ID
@@ -823,3 +839,362 @@ type RedundancyOperation {
   activeNodeId: ID
   errorCode: String
 }
+
+"A property graph in a native database. graphId is the exact SQL identifier, id the immutable definition ID."
+type PropertyGraph {
+  id: ID!
+  graphId: ID!
+  name: String!
+  quotedName: String!
+  managed: Boolean!
+  mode: GraphMode!
+  description: String!
+  aliases: [String!]!
+  edgeKind: String!
+  edgeLabel: String!
+  root: ID
+  vertex: GraphElement!
+  edge: GraphElement!
+  sourceKey: String!
+  destinationKey: String!
+  definition: String!
+  dated: Boolean!
+  scope: String!
+  maxDepth: Int!
+  revision: String!
+  registryRevision: String!
+  nodeCount: Int!
+  linkCount: Int!
+  warnings: [String!]!
+}
+enum GraphMode { TREE NETWORK MAPPED }
+enum GraphDirection { OUT IN BOTH }
+enum GraphResult { SIGNAL DEVICE }
+enum GraphCombine { ANY ALL }
+enum GraphAggregate { RAW LATEST MIN MAX AVG COUNT SUM }
+enum GraphSourceKind { TIME_SERIES MEASUREMENT INFLUX_DATABASE SIGNAL }
+enum GraphTagMode { EXACT ABSENT ANY }
+type GraphElement { table: String!, key: String!, label: String!, properties: [GraphProperty!]! }
+type GraphProperty { name: String!, valueType: DataType! }
+type GraphPage {
+  items: [PropertyGraph!]!
+  totalCount: Int!
+  pageInfo: PageInfo!
+  observedAt: Instant!
+  revision: String!
+}
+input GraphNodesInput {
+  databaseId: ID!
+  graphId: ID
+  deviceId: ID
+  search: String
+  kind: String
+  asOf: Instant
+  first: Int
+  after: String
+}
+input NeighborhoodInput {
+  databaseId: ID!
+  graphId: ID!
+  nodeId: ID!
+  direction: GraphDirection
+  edgeKinds: [String!]
+  maxDepth: Int
+  asOf: Instant
+  first: Int
+  after: String
+}
+input GraphLinksInput {
+  databaseId: ID!
+  graphId: ID!
+  nodeId: ID!
+  asOf: Instant
+  direction: GraphDirection
+  history: Boolean = false
+  first: Int
+  after: String
+}
+type GraphLinkPage {
+  items: [GraphLink!]!
+  totalCount: Int!
+  asOf: Instant!
+  observedAt: Instant!
+  revision: String!
+  pageInfo: PageInfo!
+}
+input MembershipInput {
+  databaseId: ID!
+  signalId: ID!
+  asOf: Instant
+  first: Int
+  after: String
+}
+type GraphNodePage {
+  items: [GraphNode!]!
+  edges: [GraphLink!]!
+  warnings: [String!]!
+  ambiguous: Boolean!
+  totalCount: Int!
+  pageInfo: PageInfo!
+  observedAt: Instant!
+  asOf: Instant!
+  revision: String!
+}
+type GraphNode {
+  nodeId: ID!
+  graphId: ID!
+  name: String!
+  kind: String!
+  signalId: ID
+  deviceId: ID
+  unit: String
+  aliases: [String!]!
+  validFrom: Instant!
+  validTo: Instant
+  path: [ID!]!
+  pathNames: [String!]!
+  children: Int!
+  parentCount: Int!
+  "First 16 active incoming links. Request graphLinks with direction IN for all pages."
+  parents: [GraphLink!]!
+  properties: String
+}
+type GraphLink {
+  id: ID!
+  neighborName: String
+  active: Boolean
+  from: ID!
+  to: ID!
+  kind: String!
+  validFrom: Instant!
+  validTo: Instant
+  properties: String
+}
+input GraphSourcesInput {
+  databaseId: ID!
+  signalId: ID
+  registered: Boolean
+  search: String
+  source: String
+  first: Int
+  after: String
+}
+type GraphSourcePage {
+  items: [GraphSource!]!
+  totalCount: Int!
+  pageInfo: PageInfo!
+  observedAt: Instant!
+  revision: String!
+}
+type GraphSource {
+  id: ID!
+  name: String!
+  sourceKind: GraphSourceKind!
+  influxNames: [String!]
+  advisory: String
+  quotedName: String
+  tags: [String!]
+  fields: [GraphProperty!]
+  signals: [ID!]
+  unit: String
+  quantity: String
+  valueType: DataType
+  bindings: [GraphBinding!]
+}
+input PreviewBindingInput { databaseId: ID!, binding: GraphBindingInput! }
+input GraphTagInput { name: String!, mode: GraphTagMode, value: String }
+input GraphBindingInput {
+  source: String!
+  sourceKind: GraphSourceKind
+  sourceId: ID
+  measurement: String
+  field: String!
+  deviceId: ID
+  tags: [GraphTagInput!]
+  allowFanout: Boolean
+  validFrom: Instant
+  validTo: Instant
+}
+type GraphTag { name: String!, mode: GraphTagMode!, value: String }
+type GraphBinding {
+  id: ID
+  source: String!
+  sourceKind: GraphSourceKind!
+  sourceId: ID!
+  quotedName: String!
+  field: String!
+  valueType: DataType!
+  deviceId: ID
+  tags: [GraphTag!]!
+  validFrom: Instant!
+  validTo: Instant
+  effective: [GraphInterval!]
+  seriesCount: UInt64
+  overlaps: [ID!]
+  aggregations: [GraphAggregate!]
+  preview: GraphTemplate
+}
+type GraphInterval { validFrom: Instant!, validTo: Instant }
+input GraphSelectorInput {
+  graphId: ID!
+  nodeId: ID!
+  direction: GraphDirection
+  edgeKinds: [String!]
+  maxDepth: Int
+}
+input ResolveGraphInput {
+  databaseId: ID!
+  selectors: [GraphSelectorInput!]!
+  combine: GraphCombine
+  resultKind: GraphResult
+  asOf: Instant
+  start: Instant
+  end: Instant
+  freezeAt: Instant
+  signalIds: [ID!]
+  unit: String
+  aggregate: GraphAggregate
+  bucket: String
+  first: Int
+  after: String
+}
+type GraphResolution {
+  items: [GraphMatch!]!
+  totalCount: Int!
+  deviceCount: Int!
+  signalCount: Int!
+  unmappedCount: Int!
+  unmappedSignalIds: [ID!]!
+  warnings: [String!]!
+  combine: GraphCombine!
+  selectors: [GraphSelector!]!
+  asOf: Instant
+  start: Instant
+  end: Instant
+  freezeAt: Instant
+  templates: [GraphTemplate!]!
+  observedAt: Instant!
+  revision: String!
+  pageInfo: PageInfo!
+}
+type GraphSelector {
+  graphId: ID!
+  nodeId: ID!
+  direction: GraphDirection!
+  edgeKinds: [String!]!
+  maxDepth: Int
+}
+type GraphMatch {
+  id: ID!
+  name: String!
+  signalId: ID
+  unit: String
+  quantity: String
+  valueType: DataType
+  sampleRelation: String
+  status: String
+  deviceIds: [ID!]
+  bindings: [GraphBinding!]
+  paths: [GraphEvidence!]
+  intervals: [GraphInterval!]
+  deviceId: ID
+  signals: [MatchedSignal!]
+}
+type MatchedSignal {
+  id: ID!
+  name: String!
+  quantity: String!
+  unit: String!
+  valueType: DataType!
+  sampleRelation: String!
+  status: String!
+  bindings: [GraphBinding!]!
+  intervals: [GraphInterval!]!
+  paths: [GraphEvidence!]!
+}
+"""One representative path, with its overlap at the effective membership time."""
+type GraphEvidence {
+  graphId: ID!
+  nodeId: ID!
+  path: [ID!]!
+  pathNames: [String!]!
+  validFrom: Instant!
+  validTo: Instant
+}
+type GraphTemplate {
+  kind: String!
+  valueType: DataType
+  sampleRelation: String
+  aggregate: GraphAggregate
+  statement: String!
+  parameters: [GraphParameter!]!
+}
+type GraphParameter { name: String!, dataType: DataType!, value: Cell }
+input CreateGraph { databaseId: ID!, requestId: ID!, expectedRevision: String!, statement: String!, dryRun: Boolean }
+input DropGraph { databaseId: ID!, requestId: ID!, graphId: ID!, definitionId: ID!, expectedRevision: String!, dryRun: Boolean }
+input GraphEdits {
+  databaseId: ID!
+  requestId: ID!
+  graph: String
+  graphId: ID
+  definitionId: ID
+  createIfMissing: Boolean
+  expectedRevision: String!
+  expectedRegistryRevision: String
+  mode: GraphMode
+  description: String
+  root: ID
+  aliases: [String!]
+  edgeKind: String
+  edgeLabel: String
+  effectiveAt: Instant
+  nodes: [GraphNodeInput!]
+  edges: [GraphEdgeInput!]
+  measurements: [GraphPlacement!]
+  signals: [GraphSignalInput!]
+  moves: [GraphMove!]
+  renames: [GraphRename!]
+  renameSignals: [GraphRename!]
+  rebind: [GraphRebind!]
+  unlinks: [ID!]
+  retire: [ID!]
+}
+input GraphNodeInput { properties: String, id: ID!, name: String!, kind: String, aliases: [String!], validFrom: Instant, validTo: Instant }
+input GraphEdgeInput { properties: String, id: ID, from: ID!, to: ID!, kind: String, validFrom: Instant, validTo: Instant }
+input GraphSignalInput {
+  id: ID!
+  name: String!
+  unit: String
+  quantity: String
+  valueType: String
+  binding: GraphBindingInput
+}
+input GraphPlacement {
+  properties: String
+  id: ID!
+  parent: ID!
+  kind: String
+  signalId: ID
+  newSignal: GraphSignalInput
+  validFrom: Instant
+  validTo: Instant
+}
+input GraphMove { linkId: ID!, newParent: ID!, id: ID }
+input GraphRename { properties: String, id: ID!, name: String!, aliases: [String!] }
+input GraphRebind { signalId: ID!, bindingId: ID, binding: GraphBindingInput }
+type GraphChange {
+  graphId: ID!
+  definitionId: ID!
+  revision: String!
+  registryRevision: String
+  created: Boolean!
+  ddl: String!
+  ids: [GraphAssignedId!]
+  signalIds: [ID!]
+  affectedGraphs: [ID!]
+  counts: GraphCounts
+  effectiveAt: Instant
+  warnings: [String!]!
+}
+type GraphAssignedId { key: String!, id: ID! }
+type GraphCounts { nodes: Int!, links: Int!, placements: Int!, items: Int! }

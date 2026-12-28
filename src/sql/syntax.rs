@@ -11,7 +11,7 @@ use sqlparser::{
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
-    tokenizer::{Token, Tokenizer},
+    tokenizer::{Span, Token, TokenWithSpan, Tokenizer},
 };
 use std::ops::ControlFlow;
 
@@ -51,6 +51,8 @@ pub struct Measurement {
 }
 #[derive(Debug, Clone)]
 pub enum Sql {
+    CreateGraph(Box<crate::graph::Projection>),
+    DropGraph(String),
     Standard(Box<Statement>),
     Series(Box<ast::CreateTable>, Series),
     CreateView(Measurement),
@@ -102,12 +104,16 @@ pub fn ident(i: &Ident) -> String {
     }
 }
 pub fn name(n: &ObjectName) -> Result<String> {
-    match n.0.as_slice() {
+    let name = match n.0.as_slice() {
         [v] => v.as_ident().map(ident),
         [p, v] if p.as_ident().map(ident).as_deref() == Some("public") => v.as_ident().map(ident),
         _ => None,
     }
-    .ok_or_else(|| Error::unsupported("expected an unqualified or public table or column name"))
+    .ok_or_else(|| Error::unsupported("expected an unqualified or public table or column name"))?;
+    if name == crate::graph::REGISTRY {
+        return Err(Error::forbidden());
+    }
+    Ok(name)
 }
 pub fn column(e: &Expr) -> Option<String> {
     match e {
@@ -143,37 +149,49 @@ pub fn parse(sql: &str) -> Result<Vec<Sql>> {
     if sql.len() > 8 << 20 {
         return Err(Error::limit("statement too large"));
     }
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
-        .tokenize()
+    let raw = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize_with_location()
         .map_err(|e| Error::syntax(e.to_string()))?;
-    let tokens = tokens
+    let mut statements = vec![];
+    let mut tokens = Vec::new();
+    let mut spans = Vec::new();
+    let mut total = 0;
+    for TokenWithSpan { token, span } in raw
         .into_iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .flat_map(|t| match t {
-            Token::CustomBinaryOperator(v) if matches!(v.as_str(), "->>-" | "->-") => [
-                Some(if v == "->>-" {
+        .chain([TokenWithSpan::wrap(Token::SemiColon)])
+    {
+        match token {
+            Token::Whitespace(_) => continue,
+            Token::SemiColon => {
+                if !tokens.is_empty() {
+                    if statements.len() >= 256 {
+                        return Err(Error::limit("too many statements"));
+                    }
+                    statements.push(parse_tokens(&tokens, &spans)?);
+                    tokens.clear();
+                    spans.clear();
+                }
+                continue;
+            }
+            Token::CustomBinaryOperator(v) if matches!(v.as_str(), "->>-" | "->-") => {
+                tokens.push(if v == "->>-" {
                     Token::LongArrow
                 } else {
                     Token::Arrow
-                }),
-                Some(Token::Minus),
-            ],
-            t => [Some(t), None],
-        })
-        .flatten()
-        .collect::<Vec<_>>();
-    if tokens.len() > 200_000 {
-        return Err(Error::limit("too many SQL tokens"));
-    }
-    let mut statements = vec![];
-    for ts in tokens
-        .split(|t| t == &Token::SemiColon)
-        .filter(|s| !s.is_empty())
-    {
-        if statements.len() >= 256 {
-            return Err(Error::limit("too many statements"));
+                });
+                tokens.push(Token::Minus);
+                spans.extend([span; 2]);
+                total += 1;
+            }
+            t => {
+                tokens.push(t);
+                spans.push(span);
+            }
         }
-        statements.push(parse_tokens(ts)?);
+        total += 1;
+        if total > 200_000 {
+            return Err(Error::limit("too many SQL tokens"));
+        }
     }
     Ok(statements)
 }
@@ -209,17 +227,35 @@ fn close(t: &[Token], i: usize) -> Result<usize> {
     }
     Err(Error::syntax("unclosed parenthesis"))
 }
-fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
+fn parse_tokens(tokens: &[Token], spans: &[Span]) -> Result<Sql> {
+    if eq(tokens.get(1), "PROPERTY") && eq(tokens.get(2), "GRAPH") {
+        if eq(tokens.first(), "CREATE") {
+            return Ok(Sql::CreateGraph(Box::new(
+                crate::graph::ddl::parse(&tokens[3..]).map_err(|e| {
+                    crate::graph::pattern::error_at(e, "CREATE PROPERTY GRAPH", spans[0])
+                })?,
+            )));
+        }
+        if eq(tokens.first(), "DROP") {
+            let mut cursor = Cursor(&tokens[3..]);
+            let name = cursor.id()?;
+            cursor.end()?;
+            return Ok(Sql::DropGraph(name));
+        }
+    }
     let mut t = Cursor(tokens);
     if t.accept("CREATE") {
         if t.influx_database() {
             let name = t.id()?;
             let target = if t.accept("AS") {
-                let query = standard(t.0)?;
+                let query = standard(t.0, &spans[spans.len() - t.0.len()..])?;
                 if !matches!(query, Statement::Query(_)) {
                     return Err(Error::syntax("expected a SELECT statement"));
                 }
-                return Ok(Sql::CreateInflux(name, Influx::Query(query.to_string())));
+                return Ok(Sql::CreateInflux(
+                    name,
+                    Influx::Query(crate::graph::pattern::render(query)?),
+                ));
             } else {
                 t.require("ON")?;
                 if t.accept("DATABASE") {
@@ -291,7 +327,8 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
                 vec![]
             };
             t.end()?;
-            let Statement::CreateTable(create) = standard(&def)? else {
+            let Statement::CreateTable(create) = standard(&def, &vec![Span::empty(); def.len()])?
+            else {
                 return Err(Error::syntax("expected CREATE TABLE"));
             };
             return Ok(Sql::Series(Box::new(create), Series { time, tags }));
@@ -315,7 +352,7 @@ fn parse_tokens(tokens: &[Token]) -> Result<Sql> {
             return Ok(Sql::DropView(name));
         }
     }
-    match standard(tokens)? {
+    match standard(tokens, spans)? {
         Statement::CreateView(v) => new_view(v),
         Statement::Drop {
             object_type: ObjectType::View,
@@ -367,12 +404,12 @@ fn new_view(v: ast::CreateView) -> Result<Sql> {
     Ok(Sql::CreateSqlView(NewView {
         name: name(&v.name)?,
         columns: v.columns.iter().map(|c| ident(&c.name)).collect(),
-        sql: v.query.to_string(),
+        sql: crate::graph::pattern::render(v.query)?,
         replace: v.or_replace,
     }))
 }
-fn standard(tokens: &[Token]) -> Result<Statement> {
-    let mut tokens = tokens.to_vec();
+fn standard(tokens: &[Token], locations: &[Span]) -> Result<Statement> {
+    let (mut tokens, mut spans) = crate::graph::pattern::normalize(tokens, locations)?;
     // Work from right to left so a nested JSON_VALUE is already normalized.
     for i in (0..tokens.len()).rev() {
         if !eq(tokens.get(i), "JSON_VALUE") || tokens.get(i + 1) != Some(&Token::LParen) {
@@ -442,6 +479,7 @@ fn standard(tokens: &[Token]) -> Result<Statement> {
                 Token::make_word(if f.unwrap_or(false) { "TRUE" } else { "FALSE" }, None),
             ]
         });
+        spans.splice(j + 2..end, [spans[j]; 4]);
         tokens.splice(j + 2..end, extra);
         let suffix = match kind {
             Kind::Decimal(p, s) => format!("decimal_{p}_{s}"),
@@ -451,7 +489,13 @@ fn standard(tokens: &[Token]) -> Result<Statement> {
     }
     let mut parsed = Parser::new(&PostgreSqlDialect {})
         .with_recursion_limit(64)
-        .with_tokens(tokens)
+        .with_tokens_with_locations(
+            tokens
+                .into_iter()
+                .zip(spans)
+                .map(|(token, span)| TokenWithSpan::new(token, span))
+                .collect(),
+        )
         .parse_statements()
         .map_err(|e| Error::syntax(e.to_string()))?;
     if parsed.len() != 1 {

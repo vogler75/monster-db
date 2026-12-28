@@ -41,6 +41,7 @@ The [server package](../Cargo.toml) builds one executable. The [library](../src/
 | [postgres](../src/postgres/), [influx](../src/influx/), [prometheus](../src/prometheus.rs) | Transport, sessions, permissions, error formats and limits | Produce typed requests. Never write raw network input straight to table files. |
 | [schema](../src/schema.rs), [DDL](../src/sql/ddl.rs) | Databases, tables, stable column IDs, schemas, tag roles and metric names | Immutable version per read snapshot. DDL goes through Raft. |
 | [SQL](../src/sql/query.rs), [InfluxQL](../src/influx/fusion.rs), [PromQL](../src/prometheus/fusion.rs) | Translate reads into DataFusion plans over the [same table provider](../src/sql/provider.rs). Each protocol handles its own result format. | One immutable catalog and data snapshot per query |
+| [Graphs](../src/graph/), [management operations](../src/management/graphs.rs) | Bind SQL/PGQ patterns, validate changes and resolve time-dependent signal sets | One graph projection per definition. Discard traversal indexes after each read. |
 | [session](../src/sql/session.rs), [ingest](../src/ingest.rs), [receipts](../src/receipts.rs) | Session state, local write set, conflicts and retryable requests | One complete command per transaction or measurement batch |
 | [replication](../src/replication/) | OpenRaft, elections, transport, durable log entries and snapshots | Deliver only committed entries in index order |
 | [engine](../src/engine.rs) | Deterministic application, versions, conflict checks and publication | Shared state for the catalog, rows, tags and retry records |
@@ -217,6 +218,12 @@ CREATE MEASUREMENT plant ON readings
 - **Protection.** Neither table can be dropped before `DROP MEASUREMENT plant`. In SQL the measurement shares its namespace with tables.
 
 A query loads the lookup table first, up to 1,000,000 rows. A filter that requires a lookup value turns into the set of matching source tags, which narrows the scan of the time series. Tag lists and the newest rows with `ORDER BY time DESC LIMIT n` use the same shortcuts as the time series itself. For the newest rows of one site, the query reads [growing time windows](compatibility.md#newest-and-oldest-rows) until it finds enough of them. Filters on the tags of the time series itself make these windows smaller.
+
+### Relationships over measurement history
+
+[Property graphs](graphs.md) separate a physical device, a scalar channel and a time-dependent source binding. A graph can project existing SQL rows or use a protected registry. The registry stores one ordinary primary key per node, edge, signal, binding or revision. A managed edit publishes its catalog operation, row changes and receipt in one command. Replicas reconstruct graph indexes from their visible rows. An instrument replacement or a room change never rewrites readings.
+
+[Raw graph patterns](../src/graph/pattern.rs) preserve path multiplicity. For a [generated selection](../src/graph/templates.rs), the [optimizer](../src/graph/optimize.rs) can instead propagate time intervals by signal ID. [Typed scans](../src/graph/samples.rs) prune candidate series and recheck full tag tuples. SQL still checks exact intervals at sample time. See the [validation report](graph-validation.md) for measured plans, expansion limits and scan counts.
 
 ### Index strategy
 

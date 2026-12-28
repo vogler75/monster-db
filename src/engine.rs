@@ -32,6 +32,7 @@ pub struct Database {
     pub views: BTreeMap<String, View>,
     pub influx: BTreeMap<String, InfluxName>,
     pub sql_views: BTreeMap<String, SqlView>,
+    pub graphs: BTreeMap<String, crate::graph::Definition>,
 }
 impl Database {
     pub(crate) fn segments<'a>(
@@ -54,6 +55,7 @@ impl Database {
             views: BTreeMap::new(),
             influx: BTreeMap::new(),
             sql_views: BTreeMap::new(),
+            graphs: BTreeMap::new(),
         }
     }
     pub fn id(&self) -> String {
@@ -131,14 +133,44 @@ impl Token {
         })
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct Applied {
     pub index: u64,
     pub resource: Option<String>,
     pub revision: Option<u64>,
     pub affected: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub batch: Option<crate::active::BatchId>,
+    /// Compact JSON receipt for an atomic topology edit, replayable after recovery.
+    #[serde(default)]
+    pub graph: Option<String>,
+}
+// Checkpoints encode structs as positional MessagePack arrays. Only trailing
+// fields may be omitted. Preserve the earlier four/five-field encoding when
+// there is no graph receipt, including in hashes of graph-free backups.
+impl Serialize for Applied {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if self.graph.is_some() {
+            6
+        } else if self.batch.is_some() {
+            5
+        } else {
+            4
+        };
+        let mut out = s.serialize_struct("Applied", len)?;
+        out.serialize_field("index", &self.index)?;
+        out.serialize_field("resource", &self.resource)?;
+        out.serialize_field("revision", &self.revision)?;
+        out.serialize_field("affected", &self.affected)?;
+        if len >= 5 {
+            out.serialize_field("batch", &self.batch)?
+        }
+        if len >= 6 {
+            out.serialize_field("graph", &self.graph)?
+        }
+        out.end()
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {
@@ -215,6 +247,7 @@ pub enum Change {
         id: String,
         revision: u64,
     },
+    Graph(Box<crate::graph::Commit>),
 }
 impl Change {
     pub fn write(schema: &Schema, rows: Vec<Mutation>) -> Self {
@@ -305,6 +338,8 @@ pub struct DatabaseImage {
     pub influx: BTreeMap<String, InfluxName>,
     #[serde(default)]
     pub sql_views: BTreeMap<String, SqlView>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub graphs: BTreeMap<String, crate::graph::Definition>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
@@ -372,6 +407,7 @@ impl Image {
             d.views = db.views.clone();
             d.influx = db.influx.clone();
             d.sql_views = db.sql_views.clone();
+            d.graphs = db.graphs.clone();
             d.revision = db.revision;
             d.tables = pool.install(|| {
                 db.tables
@@ -462,6 +498,9 @@ impl State {
         result
     }
     pub(crate) fn execute(&mut self, cmd: &Command) -> Result<Applied> {
+        self.execute_merged(cmd, false)
+    }
+    pub(crate) fn execute_merged(&mut self, cmd: &Command, remote: bool) -> Result<Applied> {
         if cmd.base >= self.index {
             return Err(Error::conflict());
         }
@@ -537,6 +576,23 @@ impl State {
                 .get_mut(&cmd.db)
                 .ok_or_else(|| Error::new("3D000", "unknown database"))?;
             match c {
+                Change::Graph(g) => {
+                    if db
+                        .tables
+                        .get(crate::graph::REGISTRY)
+                        .is_some_and(|t| t.last_write > cmd.base)
+                    {
+                        return Err(Error::conflict());
+                    }
+                    g.apply(db, &mut applied, remote)?;
+                    #[cfg(feature = "test-controls")]
+                    if g.create.is_some() {
+                        crate::faults::crash(crate::faults::GRAPH_CATALOG);
+                    }
+                    if !g.ddl() {
+                        continue;
+                    }
+                }
                 Change::CreateInflux(n) => {
                     if let Target::Table(t) = &n.target {
                         check_layout(&db.table(t)?.schema)?;
@@ -545,6 +601,7 @@ impl State {
                     applied.resource = Some(n.id.clone());
                 }
                 Change::DropInflux { name, id } => {
+                    db.graph_dependency(name)?;
                     if db.influx.get(name).is_none_or(|n| n.id != *id) {
                         return Err(Error::conflict());
                     }
@@ -638,6 +695,10 @@ impl State {
                     applied.revision = Some(s.revision);
                 }
                 Change::DropTable { name, id, revision } => {
+                    if name == crate::graph::REGISTRY {
+                        return Err(Error::forbidden());
+                    }
+                    db.graph_dependency(name)?;
                     let t = db.table(name)?;
                     if t.schema.id != *id || t.schema.revision != *revision {
                         return Err(Error::conflict());
@@ -671,6 +732,7 @@ impl State {
                     applied.revision = Some(v.revision);
                 }
                 Change::DropView { name, id, revision } => {
+                    db.graph_dependency(name)?;
                     let v = db.views.get(name).ok_or_else(|| Error::missing(name))?;
                     if !v.read_only {
                         return Err(Error::unsupported(
@@ -705,6 +767,7 @@ impl State {
                     applied.revision = Some(view.revision);
                 }
                 Change::DropSqlView { name, id, revision } => {
+                    db.graph_dependency(name)?;
                     if db
                         .sql_views
                         .get(name)
@@ -722,6 +785,9 @@ impl State {
                     revision,
                     rows,
                 } => {
+                    if table == crate::graph::REGISTRY && !crate::graph::guarded(&cmd.changes) {
+                        return Err(Error::forbidden());
+                    }
                     let t = db.tables.get_mut(table).ok_or_else(Error::conflict)?;
                     if t.schema.id != *id || t.schema.revision != *revision {
                         return Err(Error::conflict());
@@ -749,6 +815,10 @@ impl State {
                             }
                         }
                         t.put(&m.key, m.row.clone(), self.index);
+                        #[cfg(feature = "test-controls")]
+                        if table == crate::graph::REGISTRY {
+                            crate::faults::crash(crate::faults::GRAPH_ROW);
+                        }
                         applied.affected += 1;
                     }
                     continue;
@@ -817,6 +887,7 @@ impl State {
                     views: db.views.clone(),
                     influx: db.influx.clone(),
                     sql_views: db.sql_views.clone(),
+                    graphs: db.graphs.clone(),
                     tables: db.tables.values().map(Table::image).collect(),
                 })
                 .collect(),
@@ -848,6 +919,9 @@ impl State {
         hash.update(rmp_serde::to_vec(&(self.index, &self.settings)).map_err(Error::internal)?);
         self.receipts.hash_into(&mut hash)?;
         for db in self.databases.values() {
+            if !db.graphs.is_empty() {
+                hash.update(rmp_serde::to_vec(&db.graphs).map_err(Error::internal)?);
+            }
             hash.update(
                 rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx, &db.sql_views))
                     .map_err(Error::internal)?,

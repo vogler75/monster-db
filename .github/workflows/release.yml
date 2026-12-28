@@ -19,6 +19,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  graph-checks:
+    uses: ./.github/workflows/graphs.yml
+
   build:
     name: Build and verify ${{ matrix.platform }}
     strategy:
@@ -96,7 +99,7 @@ jobs:
   release:
     name: Publish verified archives
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, graph-checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

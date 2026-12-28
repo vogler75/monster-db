@@ -36,6 +36,7 @@ import {
 } from "./core.js"
 import { lineChart } from "./charts.js"
 import { catalog } from "./catalog.js"
+import { graphs } from "./graphs.js"
 import { editor } from "./editor.js"
 import { statements, refreshStatements } from "./statements.js"
 import { startupProgress, describe, waitForStart } from "./startup.js"
@@ -45,6 +46,7 @@ const content = $("#content")
 const routes = {
   overview: { name: "Overview", icon: "grid", render: overview },
   databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ" },
+  graphs: { name: "Graphs", icon: "graph", render: graphs, permission: "DATA_READ" },
   query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ" },
   statements: {
     name: "Query log",

@@ -575,3 +575,7 @@ try {
 } finally {
   await browser.close()
 }
+
+// A fresh database for the complete two-tree journey, separate from the
+// existing console fixture. Also runnable alone via npm run test:graph-ui.
+await import("./graph-ui.mjs")

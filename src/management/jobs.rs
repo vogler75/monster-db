@@ -20,7 +20,7 @@ const MAX_JOBS: usize = 4096;
 
 pub struct Jobs {
     list: Mutex<BTreeMap<String, Job>>,
-    secret: [u8; 32],
+    pub(super) secret: [u8; 32],
 }
 impl Default for Jobs {
     fn default() -> Self {

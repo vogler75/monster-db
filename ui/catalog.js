@@ -142,6 +142,16 @@ function columnControl(series, initial, remove, adding) {
     },
   }
 }
+function graphLink(source) {
+  return button(
+    "Used in graphs",
+    () => {
+      location.hash = "graphs?" + new URLSearchParams({ source })
+    },
+    "graph",
+    "small"
+  )
+}
 function defineTable(db, source, reload) {
   const adding = !!source
   const name = identifier("e.g. telemetry")
@@ -528,9 +538,13 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
       ? [mapping(v.tags), v.lookup && aliases(v.lookup.tags)].filter(Boolean).join(", ")
       : mapping(v.lookup.tags),
     v.tableId === t.id ? mapping(v.fields) : "—",
-    v.readOnly &&
-      droppable() &&
-      tool("Remove measurement", () => drop(v, reload), "trash", "bare destructive"),
+    div(
+      "actions",
+      can("DATA_READ") && graphLink(v.measurement),
+      v.readOnly &&
+        droppable() &&
+        tool("Remove measurement", () => drop(v, reload), "trash", "bare destructive")
+    ),
   ])
   const actions = div(
     "actions",
@@ -547,6 +561,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
     droppable() && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
   const files = parquetFiles(t.id)
+  if (can("DATA_READ")) actions.append(graphLink(t.name))
   const sections = [
     div(
       "detail-head",
@@ -673,6 +688,14 @@ export async function catalog(root, reload) {
   const header = title(
     "Databases",
     "Browse schemas, storage and measurements.",
+    can("DATA_READ") &&
+      button(
+        "Graphs",
+        () => {
+          location.hash = "graphs"
+        },
+        "graph"
+      ),
     editable() && button("Create database", () => createDb(reload), "add"),
     newTable()
   )

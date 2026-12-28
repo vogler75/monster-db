@@ -271,6 +271,26 @@ async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
         .unwrap()
         .rows;
     assert_eq!(rows.len(), 2);
+    // The SCADA source picker labels the result "name". The missing first
+    // file proves that table discovery still uses only the tag directory.
+    let alias = select(
+        db,
+        "select distinct tag as name from readings order by 1 limit 1000",
+        1000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(alias.fields[0].name, "name");
+    assert_eq!(
+        alias.rows,
+        vec![vec![V::Text("A".into())], vec![V::Text("B".into())]]
+    );
+    // Aliasing an actual field to the name of a tag must not enable the shortcut.
+    assert!(
+        select(db, "select distinct value as tag from readings", 10)
+            .await
+            .is_err()
+    );
     let rows = select(
         db,
         "select distinct tag, occurrence from readings r order by tag limit 1",

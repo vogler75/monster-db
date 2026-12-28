@@ -490,6 +490,14 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
             ("CREATE VIEW", create_view(state, db, view)?)
         }
         Sql::DropView(name) => ("DROP VIEW", drop_view(state, db, name)?),
+        Sql::CreateGraph(p) => (
+            "CREATE PROPERTY GRAPH",
+            crate::graph::create_graph(state.database(db)?, state.index, p)?,
+        ),
+        Sql::DropGraph(name) => (
+            "DROP PROPERTY GRAPH",
+            crate::graph::drop_graph(state.database(db)?, state.index, name)?,
+        ),
         Sql::CreateInflux(..) => return Err(Error::internal("expected create_influx")),
         Sql::CreateSqlView(_) => return Err(Error::internal("expected create_sql_view")),
         Sql::DropSqlView { name, if_exists } => {

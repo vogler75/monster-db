@@ -12,6 +12,7 @@ use std::{
 };
 
 static RECORD: AtomicBool = AtomicBool::new(false);
+static SERIES_ONLY: AtomicBool = AtomicBool::new(false);
 static FORCE: AtomicBool = AtomicBool::new(false);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -35,11 +36,12 @@ struct Stats {
     files: BTreeSet<String>,
     columns: BTreeSet<String>,
 }
-pub fn start(full: bool) {
+pub fn start(full: bool, series_only: bool) {
     RECORD.store(false, Ordering::Release);
     *STATS.lock() = Stats::default();
     BYTES.store(0, Ordering::Relaxed);
     WRITTEN.store(0, Ordering::Relaxed);
+    SERIES_ONLY.store(series_only, Ordering::Relaxed);
     FORCE.store(full, Ordering::Release);
     RECORD.store(true, Ordering::Release);
 }
@@ -100,8 +102,13 @@ pub fn footprint(state: &State, disk: &Disk) -> std::io::Result<Value> {
         "logPayloadBytes":log,"metadataPayloadBytes":meta,"redbFileBytes":consensus}),
     )
 }
-pub fn tally(keys: usize, rows: usize) {
-    if RECORD.load(Ordering::Relaxed) {
+// A managed graph always reads some topology metadata. The graph benchmark
+// compares only the time-series I/O with equivalent direct SQL.
+pub fn recording(series: bool) -> bool {
+    RECORD.load(Ordering::Relaxed) && (series || !SERIES_ONLY.load(Ordering::Relaxed))
+}
+pub fn tally(series: bool, keys: usize, rows: usize) {
+    if recording(series) {
         let mut s = STATS.lock();
         s.keys += keys as u64;
         s.returned += rows as u64;
@@ -138,19 +145,39 @@ pub fn project(
         start = end;
     }
 }
+/// Native bulk imports decode entire projected row groups and filter the
+/// resulting Arrow batches. Count files even when their footers prune every
+/// group, and count the rows actually decoded before the row filter.
+pub fn bulk_project(block: &Block, columns: impl Iterator<Item = String>, groups: &[usize]) {
+    if !recording(true) {
+        return;
+    }
+    let mut s = STATS.lock();
+    s.reads += 1;
+    s.files.insert(block.meta.hash.clone());
+    s.columns.extend(columns);
+    s.groups
+        .extend(groups.iter().map(|&g| (block.meta.hash.clone(), g)));
+}
+pub fn bulk_decoded(rows: usize) {
+    if recording(true) {
+        STATS.lock().scanned += rows as u64;
+    }
+}
+
 // Count bytes consumed at the Parquet ChunkReader boundary. This does not
 // estimate physical disk traffic when the OS page cache is warm.
-pub struct Source(pub File);
-pub struct Meter(BufReader<File>);
-fn count(n: usize) {
-    if RECORD.load(Ordering::Relaxed) {
+pub struct Source(pub File, pub bool);
+pub struct Meter(BufReader<File>, bool);
+fn count(n: usize, series: bool) {
+    if recording(series) {
         BYTES.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
 impl Read for Meter {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.0.read(b)?;
-        count(n);
+        count(n, self.1);
         Ok(n)
     }
 }
@@ -162,11 +189,11 @@ impl Length for Source {
 impl ChunkReader for Source {
     type T = Meter;
     fn get_read(&self, start: u64) -> parquet::errors::Result<Meter> {
-        self.0.get_read(start).map(Meter)
+        self.0.get_read(start).map(|r| Meter(r, self.1))
     }
     fn get_bytes(&self, start: u64, n: usize) -> parquet::errors::Result<bytes::Bytes> {
         let b = self.0.get_bytes(start, n)?;
-        count(b.len());
+        count(b.len(), self.1);
         Ok(b)
     }
 }

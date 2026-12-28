@@ -102,11 +102,21 @@ try {
   assert.equal((await fetch(n.admin + "/test/compact", { method: "POST" })).status, 404)
   assert.equal((await fetch(n.admin + "/health/leader")).status, 200)
   assert.equal((await fetch(n.admin + "/ui/")).status, 200)
+  for (const asset of ["graphs.js", "graph-edit.js", "graph-query.js"])
+    assert.equal((await fetch(n.admin + "/ui/" + asset)).status, 200)
   await n.lp(await fixture("readings.lp"))
   const c = await n.pg()
   await c.query("CREATE TABLE release_check (id INTEGER PRIMARY KEY, source JSON, doc JSONB)")
   const json = ' { "x" : 8, "x" : 9007199254740993 } '
   await c.query("INSERT INTO release_check VALUES (1,$1,$2)", [json, json])
+  await c.query("CREATE TABLE equipment (id TEXT PRIMARY KEY)")
+  await c.query("CREATE TABLE supplies (id TEXT PRIMARY KEY, src TEXT, dst TEXT)")
+  await c.query("INSERT INTO equipment VALUES ('feeder'), ('meter')")
+  await c.query("INSERT INTO supplies VALUES ('link','feeder','meter')")
+  await c.query(`CREATE PROPERTY GRAPH grid
+    VERTEX TABLES (equipment KEY (id) LABEL asset PROPERTIES (id))
+    EDGE TABLES (supplies KEY (id) SOURCE KEY (src) REFERENCES equipment (id)
+      DESTINATION KEY (dst) REFERENCES equipment (id) LABEL wire PROPERTIES (id))`)
   await lab.stop()
   await assert.rejects(cli("serve", "--config", configPath, "--bootstrap"), (e) =>
     /refusing to bootstrap initialized storage/.test(e.stderr)
@@ -122,6 +132,12 @@ try {
       .values[0][1],
     22
   )
+  const graphRead = `SELECT * FROM GRAPH_TABLE (grid
+      MATCH (f IS asset)-[e IS wire]->(m IS asset) WHERE f.id = $1
+      COLUMNS (m.id AS meter)) AS connected`
+  assert.deepEqual((await pg.query(graphRead, ["feeder"])).rows, [{ meter: "meter" }])
+  assert.equal((await n.data('{graphs(databaseId:"db-lab"){totalCount}}')).graphs.totalCount, 1)
+  console.info("PASS packaged graph projection restart, bound SQL/PGQ, GraphQL and graph assets")
   const info = await n.data("{localNode{id version} capabilities{serverVersion}}")
   assert.equal(info.localNode.id, "1")
   assert.equal(info.localNode.version, info.capabilities.serverVersion)
@@ -136,7 +152,9 @@ try {
     const result = await query(mcpClient, { database: "lab", statement: "SELECT count(*) FROM readings" })
     assert.deepEqual(result.rows, [["4"]])
     assert.equal(mcpClient.getServerVersion().version, info.capabilities.serverVersion)
-    assert.ok(!(await mcpClient.listTools()).tools.some((t) => t.name === "execute_change"))
+    const tools = (await mcpClient.listTools()).tools.map((t) => t.name)
+    assert(tools.includes("find_graph_nodes") && tools.includes("resolve_graph_measurements"))
+    assert(!tools.includes("execute_change") && !tools.includes("apply_graph_changes"))
     console.info("PASS packaged MCP client discovery, scoped token and SQL read")
   } finally {
     await mcpClient.close()

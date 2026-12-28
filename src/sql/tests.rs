@@ -12,6 +12,8 @@ use crate::{
 use parking_lot::Mutex;
 use std::sync::Arc;
 struct Local(Mutex<State>);
+#[path = "graph_tests.rs"]
+mod graph;
 #[async_trait::async_trait]
 impl Backend for Local {
     async fn read(&self) -> Result<Arc<State>> {

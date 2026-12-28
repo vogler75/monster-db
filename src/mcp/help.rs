@@ -11,7 +11,9 @@ pub fn hint(statement: &str) -> &'static str {
         .take(80)
         .collect::<String>()
         .to_ascii_uppercase();
-    if head.contains("INFLUX") || head.starts_with("SHOW ") {
+    if head.contains("GRAPH_TABLE") || head.contains("PROPERTY GRAPH") {
+        "monsterdb://sql/graphs"
+    } else if head.contains("INFLUX") || head.starts_with("SHOW ") {
         "monsterdb://sql/influx"
     } else if head.contains("MEASUREMENT") || head.contains("VIEW ") {
         "monsterdb://sql/views"
@@ -42,6 +44,24 @@ struct Topic {
 }
 
 const TOPICS: &[Topic] = &[
+    Topic {
+        id: "graphs",
+        title: "Property graphs and signal membership",
+        syntax: "CREATE PROPERTY GRAPH name VERTEX TABLES (...) EDGE TABLES (...), DROP PROPERTY GRAPH name, GRAPH_TABLE (name MATCH (a IS label)-[e IS link WHERE e.kind = 'SUPPLIES']->{1,8}(b) WHERE a.id = $1 COLUMNS (b.id AS dst, count(e.id) AS hops)) AS p",
+        permissions: "catalog.read + data.read to discover nodes and resolve. Managed edits require data.write and auto_approve. Creating a graph also needs catalog.write. Use catalog.drop to remove a definition.",
+        related: &["time", "changes", "views"],
+        description: "SQL/PGQ subset. Discover GRAPH objects, then find_graph_nodes by label or alias. Clarify ambiguity. Use exact graphId/nodeId with resolve_graph_measurements. ANY unions, ALL intersects intervals per signal, then DEVICE counts distinct owners. No implicit channels. Raw bounded walks (1..32 hops, OUT, IN or BOTH, 100000 matches, 1000000 steps, 32 MiB) retain duplicates. Filter paths at UTC instants using max(start) <= t and (min(end) IS NULL OR t < min(end)). Use EXISTS for samples. MonsterDB extensions monsterdb.signals, signal_bindings and typed signal_samples_f64 etc. use native sources. Run or explain a complete SQL template and its parameters. Never assemble a selection from one page. For managed trees use apply_graph_changes with expectedRevision ABSENT, createIfMissing, graph and root. Use describe_object(kind=GRAPH) with data.read for a current id, revision and registryRevision. Patch with graphId, definitionId and expectedRevision. A dry run is optional. Reuse an identical requestId to retry and check get_operation if disconnected. Resolve again on STALE_SELECTION. Shared edits need expectedRegistryRevision. DDL over existing tables uses prepare_change and execute_change.",
+        result: "Flat SQL rows or paged authorized inventory. SIGNAL counts channels. DEVICE counts mapped owners.",
+        examples: &[
+            "CREATE PROPERTY GRAPH plant VERTEX TABLES (assets KEY (id) LABEL asset PROPERTIES (id,kind,name)) EDGE TABLES (links KEY (id) SOURCE KEY (src) REFERENCES assets (id) DESTINATION KEY (dst) REFERENCES assets (id) LABEL plant_link PROPERTIES (id,kind,valid_from,valid_to))",
+            include_str!("../../tests/graph/fixtures/depth.sql"),
+            include_str!("../../tests/graph/fixtures/power.sql"),
+            include_str!("../../tests/graph/fixtures/inventory.sql"),
+            include_str!("../../tests/graph/fixtures/devices.sql"),
+            include_str!("../../tests/graph/fixtures/minute.sql"),
+            "DROP PROPERTY GRAPH plant",
+        ],
+    },
     Topic {
         id: "query",
         syntax: "[WITH name AS (query)] SELECT projection FROM source [JOIN source ON condition] [WHERE condition] [GROUP BY keys] [UNION ALL query] [ORDER BY keys] [LIMIT n]",
