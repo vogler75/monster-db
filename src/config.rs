@@ -201,11 +201,11 @@ fn reserve_bytes() -> u64 {
     1 << 30
 }
 
-/// SQL, InfluxQL and PromQL statements that `monsterdb.query_log` shows.
+/// SQL, InfluxQL and PromQL statements and MCP tool calls shown in `monsterdb.query_log`.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct QueryLogging {
-    /// Last statements to keep in the memory of this node. 0 turns the log off.
+    /// Recent entries to keep in the memory of this node. 0 turns the log off.
     #[schemars(range(min = 0, max = 10000))]
     pub entries: usize,
 }

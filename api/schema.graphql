@@ -58,7 +58,7 @@ type Query {
   queryPage(id: ID!, first: Int! = 100, after: String): ResultPage!
   activeQueries(first: Int! = 50, after: String): QueryJobPage!
   """
-  The last SQL, InfluxQL and PromQL statements of one node, from its memory. Administrators see the statements in
+  Recent SQL, InfluxQL and PromQL statements and MCP tool calls from one node. Administrators see the entries in
   their databases, other accounts only their own. Defaults to the responding node, at most 500.
   """
   sqlStatements(
@@ -223,7 +223,13 @@ type Viewer {
   permissions: [Permission!]!
 }
 
-enum Language { SQL INFLUXQL PROMQL }
+enum Language {
+  SQL
+  INFLUXQL
+  PROMQL
+  "Tool calls in the query log only. Cannot be executed by startQuery."
+  MCP
+}
 type Capabilities {
   apiVersion: String!
   serverVersion: String!
@@ -689,10 +695,12 @@ type SqlStatement {
   "Time on the server, or the time so far of a running statement."
   durationMs: Float!
   state: StatementState!
+  "Statement text or an MCP call with name and arguments encoded as JSON. Bound values are redacted."
   statement: String!
   language: Language!
   "Only the first 4,096 bytes of the statement were kept."
   truncated: Boolean!
+  "Number of top-level arguments for MCP calls, otherwise the bound parameter count."
   parameterCount: Int!
   "Rows returned or changed, or the samples of a PromQL query."
   rowCount: UInt64

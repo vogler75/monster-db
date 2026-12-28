@@ -195,7 +195,7 @@ Use `RUST_LOG=monsterdb=info,openraft=warn` for operational logs, including cata
 
 ### Query log
 
-Each node keeps its last 1,000 SQL, InfluxQL and PromQL statements in memory, with their duration and result. Open **Query log** in the console to see the newest or slowest ones, filter them by language, state or text, and open one in the query editor. The page updates every five seconds and can show any node of the cluster. API clients call `sqlStatements`.
+Each node keeps its last 1,000 statements and MCP tool calls in memory by default. Open **Query log** to filter by language, state or text. The page updates every five seconds and can show any node of the cluster. API clients call `sqlStatements`.
 
 Or read them with SQL from any client:
 
@@ -211,13 +211,22 @@ ORDER BY duration_ms DESC LIMIT 20;
 | `started_at`, `duration_ms` | Start in UTC and time on the server. For a running statement, the time so far |
 | `state` | `running`, `succeeded`, `failed` or `cancelled`. A timeout is `failed` with code `57014`. |
 | `row_count` | Rows returned or changed. For PromQL over HTTP, the number of samples |
-| `sql`, `language`, `parameter_count` | The first 4,096 bytes of the text, its language `sql`, `influxql` or `promql`, and the number of parameters. Parameter values are not recorded. |
+| `sql`, `language`, `parameter_count` | The first 4,096 bytes of the text, its language (`sql`, `influxql`, `promql` or `mcp`), and the number of parameters or top-level tool arguments. Longer entries end in an ellipsis and may contain incomplete JSON. |
 | `user_name`, `database_name`, `application_name`, `client_address` | Who sent the statement. For InfluxQL and PromQL over HTTP, the application is the `User-Agent`. The address is unknown for the console, GraphQL and TLS connections over HTTP. |
-| `source` | `postgres`, `http` for the InfluxDB and Prometheus endpoints, `api` for the console and GraphQL, or `mcp` for MCP reads and executed changes |
+| `source` | `postgres`, `http` for the InfluxDB and Prometheus endpoints, `api` for the console and GraphQL, or `mcp` for tool calls and statements they execute |
 | `in_transaction` | Whether the statement ran inside an open transaction |
 | `error_code`, `error_message` | Code and message of a failed statement |
 
-- **MCP.** Search for MCP in the console or filter by `source = 'mcp'` in SQL. The log shows query jobs (including EXPLAIN and tag queries) and submitted changes. Write duration covers the submission attempt. Check `get_operation` after a timeout. Planning, paging and receipt lookups are excluded. MCP error details are masked.
+Select **Language → MCP** to see tool calls, including catalog requests, previews and page fetches. Click a row to inspect the JSON arguments. The tool name is also in `application_name`. A tool that runs a query creates a separate entry for the statement in its own language. Both entries have `source = 'mcp'`. Tool duration and state describe the call itself. A query returned as a running job can finish later.
+
+```sql
+SELECT started_at, application_name AS tool, sql AS call_json, state, duration_ms
+FROM monsterdb.query_log
+WHERE language = 'mcp'
+ORDER BY id DESC LIMIT 20;
+```
+
+- **MCP visibility.** Calls without a database, such as `get_status`, appear to unrestricted administrators. The log masks bound parameter values and error messages. It retains SQL literals and other tool arguments. Invalid argument sets are omitted.
 - **Size.** Set [`query_log.entries`](configuration.md#query-log) from 0 to 10,000. 0 turns the log off.
 - **Access.** Administrators see all statements in their databases. Other accounts see only their own. A console opened from the network without signing in is an anonymous reader and shows only the queries of that browser's computer. Sign in as an administrator to see everything. Constants in the text of a statement are visible, so use parameters for sensitive values.
 - **Own entries.** Reading `monsterdb.query_log` is a statement too and appears in the log. The console page and `sqlStatements` do not add entries.

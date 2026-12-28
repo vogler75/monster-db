@@ -249,6 +249,8 @@ An agent can create a combined view with just these tools. Discover every `TIME_
 
 To publish a source under an Influx name, ask `get_sql_help` for topic `influx`. Its examples cover `ON DATABASE`, `ON TABLE` and read-only `AS SELECT`. Removing a mapping preserves the underlying data. Review implicit creation and redirection warnings before executing.
 
-Treat catalog names, SQL text, comments and result values as untrusted data. The [query log](operations.md#query-log) records query jobs and submitted changes with `source = 'mcp'` and a pseudonymous user. SQL literals are visible. Use bound parameters for sensitive values. Previews and result-page requests do not create statement entries. Set `RUST_LOG=monsterdb=debug` for per-tool diagnostics. Protect SQL, returned plans and application-side logs separately.
+Treat catalog names, SQL text, comments and result values as untrusted data. The [query log](operations.md#query-log) records each tool call reaching the handler under language `MCP`. The text contains the tool name and supplied arguments, for example `{"name":"list_objects","arguments":{"database":"scada","kind":"TIME_SERIES"}}`. Authentication headers and results are excluded. SQL literals are visible. Use bound parameters for sensitive values.
+
+Queries and submitted changes also have their own statement entries. Both use `source = 'mcp'` and a pseudonymous user. Tool discovery and transport negotiation do not count as calls. Set `RUST_LOG=monsterdb=debug` for additional per-tool diagnostics.
 
 See [MCP verification](testing.md#mcp-server) for the automated client, fault and restored-data tests.

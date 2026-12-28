@@ -15,6 +15,7 @@ use self::{auth::Principal, config::Scope};
 use crate::{
     error::{Error, Result},
     management,
+    query_log::{Origin, QueryLog, Running},
     server::App,
     value,
 };
@@ -58,6 +59,50 @@ fn principal(ctx: &RequestContext<RoleServer>) -> std::result::Result<&Principal
 
 fn encoded_len(j: &J) -> usize {
     serde_json::to_vec(j).map_or(usize::MAX, |v| v.len())
+}
+
+// Keep the name first even if the bounded log truncates a long SQL argument.
+#[derive(serde::Serialize)]
+struct LoggedCall<'a> {
+    name: &'a str,
+    arguments: &'a J,
+}
+
+fn log_call(
+    log: &QueryLog,
+    p: &Principal,
+    name: &str,
+    db: Option<&str>,
+    args: &J,
+) -> Option<Running> {
+    if log.capacity() == 0 {
+        return None;
+    }
+    // Arguments have passed the tool's strict schema. Never include request
+    // headers, result data or the values of bound statement parameters.
+    let mut redacted;
+    let arguments = if args["parameters"].is_array() {
+        redacted = args.clone();
+        for param in redacted["parameters"].as_array_mut().unwrap() {
+            param["value"] = json!("[redacted]");
+        }
+        &redacted
+    } else {
+        args
+    };
+    let text = serde_json::to_string(&LoggedCall { name, arguments }).ok()?;
+    Some(log.begin(
+        Origin {
+            user: p.id.clone(),
+            database: db.unwrap_or_default().into(),
+            application: name.into(),
+            language: "MCP",
+            source: "mcp",
+            ..Default::default()
+        },
+        &text,
+        args.as_object().map_or(0, |a| a.len()),
+    ))
 }
 
 impl Server {
@@ -151,12 +196,20 @@ impl ServerHandler for Server {
             .find(|t| t.name == name && tools::visible(p, name))
             .ok_or_else(|| ErrorData::invalid_params("unknown or unauthorized tool", None))?;
         let a = J::Object(request.arguments.unwrap_or_default());
-        tools::validate(tool, &a).map_err(|e| ErrorData::invalid_params(e.message, None))?;
         let start = Instant::now();
         let db = a["database"]
             .as_str()
             .filter(|db| p.grants.contains_key(*db))
             .map(str::to_owned);
+        let log = &self.app.node.queries;
+        if let Err(e) = tools::validate(tool, &a) {
+            // Unrecognized fields can contain secrets. Record the failure only.
+            if let Some(call) = log_call(log, p, name, db.as_deref(), &J::Null) {
+                call.fail(&e);
+            }
+            return Err(ErrorData::invalid_params(e.message, None));
+        }
+        let call = log_call(log, p, name, db.as_deref(), &a);
         let hint = help::hint(a["statement"].as_str().unwrap_or_default());
         let result = if tools::authorized(p, name, &a) {
             self.dispatch(p, name, a, &ctx.ct).await
@@ -196,6 +249,13 @@ impl ServerHandler for Server {
             .or_else(|| data["state"].as_str())
             .unwrap_or("OK");
         let target = data["target"].as_str().or_else(|| data["table"].as_str());
+        if let Some(call) = call {
+            if failed {
+                call.fail(&Error::new(outcome, "MCP tool call failed"));
+            } else {
+                call.complete();
+            }
+        }
         tracing::debug!(actor=%p.id,tool=name,database=?db,target=?target,outcome,success=!failed,bytes=size,elapsed_ms=start.elapsed().as_millis() as u64,"MCP request");
         let mut result = if failed {
             CallToolResult::structured_error(data)

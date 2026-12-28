@@ -1,6 +1,46 @@
 use super::*;
 use crate::config::{Config, NodeFile};
 
+#[test]
+fn tool_log_masks_bindings_without_changing_request_and_respects_visibility() {
+    let p = Principal {
+        id: "__mdb_mcp_token_lab".into(),
+        ..Default::default()
+    };
+    let log = QueryLog::new(4);
+    let args = json!({"database":"lab","statement":"SELECT $1","parameters":[{"name":"$1","value":"private","dataType":"TEXT"}]});
+    assert!(log_call(&QueryLog::new(0), &p, "run_query", Some("lab"), &args).is_none());
+    let call = log_call(&log, &p, "run_query", Some("lab"), &args).unwrap();
+    let viewer = crate::query_log::Viewer {
+        log: &log,
+        user: &p.id,
+        admin: false,
+        databases: &["lab".into()],
+    };
+    let entry = viewer.entries().pop().unwrap();
+    assert_eq!(entry.state(), "running");
+    assert_eq!(entry.origin.language, "MCP");
+    assert_eq!(entry.origin.application, "run_query");
+    let saved: J = serde_json::from_str(&entry.sql).unwrap();
+    assert_eq!(saved["name"], "run_query");
+    assert_eq!(saved["arguments"]["parameters"][0]["value"], "[redacted]");
+    assert_eq!(args["parameters"][0]["value"], "private");
+    call.complete();
+    assert_eq!(entry.state(), "succeeded");
+    assert_eq!(entry.end().unwrap().rows, None);
+    log_call(&log, &p, "get_status", None, &json!({}))
+        .unwrap()
+        .complete();
+    assert_eq!(viewer.entries().len(), 1);
+    let admin = crate::query_log::Viewer {
+        log: &log,
+        user: "root",
+        admin: true,
+        databases: &[],
+    };
+    assert_eq!(admin.entries().len(), 2);
+}
+
 fn validate(j: J) -> Result<()> {
     let mut node = Config::from(NodeFile::standalone("lab", 18080).unwrap());
     node.mcp = Some(serde_json::from_value(j).map_err(|e| Error::invalid(e.to_string()))?);

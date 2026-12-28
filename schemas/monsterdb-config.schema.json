@@ -703,11 +703,11 @@
       ]
     },
     "QueryLogging": {
-      "description": "SQL, InfluxQL and PromQL statements that `monsterdb.query_log` shows.",
+      "description": "SQL, InfluxQL and PromQL statements and MCP tool calls shown in `monsterdb.query_log`.",
       "type": "object",
       "properties": {
         "entries": {
-          "description": "Last statements to keep in the memory of this node. 0 turns the log off.",
+          "description": "Recent entries to keep in the memory of this node. 0 turns the log off.",
           "default": 1000,
           "type": "integer",
           "format": "uint",

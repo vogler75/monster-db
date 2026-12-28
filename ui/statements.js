@@ -26,7 +26,7 @@ import {
 const PAGE = 50
 const LIMIT = 500
 const tones = { SUCCEEDED: "green", RUNNING: "blue", FAILED: "amber" }
-const languages = { SQL: "SQL", INFLUXQL: "InfluxQL", PROMQL: "PromQL" }
+const languages = { SQL: "SQL", INFLUXQL: "InfluxQL", PROMQL: "PromQL", MCP: "MCP" }
 const sources = {
   POSTGRES: "PostgreSQL",
   HTTP: "InfluxDB or Prometheus endpoint",
@@ -39,18 +39,20 @@ let load = null
 const stamp = (value) => value.slice(0, 10) + " " + value.slice(11, 23)
 
 function details(s) {
+  const tool = s.language === "MCP"
+  const text = tool && !s.truncated ? JSON.stringify(JSON.parse(s.statement), null, 2) : s.statement
   const facts = [
     ["Started (UTC)", stamp(s.startedAt)],
     [s.state === "RUNNING" ? "Running for" : "Duration", duration(s.durationMs)],
     ["Language", languages[s.language]],
-    [s.language === "PROMQL" ? "Samples" : "Rows", number(s.rowCount)],
-    ["Parameters", number(s.parameterCount)],
+    ...(tool ? [] : [[s.language === "PROMQL" ? "Samples" : "Rows", number(s.rowCount)]]),
+    [tool ? "Arguments" : "Parameters", number(s.parameterCount)],
     ["User", s.user],
-    ["Database", s.database],
-    ["Application", s.application || "—"],
+    ["Database", s.database || "—"],
+    [tool ? "Tool" : "Application", s.application || "—"],
     ["Client", s.clientAddress || "—"],
     ["Source", sources[s.source]],
-    ["In transaction", s.inTransaction ? "Yes" : "No"],
+    ...(tool ? [] : [["In transaction", s.inTransaction ? "Yes" : "No"]]),
   ]
   const copy = async () => {
     // Plain HTTP on a LAN has no clipboard access.
@@ -64,11 +66,11 @@ function details(s) {
     location.hash = "#query"
   }
   const d = dialog(
-    "Statement " + s.id,
+    tool ? "MCP · " + s.application : "Statement " + s.id,
     [
       div("", pill(words(s.state), tones[s.state])),
-      el("pre", { class: "statement-text", tabindex: 0 }, s.statement),
-      s.truncated && note("The log keeps only the first 4,096 bytes of a statement."),
+      el("pre", { class: "statement-text", tabindex: 0 }, text),
+      s.truncated && note("The log keeps only the first 4,096 bytes of each entry."),
       s.errorCode && div("error-box", s.errorCode + " · " + s.errorMessage),
       table(["Detail", "Value"], facts, "statement-facts"),
     ],
@@ -77,7 +79,7 @@ function details(s) {
       footer: div(
         "modal-actions",
         button("Copy", copy, "copy"),
-        !s.truncated && button("Open in query editor", open, "console")
+        !tool && !s.truncated && button("Open in query editor", open, "console")
       ),
     }
   )
@@ -90,9 +92,18 @@ const row = (s) => [
   languages[s.language],
   number(s.rowCount),
   s.source === "MCP" ? span("", "MCP · " + s.user.slice(-8)) : s.user,
-  button(s.statement.replace(/\s+/g, " ").slice(0, 300), () => details(s), null, "inline statement", {
-    title: s.errorMessage || null,
-  }),
+  button(
+    (s.language === "MCP" && !s.truncated
+      ? s.application + " " + JSON.stringify(JSON.parse(s.statement).arguments)
+      : s.statement.replace(/\s+/g, " ")
+    ).slice(0, 300),
+    () => details(s),
+    null,
+    "inline statement",
+    {
+      title: s.errorMessage || null,
+    }
+  ),
 ]
 
 // Called by the periodic refresh. Keeps the filters and the focus.
@@ -143,7 +154,7 @@ export async function statements(root, signIn) {
     const more = log.matchCount > log.items.length && first < LIMIT
     body.replaceChildren(
       table(
-        ["Started (UTC)", "Duration", "State", "Language", "Rows", "User", "Statement"],
+        ["Started (UTC)", "Duration", "State", "Language", "Rows", "User", "Statement or tool call"],
         log.items.map(row),
         "statements"
       ),
@@ -176,7 +187,7 @@ export async function statements(root, signIn) {
   const search = input({
     type: "search",
     value: view.search,
-    placeholder: "Find text, user, database or application",
+    placeholder: "Find text, tool, user or database",
     "aria-label": "Find statements",
     oninput: (e) => {
       clearTimeout(typing)
@@ -188,7 +199,7 @@ export async function statements(root, signIn) {
   root.replaceChildren(
     title(
       "Query log",
-      "The last SQL, InfluxQL and PromQL statements of this node, kept in memory until it restarts.",
+      "Recent statements and MCP tool calls on this node, kept in memory until it restarts.",
       nodes.length > 1 &&
         select(
           nodes.map((n) => [n.id, "Node " + n.id]),

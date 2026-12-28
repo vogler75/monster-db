@@ -192,7 +192,7 @@ MCP has independent credentials, grants and network policy. The [scope table](mc
 
 ## Query log
 
-Each node keeps its last SQL, InfluxQL and PromQL statements in memory for [`monsterdb.query_log`](operations.md#query-log).
+Each node keeps recent SQL, InfluxQL and PromQL statements and MCP tool calls in the same in-memory [query log](operations.md#query-log).
 
 ```yaml
 query_log:
@@ -201,7 +201,7 @@ query_log:
 
 | Key under `query_log` | Default | Meaning |
 | --- | ---: | --- |
-| `entries` | 1,000 | Number of statements to keep, 0 through 10,000. 0 turns the log off. The largest log needs about 50 MB if all statements are long. |
+| `entries` | 1,000 | Number of entries to keep, 0 through 10,000. Each tool call and each statement it runs count separately. 0 turns the log off. The largest log needs about 50 MB if all statements are long. |
 
 ## Editor validation
 

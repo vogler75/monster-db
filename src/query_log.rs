@@ -1,4 +1,4 @@
-//! The last SQL, InfluxQL and PromQL statements of this node, in memory only. Entries start when a
+//! Recent statements and MCP tool calls on this node, in memory only. Entries start when a
 //! statement arrives, so the log also shows what is running now. Parameter
 //! values are never recorded.
 use crate::{
@@ -35,7 +35,7 @@ pub struct Origin {
     pub database: String,
     pub application: String,
     pub client: Option<String>,
-    /// `SQL`, `INFLUXQL` or `PROMQL`, as in the management API.
+    /// `SQL`, `INFLUXQL`, `PROMQL` or `MCP`, as in the management API.
     pub language: &'static str,
     pub source: &'static str,
     pub in_transaction: bool,
@@ -143,6 +143,9 @@ impl Running {
     pub fn succeed(mut self, rows: usize) {
         self.end("succeeded", Some(rows as i64), None)
     }
+    pub fn complete(mut self) {
+        self.end("succeeded", None, None)
+    }
     pub fn fail(mut self, error: &Error) {
         self.end("failed", None, Some(error))
     }
@@ -154,7 +157,9 @@ impl Running {
                 rows,
                 error: error.map(|e| {
                     // Engine messages can echo a bound value. Keep only the code for MCP.
-                    let message = if entry.origin.source == "mcp" {
+                    let message = if entry.origin.language == "MCP" {
+                        "MCP tool call failed".into()
+                    } else if entry.origin.source == "mcp" {
                         "MCP statement failed".into()
                     } else {
                         shorten(&e.message, MAX_ERROR)

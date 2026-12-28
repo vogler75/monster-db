@@ -142,7 +142,7 @@ async function test() {
       grant("limited", limited, [...reader, "data.write"]),
     ])
 
-    n.config.query_log = { entries: 200 }
+    n.config.query_log = { entries: 1000 }
     await startChecked(n, false)
     for (const bad of [undefined, secret()])
       assert.equal(
@@ -155,6 +155,7 @@ async function test() {
       other = await client(second),
       dataWriter = await client(limited)
     assert.match(c.getInstructions(), /get_sql_help/)
+    assert.ok((await call(c, "get_status")).ready)
     const tools = (await c.listTools()).tools
     assert.equal(tools.length, 15)
     for (const t of tools) {
@@ -461,7 +462,7 @@ async function test() {
     assert.equal(blocked.error.sqlState, "2BP01")
     const adminLog = (
       await pg.query(
-        "SELECT user_name,sql,state,language,parameter_count,row_count,error_message FROM monsterdb.query_log WHERE source = 'mcp'"
+        "SELECT user_name,sql,state,language,parameter_count,row_count,error_message,application_name FROM monsterdb.query_log WHERE source = 'mcp'"
       )
     ).rows
     assert.ok(adminLog.length > 0)
@@ -475,7 +476,38 @@ async function test() {
     )
     assert.ok(adminLog.some((x) => x.sql === typedQuery && x.state === "succeeded"))
     assert.ok(adminLog.some((x) => x.state === "failed" && x.error_message === "MCP statement failed"))
-    assert.deepEqual(new Set(adminLog.map((x) => x.language)), new Set(["sql", "influxql", "promql"]))
+    assert.deepEqual(new Set(adminLog.map((x) => x.language)), new Set(["sql", "influxql", "promql", "mcp"]))
+    const calls = adminLog.filter((x) => x.language === "mcp")
+    assert.ok(
+      calls.some(
+        (x) => x.application_name === "list_objects" && JSON.parse(x.sql).arguments.database === "lab"
+      )
+    )
+    assert.ok(calls.some((x) => x.application_name === "get_status" && x.state === "succeeded"))
+    assert.ok(calls.some((x) => x.application_name === "prepare_change" && x.state === "failed"))
+    assert.ok(
+      calls.some(
+        (x) => x.application_name === "execute_change" && JSON.parse(x.sql).arguments?.planId === plan.planId
+      )
+    )
+    const loggedQuery = calls.find(
+      (x) =>
+        x.application_name === "run_query" && x.sql.includes("properties->>") && x.sql.includes("WHERE id=$1")
+    )
+    assert.equal(JSON.parse(loggedQuery.sql).arguments.parameters[0].value, "[redacted]")
+    assert.equal(loggedQuery.row_count, null)
+    const filtered = await n.data(
+      '{sqlStatements(language:MCP,search:"wide_preview"){items{application language source truncated statement}}}'
+    )
+    assert.ok(
+      filtered.sqlStatements.items.some(
+        (x) => x.language === "MCP" && x.source === "MCP" && x.application === "prepare_change" && x.truncated
+      )
+    )
+    const invalidJob = await n.graphql(
+      'mutation {startQuery(input:{databaseId:"db-lab", requestId:"mcp-log-only",language:MCP,statement:"SELECT 1"}){id}}'
+    )
+    assert.ok(invalidJob.errors?.length)
     const own = (await select("SELECT sql FROM monsterdb.query_log")).rows.flat()
     assert.ok(own.includes(typedQuery) && !own.includes(create.statement))
     const { sqlStatements } = await n.data(

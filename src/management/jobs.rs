@@ -270,7 +270,12 @@ async fn start_inner(
     let language = match str_field(input, "language")? {
         "INFLUXQL" => "INFLUXQL",
         "PROMQL" => "PROMQL",
-        _ => "SQL",
+        "SQL" => "SQL",
+        _ => {
+            return Err(Error::invalid(
+                "query language must be SQL, INFLUXQL or PROMQL",
+            ));
+        }
     };
     let node = app.node.config.node_id;
     let job_id = format!("job-{node}-{}", uuid::Uuid::new_v4().simple());

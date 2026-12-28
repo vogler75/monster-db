@@ -4,7 +4,8 @@ import { readFile, readdir, mkdir } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { dirname, join } from "node:path"
 import { chromium } from "playwright-core"
-import { root, testLab, fixture } from "./lab.mjs"
+import { root, testLab, fixture, ports } from "./lab.mjs"
+import { call, connect } from "./mcp-client.mjs"
 
 const executablePath =
   process.env.MDB_CHROME ||
@@ -17,6 +18,37 @@ const shots = join(root, ".local", "screens")
 await mkdir(shots, { recursive: true })
 const browser = await chromium.launch({ executablePath, headless: true })
 try {
+  const [mcpPort] = await ports(1)
+  const mcp = { enabled: true, listen: "127.0.0.1:" + mcpPort, auth: { mode: "none", databases: ["lab"] } }
+  await testLab(
+    async (_, node) => {
+      const client = await connect("http://" + mcp.listen + "/mcp")
+      const page = await browser.newPage()
+      try {
+        const args = { database: "lab", kind: "TIME_SERIES", prefix: "meter", pageSize: 10 }
+        await call(client, "list_objects", args)
+        await page.goto(node.admin + "/")
+        await page.getByRole("link", { name: "Query log", exact: true }).click()
+        await page.getByLabel("Language", { exact: true }).selectOption("MCP")
+        await page.getByLabel("Find statements").fill("meter")
+        await page
+          .locator(".statements tbody")
+          .getByRole("button", { name: /list_objects/ })
+          .click()
+        const details = page.getByRole("dialog")
+        assert.deepEqual(JSON.parse(await details.locator(".statement-text").textContent()), {
+          name: "list_objects",
+          arguments: args,
+        })
+        assert.equal(await details.getByRole("button", { name: "Open in query editor" }).count(), 0)
+        console.info("PASS dashboard MCP language filter, tool arguments and non-executable details")
+      } finally {
+        await client.close()
+        await page.close()
+      }
+    },
+    { size: 1, controls: false, settings: { mcp } }
+  )
   await testLab(async (lab, leader) => {
     const follower = lab.nodes.find((n) => n !== leader)
     const pg = await follower.pg()
