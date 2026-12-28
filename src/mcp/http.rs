@@ -2,7 +2,7 @@
 use super::{
     Server,
     auth::Auth,
-    config::{Mcp, McpAuth},
+    config::{HostPolicy, Mcp, McpAuth},
     tools,
 };
 use crate::{
@@ -35,6 +35,7 @@ pub(crate) struct Listener {
 }
 struct Guard {
     cfg: Mcp,
+    hosts: HostPolicy,
     auth: Auth,
 }
 impl Listener {
@@ -45,6 +46,7 @@ impl Listener {
         let tls = cfg.server_tls()?;
         let guard = Arc::new(Guard {
             cfg: cfg.clone(),
+            hosts: cfg.host_policy(),
             auth: Auth::new(cfg.auth.clone())?,
         });
         Ok(Some(Self {
@@ -120,11 +122,11 @@ impl Guard {
     }
 
     fn accepts(&self, req: &Request) -> bool {
+        let connection = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<HttpConnection>>();
         if self.cfg.allow_insecure_http {
-            let Some(axum::extract::ConnectInfo(connection)) =
-                req.extensions()
-                    .get::<axum::extract::ConnectInfo<HttpConnection>>()
-            else {
+            let Some(axum::extract::ConnectInfo(connection)) = connection else {
                 return false;
             };
             if !connection.local.is_some_and(|local| {
@@ -164,7 +166,9 @@ impl Guard {
             .unwrap_or(if self.cfg.tls.is_some() { 443 } else { 80 });
         !a.as_str().contains('@')
             && port == self.cfg.listen.port()
-            && self.cfg.host_allowed(a.host())
+            && self
+                .hosts
+                .allows(a.host(), connection.and_then(|c| c.0.local))
     }
 }
 async fn guard(State(g): State<Arc<Guard>>, req: Request, next: Next) -> Response {

@@ -349,8 +349,7 @@
           "minItems": 1
         },
         "allowed_hosts": {
-          "description": "Exact DNS names (no port). Also accept the bound address and localhost on loopback.",
-          "default": [],
+          "description": "Optional exact server names or IPs without ports. Omit or leave empty to use the OS hostname and local listener addresses. Loopback uses localhost and the bound IP.",
           "type": "array",
           "items": {
             "type": "string"

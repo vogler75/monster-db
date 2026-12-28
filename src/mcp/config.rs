@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -26,8 +26,8 @@ pub struct Mcp {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<String>", length(min = 1))]
     pub allowed_cidrs: Vec<ipnet::Ipv4Net>,
-    /// Exact DNS names (no port). Also accept the bound address and localhost on loopback.
-    #[serde(default)]
+    /// Optional exact server names or IPs without ports. Omit or leave empty to use the OS hostname and local listener addresses. Loopback uses localhost and the bound IP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_hosts: Vec<String>,
     /// Optional exact HTTPS browser origins. Never allowed with anonymous access.
     #[serde(default)]
@@ -181,6 +181,29 @@ pub fn https(s: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// Snapshot trusted names at startup. Never resolve a client-supplied Host via DNS.
+pub(super) struct HostPolicy {
+    names: Vec<String>,
+    addresses: BTreeSet<IpAddr>,
+    accept_destination: bool,
+}
+
+impl HostPolicy {
+    pub(super) fn allows(&self, host: &str, destination: Option<IpAddr>) -> bool {
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = literal.parse::<IpAddr>() {
+            return self.addresses.contains(&ip)
+                || (self.accept_destination && Some(ip) == destination);
+        }
+        self.names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(host))
+    }
+}
+
 impl Mcp {
     pub fn resolve_paths(&mut self, base: &Path) {
         if let Some(tls) = &mut self.tls {
@@ -218,15 +241,44 @@ impl Mcp {
         }
         Ok(())
     }
-    pub fn host_allowed(&self, host: &str) -> bool {
-        let ip = self.listen.ip();
-        (ip.is_loopback() && host.eq_ignore_ascii_case("localhost"))
-            || (!ip.is_unspecified()
-                && host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() == Ok(ip))
-            || self
-                .allowed_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(host))
+    pub(super) fn host_policy(&self) -> HostPolicy {
+        let bind = self.listen.ip();
+        let automatic = self.allowed_hosts.is_empty();
+        let mut policy = HostPolicy {
+            names: Vec::new(),
+            addresses: BTreeSet::new(),
+            accept_destination: automatic && bind.is_unspecified(),
+        };
+        if !bind.is_unspecified() {
+            policy.addresses.insert(bind);
+        }
+        if bind.is_loopback() {
+            policy.names.push("localhost".into());
+        }
+        if !automatic {
+            for entry in &self.allowed_hosts {
+                if let Ok(ip) = entry.parse::<IpAddr>() {
+                    policy.addresses.insert(ip);
+                } else {
+                    policy.names.push(entry.clone());
+                }
+            }
+            return policy;
+        }
+        if !bind.is_loopback() {
+            policy.names.extend(sysinfo::System::host_name());
+        }
+        if bind.is_unspecified() {
+            let interfaces = sysinfo::Networks::new_with_refreshed_list();
+            policy.addresses.extend(
+                interfaces
+                    .values()
+                    .flat_map(|interface| interface.ip_networks())
+                    .map(|network| network.addr)
+                    .filter(|ip| !ip.is_unspecified() && ip.is_ipv4() == bind.is_ipv4()),
+            );
+        }
+        policy
     }
     pub fn validate(&self, node: &Config) -> Result<()> {
         if !self.enabled {
@@ -265,10 +317,10 @@ impl Mcp {
         } else if !local && self.tls.is_none() {
             return Err(invalid("non-loopback listeners require TLS"));
         }
-        if self.listen.ip().is_unspecified() && self.allowed_hosts.is_empty() {
-            return Err(invalid("wildcard listeners require explicit allowed_hosts"));
-        }
         for host in &self.allowed_hosts {
+            if host.parse::<IpAddr>().is_ok() {
+                continue;
+            }
             if host.len() > 253
                 || host.split('.').any(|p| {
                     p.is_empty()
@@ -279,7 +331,7 @@ impl Mcp {
                 })
             {
                 return Err(invalid(
-                    "allowed_hosts needs exact names without ports, schemes or wildcards",
+                    "allowed_hosts needs exact names or IP addresses without ports, schemes or wildcards",
                 ));
             }
         }
@@ -347,7 +399,9 @@ impl Mcp {
                 if self.tls.is_none()
                     || u.path() != "/mcp"
                     || u.as_str() != resource
-                    || !self.host_allowed(u.host_str().unwrap_or_default())
+                    || !self
+                        .host_policy()
+                        .allows(u.host_str().unwrap_or_default(), None)
                     || u.port_or_known_default() != Some(self.listen.port())
                 {
                     return Err(invalid(

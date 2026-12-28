@@ -107,7 +107,6 @@ fn plaintext_lan_requires_explicit_private_networks_and_token_auth() {
         json!({"mode":"token","tokens":[{"id":"reader","token_hash":"d".repeat(64),"databases":["lab"]}]}),
     );
     node["listen"] = json!("0.0.0.0:18084");
-    node["allowed_hosts"] = json!(["linux6"]);
     node["allow_insecure_http"] = json!(true);
     assert!(validate(node.clone()).is_err());
     node["allowed_cidrs"] = json!(["192.168.1.0/24", "10.0.0.5/32"]);
@@ -120,7 +119,7 @@ fn plaintext_lan_requires_explicit_private_networks_and_token_auth() {
         ("allowed_cidrs", json!(["172.16.0.0/11"])),
         ("allowed_cidrs", json!(["127.0.0.1/32"])),
         ("allowed_cidrs", json!(["::/0"])),
-        ("allowed_hosts", json!([])),
+        ("allowed_hosts", json!(["*"])),
         ("allowed_origins", json!(["https://example.org"])),
         ("listen", json!("192.0.2.1:18084")),
         ("listen", json!("[::]:18084")),

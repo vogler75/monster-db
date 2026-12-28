@@ -180,7 +180,7 @@ Use the [setup guide](mcp.md#first-connection) to add a top-level `mcp` block. V
 | Key under `mcp` | Meaning |
 | --- | --- |
 | `enabled`, `listen` | Explicit opt-in and a dedicated IP and port. Choose a different port on each local node. |
-| `allowed_hosts` | Exact hostnames without ports. Required on a wildcard bind. |
+| `allowed_hosts` | Optional [server names and IP addresses](mcp.md#server-hostnames-and-addresses). Omit it or use `[]` for automatic detection, including on wildcard listeners. An explicit list replaces discovery. Use exact names or IPs without ports. |
 | `allowed_origins` | Optional exact HTTPS browser origins for authenticated TLS deployments. Empty by default. |
 | `tls` | `cert_file` and `key_file` for MCP. Required for OAuth and by default for remote access. |
 | `auth` | Select `mode: none` for local loopback with `databases`, `mode: token` with `tokens`, or `mode: oauth` with `issuer`, `resource`, `grants` and optional issuer `ca_file`. |

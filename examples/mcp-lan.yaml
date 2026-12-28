@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
 # Disposable lab only. HTTP exposes the token, statements and results on the wire.
-# For an existing node copy only mcp. Edit the hostnames, CIDRs and database.
+# For an existing node copy only mcp. Edit the client CIDRs and database.
 # Run monsterdb token and substitute its token_hash below before starting.
 profile: standalone
 database: scada
@@ -18,7 +18,9 @@ storage:
 mcp:
   enabled: true
   listen: 0.0.0.0:18084
-  allowed_hosts: [linux6, 192.168.1.7]
+  # The server hostname and local IPs are detected automatically.
+  # To use an explicit list instead, include every name or IP clients use.
+  # allowed_hosts: [linux6, 192.168.1.36, db.example.com]
   allow_insecure_http: true
   allowed_cidrs: [192.168.1.0/24]
   auto_approve: true

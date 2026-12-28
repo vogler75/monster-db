@@ -21,7 +21,6 @@ const url = "http://" + address + ":" + port + "/mcp"
 const token = secret()
 const database = "lab"
 mcp.listen = "0.0.0.0:" + port
-mcp.allowed_hosts = [address, "127.0.0.1"]
 mcp.allowed_cidrs = [address + "/32"]
 mcp.auth.tokens[0].token_hash = digest(token)
 mcp.auth.tokens[0].databases = [database]

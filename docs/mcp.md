@@ -42,9 +42,21 @@ The endpoint supports MCP discovery and the earlier initialization handshake. It
 - `token` uses a separate bearer credential per client. Loopback can use plain HTTP. Remote binds require TLS by default. Trusted labs can explicitly enable [LAN HTTP](#token-access-over-lan-http). A client must be able to set the Authorization header.
 - `oauth` uses one external OpenID Connect issuer, signed access tokens and TLS, including on loopback.
 
-Use a dedicated IP and port in `mcp.listen`. Existing HTTP, PostgreSQL, Raft and admin ports stay unchanged. The MCP listener has its own TLS and origin policy. It ignores LAN grants and `network.bind_address`. It checks the destination host and port, rejects forwarded headers and rejects URL queries. A wildcard bind requires `allowed_hosts` with exact names and no ports. A concrete bound IP is accepted automatically. Loopback also accepts `localhost`.
+Use a dedicated IP and port in `mcp.listen`. Existing HTTP, PostgreSQL, Raft and admin ports stay unchanged. The MCP listener has its own TLS and origin policy. It ignores LAN grants and `network.bind_address`. It checks the destination host and port, rejects forwarded headers and rejects URL queries.
 
 Browser access is disabled by default. In authenticated modes with TLS you can set `allowed_origins: [https://console.example.com]`. Use exact HTTPS origins, including a non-default port where needed, with no path or wildcard. GraphQL CORS settings stay independent. Relative certificate and key paths resolve beside the node YAML.
+
+### Server hostnames and addresses
+
+You can omit `mcp.allowed_hosts` on every listener. An empty list also enables automatic detection. MonsterDB checks the HTTP request's destination name or IP against local information. It never resolves a name supplied by the client to decide whether to trust it.
+
+- A wildcard listener such as `0.0.0.0:18084` accepts the operating system hostname and the server's own addresses in the listener's IP family. For example, a node named `linux6` at `192.168.1.36` accepts both `http://linux6:18084/mcp` and `http://192.168.1.36:18084/mcp` in LAN HTTP mode.
+- A specific LAN address accepts that IP and the server hostname. A loopback-only listener keeps the bound IP and `localhost`.
+- Discovery runs at startup. Restart after a hostname or interface change to refresh the list. Plain HTTP on a wildcard listener also recognizes the local address of the current TCP connection.
+
+For a DNS alias, set an explicit list such as `allowed_hosts: [linux6, 192.168.1.36, db.example.com]`. This replaces automatic discovery, so include every name or IP clients use. A specific bound IP remains accepted, as does `localhost` on loopback. Use exact hostnames or IPs without schemes, ports, wildcards or CIDRs. For TLS the certificate must also cover the name or IP used by the client.
+
+`allowed_hosts` controls **server destinations**. The separate `allowed_cidrs` setting controls **client addresses** for LAN HTTP. Omitting `allowed_hosts` never bypasses the network or token checks.
 
 ## Dedicated tokens
 
@@ -81,11 +93,11 @@ Connect to `https://db.example.com:18084/mcp` with `Authorization: Bearer <clien
 **HTTP sends bearer tokens, queries and results in clear text.** Anyone who captures the token can reuse it within the allowed network. Use this option only on a trusted private network. Prefer the TLS configuration above for shared deployments.
 
 1. Run `monsterdb token`. Keep the token private and put only its `token_hash` in the [LAN example](../examples/mcp-lan.yaml).
-2. For an existing node, replace only the top-level `mcp` section. Set `allowed_hosts` to the actual names or IP addresses clients use for the server. Set `allowed_cidrs` to the private IPv4 networks of the **clients**. Use a /32 for one client. The example grants read/write access to `scada`, including schema changes. For a reader omit `auto_approve` and the write scopes.
+2. For an existing node, replace only the top-level `mcp` section. Leave `allowed_hosts` out for automatic detection. Set `allowed_cidrs` to the private IPv4 networks of the **clients**. Use a /32 for one client. The example grants read/write access to `scada`, including schema changes. For a reader omit `auto_approve` and the write scopes.
 3. Run `monsterdb validate --config node.yaml` and restart with `monsterdb serve --config node.yaml`. The listener warns once at startup.
 4. Choose Streamable HTTP, for example `http://linux6:18084/mcp`, with `Authorization: Bearer <token>`. Call `get_status` to verify the grants.
 
-Enable `allow_insecure_http: true` only with `auth.mode: token` and no `tls` or browser origins. Bind a private IPv4 address or `0.0.0.0`. A wildcard requires explicit hosts. The server checks the actual TCP peer and destination before authentication. Both must be private IPv4 addresses and the peer must match a listed CIDR. Loopback requests are excluded in this mode. From the server itself, use its LAN address. Keep the default [loopback example](../examples/mcp.yaml) for local-only HTTP.
+Enable `allow_insecure_http: true` only with `auth.mode: token` and no `tls` or browser origins. Bind a private IPv4 address or `0.0.0.0`. The server checks the actual TCP peer and destination before authentication. Both must be private IPv4 addresses and the peer must match a listed CIDR. Loopback requests are excluded in this mode. From the server itself, use its LAN address. Keep the default [loopback example](../examples/mcp.yaml) for local-only HTTP.
 
 An excluded address, unexpected host, browser origin or forwarded header returns HTTP 403. An allowed client with a missing or incorrect token receives 401. The endpoint accepts no forwarded client addresses. OAuth still requires TLS.
 
