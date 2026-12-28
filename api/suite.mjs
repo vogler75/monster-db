@@ -37,7 +37,7 @@ const suites = {
   bench,
   quick: bench,
   production,
-  all: [...server, "clients", "ui", "active-ui", ...reference],
+  all: [...server, "clients", "ui", "startup", "active-ui", ...reference],
 }
 const name = process.argv[2]
 if (!Object.hasOwn(suites, name)) throw Error("Choose " + Object.keys(suites).join(", "))

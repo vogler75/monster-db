@@ -4,6 +4,7 @@ use super::{
     log::{Disk, FORMAT, err},
 };
 use crate::{
+    activity::{Phase, Startup},
     config::StartupVerification,
     engine::{Applied, Image, State},
     storage::Block,
@@ -60,12 +61,19 @@ impl Manifest {
     /// Load at server start. This can take minutes, in particular if it checksums
     /// every file, so report progress at regular intervals. A quick start only
     /// checks the size of table files and leaves their checksums to the sweep.
-    fn load_reporting(self, disk: &Disk, mode: StartupVerification) -> io::Result<Package> {
+    fn load_reporting(
+        self,
+        disk: &Disk,
+        mode: StartupVerification,
+        startup: &Startup,
+    ) -> io::Result<Package> {
         let full = mode == StartupVerification::Full;
-        let (total, size) = self
-            .image
-            .files()
-            .fold((0u64, 0u64), |(n, sum), f| (n + 1, sum + f.size));
+        let add = |(n, sum): (u64, u64), f: &crate::storage::Segment| (n + 1, sum + f.size);
+        let (total, size) = self.image.files().fold((0, 0), add);
+        let (tables, table_size) = self.image.table_files().fold((0, 0), add);
+        // Retry and delivery files load first and do not report on their own.
+        let done = (total - tables, size - table_size);
+        startup.load(!full, done, (total, size));
         tracing::info!(
             target: LOG,
             "{} {total} Parquet files ({:.1} MiB)",
@@ -76,7 +84,7 @@ impl Manifest {
             },
             mib(size)
         );
-        let progress = Mutex::new((0u64, 0u64, Instant::now()));
+        let reported = Mutex::new(Instant::now());
         let dir = disk.tables();
         let package = self.load_with(disk, &|f| {
             let path = if full {
@@ -84,19 +92,19 @@ impl Manifest {
             } else {
                 f.check_size(&dir)?
             };
-            let mut progress = progress.lock();
-            let (files, bytes, last) = &mut *progress;
-            *files += 1;
-            *bytes += f.size;
+            #[cfg(feature = "test-controls")]
+            crate::faults::slow_start();
+            let (files, bytes) = startup.advance(f.size);
+            let mut last = reported.lock();
             if last.elapsed() >= Duration::from_secs(5) {
                 *last = Instant::now();
                 tracing::info!(
                     target: LOG,
                     "{} {files} of {total} Parquet files ({:.1} of {:.1} MiB, {:.0}%)",
                     if full { "verified" } else { "checked the size of" },
-                    mib(*bytes),
+                    mib(bytes),
                     mib(size),
-                    *bytes as f64 * 100. / size.max(1) as f64
+                    bytes as f64 * 100. / size.max(1) as f64
                 );
             }
             Ok(path)
@@ -167,11 +175,16 @@ pub struct Store {
     pub transfer_index: AtomicU64,
 }
 impl Store {
-    pub fn open(disk: Arc<Disk>, db: &str, mode: StartupVerification) -> io::Result<Arc<Self>> {
+    pub fn open(
+        disk: Arc<Disk>,
+        db: &str,
+        mode: StartupVerification,
+        startup: &Startup,
+    ) -> io::Result<Arc<Self>> {
         let begun = Instant::now();
         let current = disk
             .read::<Manifest>("checkpoint")?
-            .map(|m| m.load_reporting(&disk, mode))
+            .map(|m| m.load_reporting(&disk, mode, startup))
             .transpose()?;
         let (meta, mut state) = current
             .as_ref()
@@ -213,6 +226,7 @@ impl Store {
         // Never install files by directory listing. An interrupted manifest
         // switch can leave a verified, unreachable segment behind. Defer its
         // reclamation until publication, so a resuming peer may still reuse it.
+        startup.enter(Phase::CheckingLeftovers);
         tracing::info!(target: LOG, "checking for leftover files");
         let live = state.files().map(|b| &b.path).collect::<HashSet<_>>();
         let mut retired = HashMap::new();
@@ -551,7 +565,7 @@ mod tests {
             Self { _dir: dir, config }
         }
         fn open(&self, mode: StartupVerification) -> io::Result<Arc<Store>> {
-            Store::open(Disk::open(&self.config)?, "lab", mode)
+            Store::open(Disk::open(&self.config)?, "lab", mode, &Startup::default())
         }
         fn file(&self) -> PathBuf {
             let mut files = std::fs::read_dir(self.config.data_dir.join("tables")).unwrap();

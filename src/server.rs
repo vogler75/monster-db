@@ -1,4 +1,5 @@
 use crate::{
+    activity::Startup,
     auth,
     config::Config,
     engine::Token,
@@ -21,10 +22,11 @@ use axum_server::tls_rustls::RustlsConfig;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::Semaphore, time::sleep};
+use tower::ServiceExt;
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -443,6 +445,35 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
     Ok(r.with_state(app))
 }
 
+/// The console and its progress page, until the full management API is open.
+/// The router stays the same, so no connection is dropped in between.
+fn startup_routes(startup: Arc<Startup>, open: Arc<OnceLock<Router>>) -> Router {
+    let starting: Router = crate::ui::routes()
+        .route(
+            "/ui/startup.json",
+            get(move |req: axum::extract::Request| async move {
+                // Remote peers with a grant have an identity. Others see the login
+                // page only. Loopback without TLS is the local administrator.
+                let details = req.extensions().get::<auth::Identity>().is_some()
+                    || req
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<HttpConnection>>()
+                        .is_some_and(|c| c.peer.ip().is_loopback());
+                ([("cache-control", "no-store")], Json(startup.view(details)))
+            }),
+        )
+        .fallback(|| async {
+            (
+                [("cache-control", "no-store"), ("retry-after", "1")],
+                Error::unavailable("MonsterDB is starting"),
+            )
+        });
+    Router::new().fallback(move |req: axum::extract::Request| {
+        let router = open.get().unwrap_or(&starting).clone();
+        async move { router.oneshot(req).await }
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct HttpConnection {
     pub(crate) peer: std::net::SocketAddr,
@@ -851,7 +882,34 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
         TcpListener::bind(bind.raft),
         TcpListener::bind(bind.admin)
     )?;
-    let node = Replica::new(c.clone(), channels.client, bootstrap).await?;
+    let mut lan = LanAccess::default();
+    if let Some(grant) = &c.anonymous_read_access {
+        lan.read = Some((grant.clone(), auth::Identity::anonymous_read_access(&c)?));
+    }
+    if let Some(grant) = &c.password_access {
+        tracing::warn!(
+            "account logins without TLS are enabled for {:?}. Passwords and data travel unencrypted, so use this only on a trusted network",
+            grant.allowed_cidrs
+        );
+        lan.password = Some(c.clone());
+    }
+    // Loading the data can take minutes. Serve the console meanwhile. The admin
+    // listener never accepts anonymous writes.
+    let mut services = tokio::task::JoinSet::new();
+    let startup = Arc::new(Startup::default());
+    let management = Arc::new(OnceLock::new());
+    services.spawn(http(
+        admin,
+        channels.public.clone(),
+        startup_routes(startup.clone(), management.clone()),
+        lan.clone(),
+        Some(c.clone()),
+    ));
+    tracing::info!(
+        "dashboard available on {}, showing the progress of this start",
+        bind.admin
+    );
+    let node = Replica::new(c.clone(), channels.client, bootstrap, &startup).await?;
     let app = App::new(node.clone());
     tracing::info!(
         "MonsterDB {} node {} listening on HTTP {}, PostgreSQL {}, Raft {}, management {}",
@@ -875,7 +933,7 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
             );
         }
     }
-    let mut services = tokio::task::JoinSet::new();
+    let _ = management.set(admin_routes(app.clone())?);
     if let Some(listener) = mcp {
         services.spawn(listener.serve(app.clone()));
     }
@@ -884,35 +942,15 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
         channels.peer,
         rpc::router(node.clone()).merge(crate::management::peer_routes(app.clone())),
     ));
-    let mut lan = LanAccess::default();
-    if let Some(grant) = &c.anonymous_read_access {
-        lan.read = Some((grant.clone(), auth::Identity::anonymous_read_access(&c)?));
-    }
-    if let Some(grant) = &c.password_access {
-        tracing::warn!(
-            "account logins without TLS are enabled for {:?}. Passwords and data travel unencrypted, so use this only on a trusted network",
-            grant.allowed_cidrs
-        );
-        lan.password = Some(c.clone());
-    }
-    // The admin listener never accepts anonymous writes.
-    let admin_lan = lan.clone();
     if let Some(grant) = &c.anonymous_write_access {
         lan.write = Some((grant.clone(), auth::Identity::anonymous_write_access(&c)?));
     }
     services.spawn(http(
         api,
-        channels.public.clone(),
+        channels.public,
         data_routes(app.clone()),
         lan,
         None,
-    ));
-    services.spawn(http(
-        admin,
-        channels.public,
-        admin_routes(app.clone())?,
-        admin_lan,
-        Some(c.clone()),
     ));
     services.spawn(postgres::listen(
         pg,
@@ -938,4 +976,50 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     node.raft.shutdown().await?;
     result?;
     Ok(node.pair.as_ref().is_some_and(|p| p.restarting()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::Request};
+
+    #[tokio::test]
+    async fn console_opens_before_the_database() {
+        let open = Arc::new(OnceLock::new());
+        let router = startup_routes(Default::default(), open.clone());
+        let get = async |path: &str, access: bool| {
+            let mut req = Request::get(path).body(Body::empty()).unwrap();
+            if access {
+                req.extensions_mut().insert(auth::Identity {
+                    id: "reader".into(),
+                    role: crate::config::Access::Reader,
+                    databases: vec![],
+                });
+            }
+            let r = router.clone().oneshot(req).await.unwrap();
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        };
+        assert_eq!(get("/ui/", false).await.0, StatusCode::OK);
+        let (status, body) = get("/graphql", true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("57P03"), "{body}");
+        assert_eq!(
+            get("/health/ready", false).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            !get("/ui/startup.json", false)
+                .await
+                .1
+                .contains("totalFiles")
+        );
+        assert!(get("/ui/startup.json", true).await.1.contains("totalFiles"));
+
+        let full = Router::new().route("/graphql", axum::routing::get(|| async { "open" }));
+        open.set(full).unwrap();
+        assert_eq!(get("/graphql", false).await.1, "open");
+        assert_eq!(get("/ui/startup.json", true).await.0, StatusCode::NOT_FOUND);
+    }
 }

@@ -1,5 +1,4 @@
 //! Same-origin management console. All resources are packaged with the node.
-use crate::server::App;
 use axum::{
     Router,
     http::header,
@@ -24,7 +23,7 @@ fn asset(mime: &'static str, text: &'static str) -> Response {
     )
         .into_response()
 }
-pub fn routes() -> Router<App> {
+pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     const JS: &str = "text/javascript; charset=utf-8";
     Router::new()
         .route("/", get(home))
@@ -81,6 +80,10 @@ pub fn routes() -> Router<App> {
         .route(
             "/ui/statements.js",
             get(|| async { asset(JS, include_str!("../ui/statements.js")) }),
+        )
+        .route(
+            "/ui/startup.js",
+            get(|| async { asset(JS, include_str!("../ui/startup.js")) }),
         )
         .route(
             "/ui/charts.js",

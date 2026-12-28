@@ -76,6 +76,7 @@ impl Replica {
         config: Arc<Config>,
         client: crate::tls::PeerClients,
         bootstrap: bool,
+        startup: &crate::activity::Startup,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         if bootstrap && config.node_id != 1 && !config.dual() {
@@ -89,7 +90,12 @@ impl Replica {
         if config.pair() {
             super::pair::recover(&config, &disk)?;
         }
-        let store = Store::open(disk.clone(), &config.database, config.startup_verification)?;
+        let store = Store::open(
+            disk.clone(),
+            &config.database,
+            config.startup_verification,
+            startup,
+        )?;
         let net = Transport::new(config.clone(), client);
         if config.pair() {
             net.pair_epoch.store(
@@ -116,6 +122,7 @@ impl Replica {
             ..Default::default()
         }
         .validate()?;
+        startup.enter(crate::activity::Phase::ApplyingLog);
         tracing::info!("starting Raft and applying remaining log entries");
         let raft = Raft::new(
             config.node_id,

@@ -48,6 +48,7 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/receipts.mjs` | Retry history across disk spill, membership change, restart and restore |
 | `node api/clients.mjs` | PostgreSQL drivers and desktop metadata probes |
 | `node api/ui.mjs` | Browser flows and screenshots for large and narrow viewports |
+| `node api/startup.mjs` | Startup progress in the dashboard. `MDB_SLOW_START_MS` delays each loaded file in a test-controls build. |
 | `node api/reference.mjs` | PostgreSQL, InfluxDB, Prometheus and Grafana references |
 | `node api/documents.mjs` | Compare 2,000 generated JSONB pairs with PostgreSQL 17 on the leader, a follower after checkpoint and after a full restart |
 | `node api/parquet.mjs` | Use [PyArrow](../tests/clients/parquet_check.py) to read the stopped replicas independently and verify compression, document metadata, large integers, UTC nanoseconds and exact decimals |

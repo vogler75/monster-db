@@ -38,6 +38,7 @@ import { lineChart } from "./charts.js"
 import { catalog } from "./catalog.js"
 import { editor } from "./editor.js"
 import { statements, refreshStatements } from "./statements.js"
+import { startupProgress, describe, waitForStart } from "./startup.js"
 import { activeActive, writerRole, writerNotice } from "./active-active.js"
 
 const content = $("#content")
@@ -57,7 +58,8 @@ const routes = {
 }
 let inFlight = false,
   active = true,
-  disconnected = false
+  disconnected = false,
+  starting = null
 let selected = null,
   minutes = 5,
   metric = null,
@@ -143,6 +145,7 @@ function uninitialized(cluster) {
     : "This node has not joined a cluster yet. For a new cluster, start only node 1 once with --bootstrap."
 }
 function statusNotice(cluster, pair, localNode) {
+  if (disconnected && starting) return "The database is starting. " + starting + "…"
   if (disconnected) return "Connection lost. Showing the last known state. Reconnecting…"
   if (state.status.activeActive) return writerNotice(state.status.activeActive)
   if (pair) {
@@ -188,7 +191,15 @@ function chrome() {
     (!dual || (dual.connected && dual.acceptingWrites)) &&
     (!pair || pair.state === "IN_SYNC") &&
     cluster.nodes.every((n) => n.health === "HEALTHY")
-  const label = disconnected ? "Disconnected" : healthy ? "Healthy" : valid ? "Degraded" : "No quorum"
+  const label = disconnected
+    ? starting
+      ? "Starting"
+      : "Disconnected"
+    : healthy
+      ? "Healthy"
+      : valid
+        ? "Degraded"
+        : "No quorum"
   $("#cluster-label").replaceChildren(
     span("kicker", dual ? "Active-active" : pair ? "Redundancy pair" : "Cluster"),
     div("cluster-name", icon("network", 18), el("strong", { title: cluster.id }, cluster.id)),
@@ -295,6 +306,11 @@ async function refresh(manual = false) {
       return
     }
     disconnected = true
+    starting = null
+    if (e.code === "STARTING") {
+      const p = await startupProgress().catch(() => null)
+      starting = p ? describe(p) : "Almost ready"
+    }
     chrome()
     if (manual) showError(e)
   } finally {
@@ -973,7 +989,13 @@ window.addEventListener(
   listen(() => refresh())
 )
 try {
-  await connect()
+  try {
+    await connect()
+  } catch (e) {
+    if (e.code !== "STARTING") throw e
+    await waitForStart(content)
+    await connect()
+  }
 } catch (e) {
   if (e.code === "AUTH") login("")
   else

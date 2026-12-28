@@ -318,7 +318,8 @@ pub struct Image {
     pub dual: Option<crate::active::Snapshot>,
 }
 impl Image {
-    pub fn files(&self) -> impl Iterator<Item = &Segment> {
+    /// All files except retry records and the active-active delivery queue.
+    pub(crate) fn table_files(&self) -> impl Iterator<Item = &Segment> {
         self.databases
             .iter()
             .flat_map(|d| &d.tables)
@@ -330,6 +331,9 @@ impl Image {
                     .flat_map(|d| &d.tables)
                     .flat_map(|t| t.runs.iter().map(|r| &r.segment)),
             )
+    }
+    pub fn files(&self) -> impl Iterator<Item = &Segment> {
+        self.table_files()
             .chain(&self.retry_pages.blocks)
             .chain(self.dual.iter().flat_map(|d| d.files()))
     }

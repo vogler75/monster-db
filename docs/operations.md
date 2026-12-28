@@ -286,6 +286,15 @@ Both values build the key index from the files before the node is ready, so `qui
 
 The messages about loading, verification and leftover files use the log target `monsterdb::storage`. The filter `RUST_LOG=monsterdb=info` includes them.
 
+### Progress during startup
+
+The dashboard at `/ui/` is available as soon as the server process runs. While the node opens its data, it shows the current step, the elapsed time and, for the Parquet files, a progress bar with the number and size of files. It opens the overview by itself when the database is ready. A dashboard that was already open shows the progress in its notice bar.
+
+- Until then, all other paths on the management port return HTTP 503 with code `57P03`, including `/health/ready` and `/graphql`. The other ports accept connections but answer only once the node is ready.
+- `GET /ui/startup.json` returns the same progress for scripts, and 404 once the node is ready.
+- With TLS, or without access from the network, only the step, the percentage and the elapsed time are visible. The number and size of files stay hidden, because nobody has signed in yet.
+- If the server stops during startup, for example because of a damaged file, the dashboard says that it does not answer. The log contains the reason.
+
 ### Checkpoints and small files
 
 A checkpoint writes at least one Parquet file for every changed table and UTC day. Frequent checkpoints with slow sensors therefore create files with only a few rows. MonsterDB merges them in two steps.

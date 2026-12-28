@@ -111,7 +111,9 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
             test_controls: false,
         };
         let client = monsterdb::tls::Channels::new(&cfg).unwrap().client;
-        let n = Replica::new(Arc::new(cfg), client, id == 1).await.unwrap();
+        let n = Replica::new(Arc::new(cfg), client, id == 1, &Default::default())
+            .await
+            .unwrap();
         let routes = rpc::router(n.clone());
         let addr = listeners.remove(0);
         tasks.push(tokio::spawn(async move {

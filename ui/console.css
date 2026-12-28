@@ -1154,6 +1154,12 @@ dialog form {
 .login .note {
   margin-top: -14px;
 }
+.startup {
+  width: min(92vw, 460px);
+}
+.startup .note:last-child {
+  margin-top: 0;
+}
 
 /* Query editor */
 .editor-card {

@@ -306,6 +306,16 @@ export async function api(operationName, variables = {}) {
   }
   if ([401, 403].includes(response.status))
     throw Object.assign(Error("The sign-in was rejected."), { code: "AUTH" })
+  if (
+    response.status === 503 &&
+    (
+      await response
+        .clone()
+        .json()
+        .catch(() => null)
+    )?.code === "57P03"
+  )
+    throw Object.assign(Error("MonsterDB is starting."), { code: "STARTING" })
   if (!response.ok)
     throw Object.assign(Error("Management API returned HTTP " + response.status), { code: "HTTP" })
   const { data, errors } = await response.json()
@@ -356,7 +366,7 @@ export async function change(name, body, { reload = true } = {}) {
   try {
     receipt = Object.values(await api(name, { input: { ...body, requestId: key } }))[0]
   } catch (e) {
-    if (!["OFFLINE", "HTTP", "UNAVAILABLE"].includes(e.code)) {
+    if (!["OFFLINE", "STARTING", "HTTP", "UNAVAILABLE"].includes(e.code)) {
       pending.delete(canonical)
       throw e
     }

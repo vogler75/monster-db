@@ -27,6 +27,7 @@
     "test:server": "node suite.mjs server",
     "test:clients": "node clients.mjs",
     "test:ui": "node ui.mjs",
+    "test:startup": "node startup.mjs",
     "test:reference": "node suite.mjs reference",
     "test:password": "node password-access.mjs",
     "test:release": "node release.mjs",

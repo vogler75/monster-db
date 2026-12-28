@@ -21,6 +21,16 @@ pub fn slow_verify() {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
+/// Load the files of a starting server one at a time. HTTP controls are not
+/// open yet, so the delay in milliseconds comes from the environment.
+pub fn slow_start() {
+    static DELAY: std::sync::LazyLock<Option<u64>> =
+        std::sync::LazyLock::new(|| std::env::var("MDB_SLOW_START_MS").ok()?.parse().ok());
+    if let Some(ms) = *DELAY {
+        let _one = VERIFYING.lock();
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
 /// Pretend to be another build.
 static OTHER_VERSION: AtomicBool = AtomicBool::new(false);
 pub fn other_version() -> bool {

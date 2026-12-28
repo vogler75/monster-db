@@ -2,7 +2,7 @@
 
 [Schema](../api/schema.graphql) · [Dashboard operations](../api/examples/dashboard.graphql) · [Example variables](../api/examples/variables.json) · [JSON and SQL](json-sql.md)
 
-Every node exposes the same GraphQL API at `/graphql` on its management port and serves the embedded UI at `/ui/`. The UI uses relative URLs. Give a cluster a stable address in front of the reachable nodes. Keep individual node addresses for direct diagnostics. The local [cluster environment](../tests/cluster/README.md) uses management ports 18083, 18093 and 18103. The test harness can call `GET /cluster/status` independently of GraphQL.
+Every node exposes the same GraphQL API at `/graphql` on its management port and serves the embedded UI at `/ui/`. The UI uses relative URLs. Give a cluster a stable address in front of the reachable nodes. Keep individual node addresses for direct diagnostics. While a node starts, the dashboard shows the [startup progress](operations.md#progress-during-startup). The local [cluster environment](../tests/cluster/README.md) uses management ports 18083, 18093 and 18103. The test harness can call `GET /cluster/status` independently of GraphQL.
 
 ## Active and passive pairs
 
