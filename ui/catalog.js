@@ -33,6 +33,7 @@ import { exportRange, parquetFiles, rowsOverTime } from "./storage.js"
 let current,
   search = "",
   shownKind = "ALL"
+const targets = { DATABASE: "Whole database", TABLE: "One table", QUERY: "Read-only query" }
 const editable = () => {
   const p = state.status.activeActive
   return can("CATALOG_WRITE") && (!p || (p.nodeId === p.catalogOwnerId && p.connected))
@@ -419,7 +420,57 @@ function drop(item, reload) {
   )
 }
 
-async function inspect(target, db, summary, views, tables, reload) {
+// What an Influx database name reaches.
+function inspectInflux(target, db, n, tables, open) {
+  const source = tables.find((t) => t.id === n.tableId)
+  const link = (name) => {
+    const t = tables.find((x) => x.name === name)
+    return t ? button(name, () => open(t), t.kind === "TIME_SERIES" ? "chart" : "table", "small") : mono(name)
+  }
+  const meaning = {
+    DATABASE: "Reaches all of " + db.name + ". Each table is a measurement.",
+    TABLE: "Reaches the table " + source?.name + ". Each value of its column measurement is a measurement.",
+    QUERY: "Reaches the result of a query. Each value of its column measurement is a measurement.",
+  }
+  target.replaceChildren(
+    ...[
+      div(
+        "detail-head",
+        div(
+          "",
+          div("object-name", icon("link", 22), el("h2", null, n.name), pill(targets[n.target])),
+          note(
+            "Influx database · " + (n.readOnly ? "Read only" : "Read and write") + " · Owned by " + db.name
+          )
+        )
+      ),
+      note(meaning[n.target]),
+      n.name === db.name &&
+        n.target !== "DATABASE" &&
+        note(
+          "This name equals its MonsterDB database. Influx clients that use " +
+            db.name +
+            " reach this target instead of one measurement per table."
+        ),
+      n.relations.length > 0 &&
+        section(
+          n.target === "TABLE" ? "Table" : "Reads from",
+          div("influx-relations", ...n.relations.map(link))
+        ),
+      n.statement && section("Query", el("pre", { class: "statement" }, n.statement)),
+      n.columns.length > 0 &&
+        section(
+          "Result columns",
+          table(
+            ["Name", "Type", "Role"],
+            n.columns.map((c) => [mono(c.name), mono(c.dataType), words(c.role)])
+          )
+        ),
+    ].filter(Boolean)
+  )
+}
+
+async function inspect(target, db, summary, { views, tables, influx }, reload, open) {
   const { table: t } = await api("InspectTable", { id: summary.id })
   if (!t) throw Error("This table changed. Refresh the catalog and try again.")
   Object.assign(t, { id: summary.id, kind: summary.kind })
@@ -447,6 +498,12 @@ async function inspect(target, db, summary, views, tables, reload) {
     pill(words(i.state), i.state === "READY" ? "green" : ""),
   ])
   const mapped = views.filter((v) => v.tableId === t.id || v.lookup?.tableId === t.id)
+  // A query can also read this table through a joined measurement.
+  const names = influx.filter(
+    (n) =>
+      n.tableId === t.id ||
+      n.relations.some((r) => r === t.name || mapped.some((v) => v.lookup && v.measurement === r))
+  )
   const tableName = (id) => tables.find((x) => x.id === id)?.name ?? "Unknown"
   const mapping = (list) =>
     list
@@ -541,6 +598,18 @@ async function inspect(target, db, summary, views, tables, reload) {
           "small"
         )
     ),
+    names.length > 0 &&
+      section(
+        "Influx databases",
+        table(
+          ["Name", "Target", "Access"],
+          names.map((n) => [
+            button(n.name, () => open(n), "link", "small"),
+            targets[n.target],
+            n.readOnly ? "Read only" : "Read and write",
+          ])
+        )
+      ),
   ]
   target.replaceChildren(...sections.filter(Boolean))
 }
@@ -570,9 +639,10 @@ export async function catalog(root, reload) {
       },
     }
   )
-  const { tables, views } = await explore(db.id)
+  const { tables, views, influx } = await explore(db.id)
   const detail = div("table-detail")
   const tableList = div("table-list")
+  const influxList = div("influx-list")
   const find = input({
     type: "search",
     value: search,
@@ -609,6 +679,8 @@ export async function catalog(root, reload) {
   const side = div(
     "card explorer",
     div("db-select", icon("db", 19), picker),
+    influx.length > 0 && div("section-head", el("h2", null, "Influx databases"), pill(number(influx.length))),
+    influx.length > 0 && influxList,
     div("section-head", el("h2", null, "Tables"), count),
     kindFilter,
     div("find", icon("search"), find),
@@ -617,10 +689,25 @@ export async function catalog(root, reload) {
   root.replaceChildren(header, div("explorer-grid", side, detail))
   async function pick(t) {
     current = t.id
+    showInflux()
     showTables()
     const next = div("stack")
     detail.replaceChildren(next)
-    await inspect(next, db, t, views, tables, reload)
+    if (t.target) inspectInflux(next, db, t, tables, pick)
+    else await inspect(next, db, t, { views, tables, influx }, reload, pick)
+  }
+  function showInflux() {
+    influxList.replaceChildren(
+      ...influx.map((n) =>
+        button(
+          span("table-label", span("", n.name), el("small", null, targets[n.target])),
+          () => pick(n),
+          "link",
+          "navrow" + (current === n.id ? " selected" : ""),
+          { title: n.name + " · " + targets[n.target], "aria-label": n.name }
+        )
+      )
+    )
   }
   function showTables() {
     const text = search.trim().toLowerCase()
@@ -643,8 +730,10 @@ export async function catalog(root, reload) {
     )
     if (!visible.length) tableList.append(empty(tables.length ? "No matching tables." : "No tables yet."))
   }
-  if (tables.length) await pick(tables.find((t) => t.id === current) || tables[0])
+  const chosen = [...tables, ...influx].find((x) => x.id === current) || tables[0]
+  if (chosen) await pick(chosen)
   else {
+    showInflux()
     showTables()
     detail.append(
       section(db.name, empty("Create a relational or time-series table to get started.", newTable()))

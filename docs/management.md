@@ -47,6 +47,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 |---|---|---|
 | Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, CPU history, node activity, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase`, `RemoveDatabase` | Paginated databases and tables, sizes and estimated row counts. [Dropping a database](operations.md#dropping-a-database) is available through the API and SQL. |
+| Influx databases | `ExploreDatabase` | [Influx database names](architecture.md#influx-database-names) of the selected database with their target and access. Create and drop them with SQL. |
 | Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
 | Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
@@ -58,7 +59,7 @@ The embedded [console](../ui/index.html) loads the same operation catalog as ext
 
 ## Parquet files per table
 
-Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. The table list shows compressed Parquet bytes. The **Parquet files** section is collapsed and shows the number of files and their size. Open it to browse them.
+Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. **Influx databases** lists the names created with `CREATE INFLUX DATABASE`. Select one to see its table or query. A table shows the names that use it, which must be dropped before the table. The table list shows compressed Parquet bytes. The **Parquet files** section is collapsed and shows the number of files and their size. Open it to browse them.
 
 With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them by start time with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
 

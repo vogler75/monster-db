@@ -52,6 +52,8 @@ type Query {
   "Export status from the node that owns the job. Null when it is no longer known."
   exportJob(id: ID!): ExportJob
   measurements(databaseId: ID!, first: Int! = 50, after: String): MeasurementPage!
+  "Names created with CREATE INFLUX DATABASE in this database. The database's own default name is not listed."
+  influxDatabases(databaseId: ID!, first: Int! = 50, after: String): InfluxDatabasePage!
   settings(target: ConfigTarget!): Configuration!
   validateSettings(input: SettingsDraft!): Validation!
   queryJob(id: ID!): QueryJob
@@ -340,6 +342,7 @@ type PageInfo { hasNextPage: Boolean!, endCursor: String }
 type DatabasePage { items: [Database!]!, pageInfo: PageInfo! }
 type TablePage { items: [Table!]!, pageInfo: PageInfo! }
 type MeasurementPage { items: [Measurement!]!, pageInfo: PageInfo! }
+type InfluxDatabasePage { items: [InfluxDatabase!]!, pageInfo: PageInfo! }
 type QueryJobPage { items: [QueryJob!]!, pageInfo: PageInfo! }
 
 type Database {
@@ -523,6 +526,35 @@ type MeasurementLookup {
 }
 
 type LookupKey { columnId: ID!, lookupColumnId: ID! }
+
+enum InfluxTarget {
+  "All tables of the database, one per measurement."
+  DATABASE
+  "One table that holds many measurements."
+  TABLE
+  "A stored read-only query."
+  QUERY
+}
+
+"""A name that Influx clients can send as their database."""
+type InfluxDatabase {
+  id: ID!
+  "The database that owns the name and decides who can use it."
+  databaseId: ID!
+  name: String!
+  target: InfluxTarget!
+  readOnly: Boolean!
+  "Set for the target TABLE."
+  tableId: ID
+  "SQL text for the target QUERY."
+  statement: String
+  "Names of the tables, views and measurements it reads directly. Empty for the target DATABASE."
+  relations: [String!]!
+  "Result columns for the target QUERY, otherwise empty."
+  columns: [InfluxColumn!]!
+}
+
+type InfluxColumn { name: String!, role: ColumnRole!, dataType: DataType! }
 
 type ColumnMapping { columnId: ID!, alias: String! }
 

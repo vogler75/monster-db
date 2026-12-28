@@ -401,6 +401,45 @@ try {
         "PASS dashboard, read-only Influx mapping, all query languages, parameters, chart, pagination and exact JSON export"
       )
       await nav("Databases")
+      assert.equal(await at(".influx-list").count(), 0, "no Influx databases yet")
+      await pg.query("CREATE INFLUX DATABASE plant ON TABLE plant_data")
+      await pg.query("CREATE INFLUX DATABASE lab_alias ON DATABASE lab")
+      await pg.query(
+        "CREATE INFLUX DATABASE plant_ro AS SELECT time, measurement, value FROM plant_data WHERE value > 0"
+      )
+      await page.reload()
+      await nav("Databases")
+      const influxNames = at(".influx-list .navrow")
+      await influxNames.first().waitFor()
+      assert.deepEqual(
+        (await influxNames.allInnerTexts()).map((t) => t.split("\n").map((x) => x.trim())),
+        [
+          ["lab_alias", "Whole database"],
+          ["plant", "One table"],
+          ["plant_ro", "Read-only query"],
+        ]
+      )
+      await click("plant_ro", at(".influx-list"))
+      await at(".table-detail .statement").getByText("WHERE value > 0").waitFor()
+      await at(".table-detail").getByText("Read only · Owned by lab").waitFor()
+      await snap("influx-database")
+      await viewport(390, 844, "influx-database-phone")
+      await page.setViewportSize({ width: 1440, height: 940 })
+      await click("lab_alias", at(".influx-list"))
+      await at(".table-detail").getByText("Each table is a measurement.").waitFor()
+      await click("plant", at(".influx-list"))
+      await click("plant_data", at(".table-detail"))
+      const users = at(".table-detail section").filter({ has: page.getByText("Influx databases") })
+      await users.locator("tbody tr").first().waitFor()
+      assert.equal(await users.locator("tbody tr").count(), 2, "names that use the table")
+      await snap("influx-table")
+      for (const name of ["plant_ro", "plant", "lab_alias"]) await pg.query("DROP INFLUX DATABASE " + name)
+      await pg.query("DROP TABLE plant_data")
+      await page.reload()
+      await nav("Databases")
+      await click("telemetry")
+      assert.equal(await at(".influx-list").count(), 0, "dropped names disappear")
+      console.info("PASS Influx database names with their targets")
       await click("Create database")
       await label("Database name").fill("console_lab")
       await saved("Create database")

@@ -230,9 +230,8 @@ pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Res
     }
     let s = app.node.read().await?;
     match op {
-        "databases" | "tables" | "table" | "segments" | "segmentPeriods" | "measurements" => {
-            catalog::query(&s, id, op, args)
-        }
+        "databases" | "tables" | "table" | "segments" | "segmentPeriods" | "measurements"
+        | "influxDatabases" => catalog::query(&s, id, op, args),
         "settings" | "validateSettings" if id.cluster_admin() => {
             settings::query(&app.node, &s, op, args)
         }

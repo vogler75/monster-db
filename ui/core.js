@@ -339,8 +339,12 @@ export async function explore(db) {
     }
     return result
   }
-  const [tables, views] = await Promise.all([all("tables", "tablesAfter"), all("measurements", "viewsAfter")])
-  return { tables, views }
+  const [tables, views, influx] = await Promise.all([
+    all("tables", "tablesAfter"),
+    all("measurements", "viewsAfter"),
+    all("influxDatabases", "influxAfter"),
+  ])
+  return { tables, views, influx }
 }
 export const issues = (errors) => errors.map((e) => e.code + " · " + e.message).join("\n")
 const pending = new Map()

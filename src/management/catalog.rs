@@ -3,26 +3,29 @@ use super::{
 };
 use crate::{
     engine::{Change, Command, Database},
+    influx::names::{InfluxName, Target},
     schema::{Column, Join, Mapping, Projection, Role, Schema, View},
     sql::ddl,
     table::Table,
     value::Kind,
 };
 
-pub(crate) fn col(s: &Schema, i: usize) -> J {
-    let c = &s.columns[i];
-    let role = match c.role {
+fn role(role: Role) -> &'static str {
+    match role {
         Role::Attribute => "ATTRIBUTE",
         Role::Time => "TIME",
         Role::Tag => "TAG",
         Role::Field => "FIELD",
-    };
+    }
+}
+pub(crate) fn col(s: &Schema, i: usize) -> J {
+    let c = &s.columns[i];
     let policy = |b: bool| if b { "ERROR" } else { "NULL_VALUE" };
     let (precision, scale) = match c.kind {
         Kind::Decimal(p, s) => (Some(p), Some(s)),
         _ => (None, None),
     };
-    json!({"id":s.column_id(i),"name":c.name,"role":role,"dataType":c.kind.api(),"nullable":c.nullable,
+    json!({"id":s.column_id(i),"name":c.name,"role":role(c.role),"dataType":c.kind.api(),"nullable":c.nullable,
         "decimalPrecision":precision,"decimalScale":scale,
         "generatedJson":c.generated.as_ref().map(|p|json!({
             "sourceColumnId":s.column_id(p.source),"path":p.path,"onEmpty":policy(p.error_on_empty),"onError":policy(p.error_on_error)
@@ -78,6 +81,32 @@ pub(crate) fn view(db: &Database, v: &View) -> Result<J> {
         "tags":v.source_tags(s).iter().map(map).collect::<Vec<_>>(),"fields":v.fields.iter().map(map).collect::<Vec<_>>(),
         "lookup":lookup
     }))
+}
+fn influx_name(db: &Database, n: &InfluxName) -> Result<J> {
+    let mut out = json!({
+        "id":n.id,"databaseId":db.id(),"name":n.name,"target":"DATABASE","readOnly":false,
+        "tableId":J::Null,"statement":J::Null,"relations":[],"columns":[],
+    });
+    match &n.target {
+        Target::Database => (),
+        Target::Table(t) => {
+            out["target"] = json!("TABLE");
+            out["tableId"] = json!(db.table(t)?.schema.id);
+            out["relations"] = json!([t]);
+        }
+        Target::Query(q) => {
+            out["target"] = json!("QUERY");
+            out["readOnly"] = json!(true);
+            out["statement"] = json!(q.sql);
+            out["relations"] = json!(q.relations);
+            out["columns"] = q
+                .columns
+                .iter()
+                .map(|c| json!({"name":c.name,"role":role(c.role),"dataType":c.kind.api()}))
+                .collect();
+        }
+    }
+    Ok(out)
 }
 pub(super) fn find_table<'a>(
     s: &'a State,
@@ -190,6 +219,19 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                     .map(|v| view(d, v))
                     .collect::<Result<Vec<_>>>()?
             };
+            Ok(json!({"items":list,"pageInfo":info}))
+        }
+        "influxDatabases" => {
+            let d = database(s, id, str_field(args, "databaseId")?)?;
+            let scope = format!("{op}/{}/{}", d.id(), d.revision);
+            let (r, info) = pagination::page(id, &scope, d.influx.len(), args, None)?;
+            let list = d
+                .influx
+                .values()
+                .skip(r.start)
+                .take(r.len())
+                .map(|n| influx_name(d, n))
+                .collect::<Result<Vec<_>>>()?;
             Ok(json!({"items":list,"pageInfo":info}))
         }
         _ => Err(Error::unsupported("unknown catalog query")),
@@ -442,6 +484,57 @@ mod tests {
         user.databases.clear();
         assert!(query(&snapshot, &user, "segments", &args).is_err());
         assert!(query(&snapshot, &user, "segmentPeriods", &args).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn influx_names_show_their_targets() -> Result<()> {
+        use crate::sql::syntax::{self, Influx, Sql};
+        let mut state = State::initial("lab");
+        let mut user = Identity {
+            id: "reader".into(),
+            role: Access::Reader,
+            databases: vec!["lab".into()],
+        };
+        for (i, sql) in [
+            "CREATE INFLUX DATABASE a_alias ON DATABASE lab",
+            "CREATE INFLUX DATABASE b_table ON TABLE plant_data",
+            "CREATE INFLUX DATABASE c_query AS SELECT time, measurement, value FROM plant_data",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Sql::CreateInflux(name, target) = syntax::one(sql)? else {
+                panic!("{sql}");
+            };
+            assert_eq!(matches!(target, Influx::Query(_)), i == 2);
+            let cmd = ddl::create_influx(&state, "lab", &name, &target).await?;
+            state.apply(&cmd, i as u64 + 1)?;
+        }
+        let args = json!({"databaseId": "db-lab", "first": 2});
+        let page = query(&state, &user, "influxDatabases", &args)?;
+        let (alias, shared) = (&page["items"][0], &page["items"][1]);
+        assert_eq!(alias["target"], "DATABASE");
+        assert_eq!(alias["tableId"], J::Null);
+        assert_eq!(shared["name"], "b_table");
+        assert_eq!(shared["target"], "TABLE");
+        assert_eq!(shared["readOnly"], false);
+        assert_eq!(
+            shared["tableId"],
+            state.table("lab", "plant_data")?.schema.id
+        );
+        let mut next = args.clone();
+        next["after"] = page["pageInfo"]["endCursor"].clone();
+        let last = query(&state, &user, "influxDatabases", &next)?;
+        assert_eq!(last["pageInfo"]["hasNextPage"], false);
+        let mapped = &last["items"][0];
+        assert_eq!(mapped["target"], "QUERY");
+        assert_eq!(mapped["readOnly"], true);
+        assert_eq!(mapped["relations"], json!(["plant_data"]));
+        assert_eq!(mapped["columns"][0]["role"], "TIME");
+        assert_eq!(mapped["columns"][2]["dataType"], "FLOAT64");
+        user.databases = vec!["other".into()];
+        assert!(query(&state, &user, "influxDatabases", &args).is_err());
         Ok(())
     }
 

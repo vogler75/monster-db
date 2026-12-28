@@ -44,7 +44,7 @@ query DatabaseList($after: String) {
   }
 }
 
-query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
+query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String, $influxAfter: String) {
   tables(databaseId: $db, after: $tablesAfter) {
     items { id name kind revision estimatedRows parquetBytes sharedWrites mergePolicy }
     pageInfo { endCursor hasNextPage }
@@ -56,6 +56,10 @@ query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String) {
       fields { alias columnId }
       lookup { tableId keepUnmatched keys { columnId lookupColumnId } tags { alias columnId } }
     }
+    pageInfo { endCursor hasNextPage }
+  }
+  influxDatabases(databaseId: $db, after: $influxAfter) {
+    items { id name target readOnly tableId statement relations columns { name role dataType } }
     pageInfo { endCursor hasNextPage }
   }
 }

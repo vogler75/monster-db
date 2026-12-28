@@ -802,8 +802,18 @@ tbody tr:hover {
   padding-inline: 6px;
   white-space: nowrap;
 }
-.table-list {
+.table-list,
+.influx-list {
   padding: 0 8px 12px;
+}
+.influx-list {
+  border-bottom: 1px solid var(--line);
+}
+.influx-relations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px 22px;
 }
 .button.navrow {
   justify-content: flex-start;
@@ -1542,7 +1552,11 @@ dialog form {
   .explorer {
     max-height: 285px;
   }
-  .table-list {
+  .explorer:has(.influx-list) {
+    max-height: 385px;
+  }
+  .table-list,
+  .influx-list {
     display: flex;
     align-items: flex-start;
     gap: 4px;
