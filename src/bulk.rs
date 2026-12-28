@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 #[cfg(test)]
@@ -447,26 +447,34 @@ impl Table {
         mut need: usize,
         asc: bool,
         cancel: impl Fn() -> bool,
+        mut opened: impl FnMut(i64),
     ) -> Result<()> {
         // Regular and sealed rows are disjoint, so enough rows in either one
         // give a valid boundary. The regular rows are the cheaper ones to count.
-        if !f.by_tag()
-            && let Some(t) = self.regular_bound(f.start, f.end, need, asc)
-        {
+        let regular = if f.by_tag() {
+            self.tagged_bound(f, need, asc, &cancel)
+        } else {
+            self.regular_bound(f.start, f.end, need, asc)
+        };
+        if let Some(t) = regular {
             if asc { f.end = t } else { f.start = t }
         }
+        let holding = self.runs_holding(f);
         let mut probe = f.clone();
         let mut runs = self.runs.range(..=f.end);
-        while let Some((_, run)) = if asc { runs.next() } else { runs.next_back() } {
+        while let Some((start, run)) = if asc { runs.next() } else { runs.next_back() } {
             if cancel() {
                 return Ok(());
+            }
+            if holding.as_ref().is_some_and(|h| !h.contains(start)) {
+                continue;
             }
             if run.meta.end < f.start {
                 if asc { continue } else { break }
             }
             probe.start = f.start.max(run.meta.start);
             probe.end = f.end.min(run.meta.end);
-            if probe.tags.is_empty()
+            if !probe.by_tag()
                 && probe.start == run.meta.start
                 && probe.end == run.meta.end
                 && run.meta.segment.rows < need
@@ -475,8 +483,10 @@ impl Table {
                 continue;
             }
             let mut times = Vec::new();
-            self.bulk_batches(
+            self.held_batches(
                 &probe,
+                holding.as_ref(),
+                &mut opened,
                 &[self
                     .schema
                     .time()
@@ -509,6 +519,28 @@ impl Table {
         &self,
         f: &Filter,
         cols: &[usize],
+        emit: impl FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<()> {
+        self.counted_batches(f, cols, |_| (), emit)
+    }
+    /// Also reports the start of each run whose file is opened.
+    pub(crate) fn counted_batches(
+        &self,
+        f: &Filter,
+        cols: &[usize],
+        opened: impl FnMut(i64),
+        emit: impl FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<()> {
+        self.held_batches(f, self.runs_holding(f).as_ref(), opened, cols, emit)
+    }
+    /// Reads only the runs in `holding`, or all of them if it is unknown which
+    /// ones have matching tags.
+    fn held_batches(
+        &self,
+        f: &Filter,
+        holding: Option<&HashSet<i64>>,
+        mut opened: impl FnMut(i64),
+        cols: &[usize],
         mut emit: impl FnMut(RecordBatch) -> Result<bool>,
     ) -> Result<()> {
         if self.runs.is_empty() || f.start > f.end {
@@ -528,6 +560,7 @@ impl Table {
             .range(..=f.end)
             .rev()
             .take_while(|(_, r)| r.meta.end >= f.start)
+            .filter(|(start, _)| holding.is_none_or(|h| h.contains(start)))
         {
             let time = f.start > r.meta.start || f.end < r.meta.end;
             let tags = f.by_tag();
@@ -552,6 +585,7 @@ impl Table {
                 }
                 continue;
             }
+            opened(r.meta.start);
             let reader = ParquetRecordBatchReaderBuilder::try_new(r.block.checked_file(false)?)
                 .map_err(Error::internal)?;
             let mut needed = cols.to_vec();

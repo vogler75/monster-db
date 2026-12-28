@@ -237,6 +237,19 @@ impl Joined {
             .index_of(name)
             .is_ok_and(|i| matches!(self.origins[i], Origin::Lookup(_)))
     }
+    /// A filter in terms of the scan below, if it only reads source columns.
+    pub(super) fn source_filter(&self, f: &Expr) -> DfResult<Option<Expr>> {
+        for c in f.column_refs() {
+            if self.lookup_column(&c.name) {
+                return Ok(None);
+            }
+        }
+        self.rename(f, |i| match self.origins[i] {
+            Origin::Source(i) => self.source.table().schema.columns[i].name.clone(),
+            Origin::Lookup(_) => unreachable!("checked above"),
+        })
+        .map(Some)
+    }
     fn rename(&self, e: &Expr, to: impl Fn(usize) -> String) -> DfResult<Expr> {
         Ok(e.clone()
             .transform(|e| {
@@ -529,11 +542,8 @@ impl TableProvider for Joined {
             if columns.is_empty() {
                 continue;
             }
-            if columns.iter().all(|o| matches!(o, Origin::Source(_))) {
-                below.push(self.rename(f, |i| match self.origins[i] {
-                    Origin::Source(i) => self.source.table().schema.columns[i].name.clone(),
-                    Origin::Lookup(_) => unreachable!("checked above"),
-                })?);
+            if let Some(f) = self.source_filter(f)? {
+                below.push(f);
             } else if columns.iter().all(|o| matches!(o, Origin::Lookup(_))) {
                 tests.push(self.rename(f, |i| self.schema.field(i).name().clone())?);
             }

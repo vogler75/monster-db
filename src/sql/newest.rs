@@ -18,7 +18,7 @@ use datafusion::{
     },
     datasource::source_as_provider,
     logical_expr::{
-        Expr, LogicalPlan, Operator, TableScan, lit,
+        Expr, LogicalPlan, TableScan, lit,
         logical_plan::{Distinct, FetchType, Filter as Where, SkipType},
     },
     prelude::SessionContext,
@@ -42,8 +42,8 @@ struct Series {
     path: Vec<usize>,
     time: Column,
     table: Table,
-    start: i64,
-    end: i64,
+    /// Time range and tags of the scan. A window holds rows that pass these.
+    filter: Filter,
 }
 pub(super) struct Newest {
     plan: LogicalPlan,
@@ -158,17 +158,13 @@ impl Series {
         if need as u64 > self.table.rows / 2 {
             return Ok(None);
         }
-        let mut f = Filter {
-            start: self.start,
-            end: self.end,
-            ..Filter::default()
-        };
+        let mut f = self.filter.clone();
         self.table
-            .bound_time_scan(&mut f, need, ascending, cancelled)?;
+            .bound_time_scan(&mut f, need, ascending, cancelled, |_| ())?;
         Ok(if ascending {
-            (f.end < self.end).then_some(f.end)
+            (f.end < self.filter.end).then_some(f.end)
         } else {
-            (f.start > self.start).then_some(f.start)
+            (f.start > self.filter.start).then_some(f.start)
         })
     }
     fn new(scan: &TableScan, column: usize, path: &[usize]) -> Option<Self> {
@@ -187,34 +183,22 @@ impl Series {
         if source.column(joined, &time.name) != table.schema.time() {
             return None;
         }
-        let (mut start, mut end) = (i64::MIN, i64::MAX);
-        for f in &scan.filters {
-            if let Expr::BinaryExpr(e) = f
-                && let (
-                    Expr::Column(c),
-                    Expr::Literal(ScalarValue::TimestampNanosecond(Some(t), _), _),
-                ) = (e.left.as_ref(), e.right.as_ref())
-                && c.name == time.name
-            {
-                // Inclusive bounds may keep one instant too many. The filter
-                // itself stays in the plan.
-                match e.op {
-                    Operator::Gt | Operator::GtEq => start = start.max(*t),
-                    Operator::Lt | Operator::LtEq => end = end.min(*t),
-                    Operator::Eq => {
-                        start = start.max(*t);
-                        end = end.min(*t);
-                    }
-                    _ => (),
-                }
-            }
-        }
+        // Rows that fail these cannot be part of the result. The filters stay
+        // in the plan, which also checks the ones that are not known here.
+        let filters = match joined {
+            Some(j) => scan
+                .filters
+                .iter()
+                .filter_map(|f| j.source_filter(f).ok().flatten())
+                .collect(),
+            None => scan.filters.clone(),
+        };
+        let filter = source.filter(&filters);
         Some(Self {
             path: path.to_vec(),
             time,
             table,
-            start,
-            end,
+            filter,
         })
     }
 }

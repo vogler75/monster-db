@@ -216,7 +216,7 @@ CREATE MEASUREMENT plant ON readings
 - **Relational sources** work too. Add `TIME column` before `TAGS`. The rules above for existing SQL tables still apply.
 - **Protection.** Neither table can be dropped before `DROP MEASUREMENT plant`. In SQL the measurement shares its namespace with tables.
 
-A query loads the lookup table first, up to 1,000,000 rows. A filter that requires a lookup value turns into the set of matching source tags, which narrows the scan of the time series. Tag lists and the newest rows with `ORDER BY time DESC LIMIT n` use the same shortcuts as the time series itself. For the newest rows of one site, the query reads [growing time windows](compatibility.md#newest-and-oldest-rows) until it finds enough of them.
+A query loads the lookup table first, up to 1,000,000 rows. A filter that requires a lookup value turns into the set of matching source tags, which narrows the scan of the time series. Tag lists and the newest rows with `ORDER BY time DESC LIMIT n` use the same shortcuts as the time series itself. For the newest rows of one site, the query reads [growing time windows](compatibility.md#newest-and-oldest-rows) until it finds enough of them. Filters on the tags of the time series itself make these windows smaller.
 
 ### Index strategy
 

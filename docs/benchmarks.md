@@ -37,7 +37,7 @@ The [read-only benchmark](../scripts/bench_scada.py) used 2,616,735,926 readings
 
 The time index is an ordered map of disjoint segment intervals. Within an imported segment rows are ordered primarily by tag. For a simple time sort and literal limit, the reader walks from the relevant end and probes timestamps and any equality tag predicate to locate the boundary. It retains all ties for the SQL sort, skips disjoint row groups, and merges regular rows. No files need rewriting. The optimization requires a single native scan with direct columns, supported tag equalities and a combined limit and offset of at most 65,536. Other shapes retain normal planning.
 
-The first request for the newest ten took 17.72 ms. The dashboard API also returned ten rows in 12.14 ms of server job time. These are local results with a warm filesystem cache. For repeatable ordering at equal timestamps add the remaining series keys to the sort. A tag absent from recent history may still require many file probes.
+The first request for the newest ten took 17.72 ms. The dashboard API also returned ten rows in 12.14 ms of server job time. These are local results with a warm filesystem cache. For repeatable ordering at equal timestamps add the remaining series keys to the sort. A tag absent from recent history required many file probes until [files without the tag were skipped](#newest-row-of-a-rarely-written-tag).
 
 Run from the repository root with the Python client dependencies in [scada-import.md](scada-import.md).
 
@@ -71,9 +71,30 @@ These are seven-run medians after one warm-up, including response decoding. SQL 
 python scripts/limited.py 384 bench_tags.py
 ```
 
-The directory stores actual tag combinations and their membership in each immutable segment. InfluxQL can use it for tag predicates and fully covered time segments. Partial segments still require reading the matching rows. SQL uses it for simple DISTINCT projections of tag columns, optionally sorted or limited. Regular writes are merged from the pinned live table. SQL filters, arbitrary expressions, field predicates and unsupported shapes retain normal scans.
+The directory stores actual tag combinations and their membership in each immutable segment. InfluxQL can use it for tag predicates and fully covered time segments. Partial segments still require reading the matching rows. SQL uses it for simple DISTINCT projections of tag columns, optionally sorted or limited. Regular writes are merged from the pinned live table. SQL filters on tags use it to [skip files](#newest-row-of-a-rarely-written-tag). Arbitrary expressions, field predicates and unsupported shapes retain normal scans.
 
 Each node builds its own checksummed cache in the background. Matching segment hashes allow reuse after restart and incremental extension on append. The cache is disposable. Missing or corrupt files trigger reconstruction. The reader falls back to scans while building or if the estimated directory exceeds its 32 MiB budget.
+
+### Newest row of a rarely written tag
+
+Measured on 2026-12-28 with one shared table `events` of 2,352,592,245 rows in 5,317 imported files and 277 measurements. The last row of `PV.Calc.BurnWatt` is from 2024-04-10, so about 2,500 newer files do not contain it. Every query sorts by `time DESC` with `LIMIT 1` and has no time range.
+
+| Newest row of | Before | With skipped files |
+| --- | ---: | ---: |
+| `PV.Calc.BurnWatt` | 30 s timeout | 23 ms |
+| `PV.Calc.BurnWatt`, `value IS NOT NULL` | 30 s timeout | 25 ms |
+| A measurement that does not exist | 24,324 ms | 14 ms |
+| `Meter_Input.Watt`, written often | 38 ms | 26 ms |
+| `Meter_Input.Watt`, `value IS NOT NULL` | 99 ms | 39 ms |
+| No tag filter | 80 ms | 53 ms |
+
+Counting the 371,757 rows of `PV.Calc.BurnWatt` since April 2024 took 22,619 ms before and 321 ms after. For the first query, `EXPLAIN ANALYZE` reports one imported file read and about 5,320 skipped.
+
+Both servers were **debug builds** on the same laptop (12th Gen Intel Core i5-1240P, Windows 11), so compare the columns with each other and not with release builds elsewhere on this page. The values are medians of five runs over one local PostgreSQL connection with a warm file cache. Cases that took longer than 12 seconds ran once. The older server ran an earlier build of `main`, so the two may also differ in unrelated changes. Its first request after the start took 185 ms.
+
+```powershell
+python scripts/bench_newest.py
+```
 
 ## Native Parquet import
 

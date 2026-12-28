@@ -122,7 +122,17 @@ FROM events JOIN tags ON events.tag = tags.name
 ORDER BY events.time DESC LIMIT 10;
 ```
 
-This works with column aliases, filters, joins, `DISTINCT`, `UNION ALL` and views, for up to 65,536 rows including `OFFSET`. The time column of the series must be the first sort column, without an expression around it. Window functions and aggregates that do not group by this column read all rows. If fewer than `n` rows match, the query reads the whole series, so add a time range when you search for rare values.
+This works with column aliases, filters, joins, `DISTINCT`, `UNION ALL` and views, for up to 65,536 rows including `OFFSET`. The time column of the series must be the first sort column, without an expression around it. Window functions and aggregates that do not group by this column read all rows.
+
+**Filters on tags** keep this fast, even if the tag was last written years ago. With `=`, `IN` or `LIKE 'text%'` on a plain tag column, the windows hold only rows with matching tags, and [imported files](bulk-import.md) without them are skipped:
+
+```sql
+SELECT time, value FROM events
+WHERE measurement = 'PV.Calc.BurnWatt' AND value IS NOT NULL
+ORDER BY time DESC LIMIT 1;
+```
+
+Other conditions, such as `value IS NOT NULL` or `value > 100`, are checked on the rows that were read. If fewer than `n` rows match, the query reads all rows with these tags, or the whole series without a tag filter. Add a time range when you search for rare values. After an import, a query opens every file until the server has indexed the tags in the background. [EXPLAIN ANALYZE](management.md#query-plan) shows how many files were skipped.
 
 ### Limits
 

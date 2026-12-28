@@ -11,7 +11,7 @@ use datafusion::arrow::array::{Array, StringArray};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Write,
     path::Path,
     sync::{Arc, OnceLock},
@@ -184,6 +184,62 @@ impl Table {
         }
         self.directory.set(Some(index)).ok();
         Ok(())
+    }
+
+    /// Start times of the sealed runs with a series that passes the tag
+    /// predicates. Nothing without such predicates or without a directory,
+    /// then every run has to be read.
+    pub(crate) fn runs_holding(&self, f: &Filter) -> Option<HashSet<i64>> {
+        #[cfg(feature = "test-controls")]
+        if crate::scan_stats::forced() {
+            return None;
+        }
+        if !f.by_tag() {
+            return None;
+        }
+        let index = self.directory.get()?.as_ref()?;
+        if index.runs.len() != self.runs.len() {
+            return None;
+        }
+        let tags = self.schema.indices(Role::Tag).collect::<Vec<_>>();
+        let place = |i: usize| tags.binary_search(&i).ok();
+        // An absent tag is the empty string here and in the row filter.
+        let equal = f
+            .tags
+            .iter()
+            .map(|(&i, v)| Some((place(i)?, v)))
+            .collect::<Option<Vec<_>>>()?;
+        let patterns = f
+            .patterns
+            .iter()
+            .map(|(i, re, positive)| Some((place(*i)?, re, *positive)))
+            .collect::<Option<Vec<_>>>()?;
+        let sets = f
+            .sets
+            .iter()
+            .map(|(i, set)| Some((place(*i)?, set)))
+            .collect::<Option<Vec<_>>>()?;
+        let wanted = index
+            .series
+            .iter()
+            .map(|s| {
+                equal.iter().all(|&(i, v)| &s[i] == v)
+                    && patterns
+                        .iter()
+                        .all(|&(i, re, positive)| re.is_match(&s[i]) == positive)
+                    && sets
+                        .iter()
+                        .all(|&(i, set)| !s[i].is_empty() && set.contains(&s[i]))
+            })
+            .collect::<Vec<_>>();
+        Some(
+            self.runs
+                .keys()
+                .zip(&index.runs)
+                .filter(|(_, (_, ids))| ids.iter().any(|&id| wanted[id as usize]))
+                .map(|(&start, _)| start)
+                .collect(),
+        )
     }
 
     /// Emit one representative per series for complete segments. For a time

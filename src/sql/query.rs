@@ -477,7 +477,7 @@ pub async fn select(db: &Database, sql: &str, limit: usize) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engine::State, ingest};
+    use crate::{engine::State, ingest, table::Filter};
     #[tokio::test]
     async fn select_documents() {
         let state = State::initial("lab");
@@ -746,6 +746,7 @@ mod tests {
                 };
                 let scan = plan.lines().find(|l| l.contains("table=events")).unwrap();
                 assert!(!scan.contains("output_rows=4.00 K"), "{plan}");
+                assert!(!scan.contains("imported_files"), "{plan}");
             }
             // The tags are combined with OR only on the same column.
             let out = select(
@@ -779,6 +780,11 @@ mod tests {
         }
         for i in 0..50 {
             points += &format!("other,tag=a value={i} {}\n", 69_000 + i * 60);
+        }
+        // Only the oldest row of this tag has a value.
+        for i in 0..5 {
+            let field = if i == 0 { "value" } else { "extra" };
+            points += &format!("events,tag=empty,n=n0 {field}=1 {}\n", 69_994 + i);
         }
         for t in ["a", "b", "rare"] {
             points += &format!("tags,name={t} alias=\"{t}{t}\" 0\n");
@@ -836,6 +842,37 @@ mod tests {
             ),
             (
                 "SELECT time AS t, sum(value) AS value FROM events GROUP BY time",
+                "t",
+                true,
+            ),
+            // Windows hold rows of the wanted tags only.
+            (
+                "SELECT time AS t, value FROM events WHERE tag = 'rare'",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE tag = 'rare' AND value IS NOT NULL",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE tag = 'empty' AND value IS NOT NULL",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE tag IN ('rare', 'b') AND value % 5 = 1",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE tag = 'a' AND time < TIMESTAMP '1970-01-01T10:00:00Z' AND value IS NOT NULL",
+                "t",
+                true,
+            ),
+            (
+                "SELECT time AS t, value FROM events WHERE tag = 'missing' AND value IS NOT NULL",
                 "t",
                 true,
             ),
@@ -918,5 +955,50 @@ mod tests {
             .unwrap();
         // 40,000 rows end at 69,993 seconds, with 34 or 35 rows a minute.
         assert!(bound > 68_000 * 1_000_000_000, "{bound}");
+
+        // For a tag the boundary is exact and ignores deleted rows.
+        let mut table = table.clone();
+        let tag = table.schema.idx("tag").unwrap();
+        let time = table.schema.time().unwrap();
+        let newest = table
+            .scan(&Filter::default(), &table.columns())
+            .unwrap()
+            .into_iter()
+            .filter(|r| r[tag].text() == Some("a"))
+            .max_by_key(|r| match r[time] {
+                Value::Time(t) => t,
+                _ => unreachable!("time column"),
+            })
+            .unwrap();
+        let key = table.schema.key(&newest).unwrap();
+        table.put(&key, None, 2);
+        let times = |name: &str| {
+            let mut times = table
+                .scan(&Filter::default(), &[tag, time])
+                .unwrap()
+                .iter()
+                .filter(|r| r[0].text() == Some(name))
+                .map(|r| match r[1] {
+                    Value::Time(t) => t,
+                    _ => unreachable!("time column"),
+                })
+                .collect::<Vec<_>>();
+            times.sort_unstable();
+            times
+        };
+        for name in ["a", "rare", "missing"] {
+            let f = Filter {
+                tags: [(tag, name.to_owned())].into(),
+                ..Filter::default()
+            };
+            let times = times(name);
+            for need in [1, 3, 5, 6, 5000] {
+                let oldest = times.get(need - 1).copied();
+                let latest = times.len().checked_sub(need).map(|i| times[i]);
+                let bound = |asc| table.tagged_bound(&f, need, asc, || false);
+                assert_eq!(bound(true), oldest, "{name} {need}");
+                assert_eq!(bound(false), latest, "{name} {need}");
+            }
+        }
     }
 }

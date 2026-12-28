@@ -161,6 +161,7 @@ The query editor shows how long the server worked on a query, without the way to
 
 - **Reading a table** is usually the largest part. `selected_by` in its details lists the columns that limit what is read, such as `time` and a tag. Filters on other columns apply only after reading. If a tag of your `WHERE` clause is missing there, the scan reads the rows of all tags. This happens if the tag is inside a function or combined with another column by `OR`.
 - **Rows** of a table read are the rows that left it, before the filter above.
+- **Imported files.** For a time series with [bulk history](bulk-import.md), the text output shows `imported_files_read` and `imported_files_skipped`. A file is skipped if its time range or its tags cannot match. Files that were opened only to find the newest or oldest rows can be missing from the count.
 - Times add up the work of parallel workers. They can exceed the run time.
 - **Explain** runs the query with its row limit and timeout, but returns only the plan. `EXPLAIN` without `ANALYZE` shows the steps without running them.
 

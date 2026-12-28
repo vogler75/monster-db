@@ -142,6 +142,10 @@ async fn arbitrary_column_order_and_nullable_tags() {
 }
 
 fn fixture() -> (tempfile::TempDir, State) {
+    tagged([["A", "A", "B", "B"]; 3])
+}
+/// Three sealed files, each with four rows of the given tags.
+fn tagged(tags: [[&str; 4]; 3]) -> (tempfile::TempDir, State) {
     let dir = tempfile::tempdir().unwrap();
     let schema = Schema::new(
         "readings",
@@ -164,7 +168,7 @@ fn fixture() -> (tempfile::TempDir, State) {
             .map(|c| columnar::arrow_field(c, false))
             .collect::<Vec<_>>(),
     ));
-    for start in [0, 100, 200] {
+    for (start, tags) in [0, 100, 200].into_iter().zip(tags) {
         let batch = RecordBatch::try_new(
             fields.clone(),
             vec![
@@ -177,7 +181,7 @@ fn fixture() -> (tempfile::TempDir, State) {
                     ])
                     .with_timezone("UTC"),
                 ),
-                Arc::new(StringArray::from(vec!["A", "A", "B", "B"])),
+                Arc::new(StringArray::from(tags.to_vec())),
                 Arc::new(StringArray::from(vec!["x"; 4])),
                 Arc::new(StringArray::from(vec!["1"; 4])),
                 Arc::new(Float64Array::from(vec![1., 2., 3., 4.])),
@@ -306,6 +310,178 @@ async fn discovery_uses_persisted_series_and_keeps_real_time_boundaries() {
             .await
             .is_err()
     );
+}
+
+/// Tag filters open only the files that the directory lists for their series.
+#[tokio::test]
+async fn tag_filters_skip_files_without_the_tag() {
+    let (_dir, mut state) = tagged([
+        ["A", "A", "B", "B"],
+        ["A", "A", "C", "C"],
+        ["A", "A", "C", "C"],
+    ]);
+    let id = crate::auth::Identity {
+        id: "test".into(),
+        role: crate::config::Access::Reader,
+        databases: vec!["lab".into()],
+    };
+    // Only the first file has the tag B, and none has Z.
+    let sql = [
+        "select time, value from readings where tag='B' order by time desc limit 1",
+        "select time, value from readings where tag='B' order by time desc limit 9",
+        "select time, value from readings where tag='B' order by time limit 1 offset 1",
+        "select time, value from readings where tag='B' and type='x' order by time",
+        "select count(*), sum(value) from readings where tag='B' and value > 3",
+        "select count(*), sum(value) from readings where tag in ('B','Z')",
+        "select count(*), sum(value) from readings where tag like 'B%'",
+        "select time from readings where tag='Z' order by time desc limit 1",
+        "select time from readings where tag='A' and type='missing'",
+        "select time, value from readings where tag='B' and value is not null order by time desc limit 1",
+        "select time, value from readings where tag='B' and value < 4 order by time desc limit 1",
+        "select time, value from readings where tag in ('B','Z') order by time desc limit 2",
+        "select time from readings where tag='Z' and value is not null order by time desc limit 1",
+    ];
+    let influx = [
+        r#"SELECT last(value) FROM readings WHERE "tag" = 'B'"#,
+        r#"SELECT count(value) FROM readings WHERE "tag" =~ /^B/"#,
+    ];
+    let ask = async |state: &State| {
+        let db = state.database("lab").unwrap();
+        let mut out = vec![];
+        for text in sql {
+            out.push(select(db, text, 100).await.map(|o| o.rows));
+        }
+        for text in influx {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            out.push(
+                crate::influx::execute(state, &id, "lab", text, &cancel)
+                    .await
+                    .map(|r| r[0].iter().flat_map(|s| s.data.rows.clone()).collect()),
+            );
+        }
+        out
+    };
+    let readings = |state: &mut State| {
+        let db = state.databases.get_mut("lab").unwrap();
+        db.tables.get("readings").unwrap().clone()
+    };
+    // A live row of the same tag is newer than all files.
+    let db = state.databases.get_mut("lab").unwrap();
+    let table = db.tables.get_mut("readings").unwrap();
+    let row = [V::Time(400), V::Text("B".into()), V::Text("x".into())]
+        .into_iter()
+        .chain([V::Text("1".into()), V::Float(5.)])
+        .collect::<Vec<_>>();
+    let key = table.schema.key(&row).unwrap();
+    table.put(&key, Some(Arc::new(row)), 1000);
+
+    let expected = ask(&state)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(expected[0], [[V::Time(400), V::Float(5.)]]);
+    assert_eq!(expected[1].len(), 3);
+    assert_eq!(expected[5], [[V::Int(3), V::Float(12.)]]);
+    assert!(expected[7].is_empty() && expected[8].is_empty());
+
+    let table = readings(&mut state);
+    table.build_tags(|_| {}).unwrap();
+    let holding = |re: &str, positive| {
+        let f = Filter {
+            patterns: vec![(1, regex::Regex::new(re).unwrap(), positive)],
+            ..Filter::default()
+        };
+        let mut runs = Vec::from_iter(table.runs_holding(&f).unwrap());
+        runs.sort_unstable();
+        runs
+    };
+    assert_eq!(holding("B", true), [1]);
+    assert_eq!(holding("A|C", false), [1]);
+    assert_eq!(holding("A|B", false), [101, 201]);
+    assert!(holding("A|B|C", false).is_empty());
+    for run in table.runs.values().skip(1) {
+        std::fs::remove_file(&run.block.path).unwrap();
+    }
+    let found = ask(&state).await;
+    let failed = found
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.as_ref().err().map(|e| (i, e)))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "opened a file without the tag: {failed:?}"
+    );
+    for (i, rows) in found.into_iter().enumerate() {
+        assert_eq!(rows.unwrap(), expected[i], "query {i}");
+    }
+    for (query, read, skipped) in [
+        ("where tag='B'", 1, 2),
+        ("where tag='B' order by time limit 1 offset 1", 1, 2),
+        ("where tag='B' order by time desc limit 1", 0, 3),
+        ("where tag='Z'", 0, 3),
+    ] {
+        let db = state.database("lab").unwrap();
+        let sql = format!("explain analyze select time, value from readings {query}");
+        let rows = select(db, &sql, 10).await.unwrap().rows;
+        let plan = rows[0][1].text().unwrap();
+        for metric in [
+            format!("imported_files_read={read}"),
+            format!("imported_files_skipped={skipped}"),
+        ] {
+            assert!(plan.contains(&metric), "{query}: {plan}");
+        }
+    }
+    // Without a directory every file counts, so the missing ones are noticed.
+    let db = state.databases.get_mut("lab").unwrap();
+    db.tables.get_mut("readings").unwrap().directory = Default::default();
+    // Two queries need none of them. A live row answers the first one, and the
+    // oldest file has enough rows for the ascending one.
+    let found = ask(&state).await;
+    let answered = (0..found.len())
+        .filter(|&i| found[i].is_ok())
+        .collect::<Vec<_>>();
+    assert_eq!(answered, [0, 2]);
+    for i in answered {
+        assert_eq!(found[i].as_ref().unwrap(), &expected[i]);
+    }
+}
+
+/// Files from before a tag was added hold none of its values.
+#[tokio::test]
+async fn a_later_tag_skips_older_files() {
+    use crate::sql::{ddl, syntax};
+    let (_dir, mut state) = tagged([
+        ["A", "A", "B", "B"],
+        ["A", "A", "C", "C"],
+        ["A", "A", "C", "C"],
+    ]);
+    let sql = syntax::one("ALTER TABLE readings ADD TAG COLUMN area").unwrap();
+    let cmd = ddl::prepare(&state, "lab", &sql).unwrap().1.unwrap();
+    let index = state.index + 1;
+    state.apply(&cmd, index).unwrap();
+    let table = &state.databases["lab"].tables["readings"];
+    table.build_tags(|_| {}).unwrap();
+    for run in table.runs.values().skip(1) {
+        std::fs::remove_file(&run.block.path).unwrap();
+    }
+    let db = state.database("lab").unwrap();
+    for (filter, times) in [
+        ("area='north'", vec![]),
+        ("area in ('north','south')", vec![]),
+        ("area='north' and value is not null", vec![]),
+        ("tag='B'", vec![9]),
+        ("tag='B' and area is null", vec![9]),
+    ] {
+        let sql = format!("select time from readings where {filter} order by time desc limit 1");
+        let rows = select(db, &sql, 10).await.unwrap().rows;
+        let times = times
+            .into_iter()
+            .map(|t| vec![V::Time(t)])
+            .collect::<Vec<_>>();
+        assert_eq!(rows, times, "{filter}");
+    }
 }
 
 #[tokio::test]

@@ -33,7 +33,7 @@ use datafusion::{
     common::tree_node::TreeNodeRecursion,
     physical_plan::{PhysicalExpr, StatisticsArgs},
 };
-use std::{cell::Cell, sync::Arc, time::Instant};
+use std::{cell::Cell, collections::HashSet, sync::Arc, time::Instant};
 
 #[derive(Clone, Debug)]
 struct TimeLimit {
@@ -247,10 +247,6 @@ impl Source {
                 return None;
             }
         }
-        // Only sealed files have an index for one tag from the newest row back.
-        if table.runs.is_empty() && !predicates.is_empty() {
-            return None;
-        }
         source
             .time_limit
             .set(TimeLimit {
@@ -293,7 +289,7 @@ impl Source {
             ..Self::new(t)
         }
     }
-    fn filter(&self, filters: &[Expr]) -> Filter {
+    pub(super) fn filter(&self, filters: &[Expr]) -> Filter {
         let schema = &self.table.schema;
         let mut f = Filter::default();
         let mut key = vec![Value::Null; schema.columns.len()];
@@ -653,7 +649,24 @@ impl PartitionStream for ReadPartition {
         // The reader also waits for the steps above it, which is not its time.
         let time = MetricBuilder::new(&metrics).subset_time("read_time", 0);
         let count = MetricBuilder::new(&metrics).output_rows(0);
+        // Tag discovery reads a directory instead of the imported files.
+        let files = (!table.runs.is_empty() && !distinct_tags).then(|| {
+            let read = MetricBuilder::new(&metrics).counter("imported_files_read", 0);
+            let skipped = MetricBuilder::new(&metrics).gauge("imported_files_skipped", 0);
+            skipped.set(table.runs.len());
+            (read, skipped)
+        });
         stream.spawn_blocking(move || {
+            // The search for the time range and the read can open the same file.
+            let mut seen = HashSet::new();
+            let mut opened = |run: i64| {
+                if let Some((read, skipped)) = &files
+                    && seen.insert(run)
+                {
+                    read.add(1);
+                    skipped.sub(1);
+                }
+            };
             let begun = Cell::new(Instant::now());
             let send = |batch: RecordBatch| {
                 time.add_elapsed(begun.get());
@@ -665,12 +678,18 @@ impl PartitionStream for ReadPartition {
             if let Some(hint) = time_limit {
                 filter.tags.extend(hint.tags);
                 table
-                    .bound_time_scan(&mut filter, hint.rows, hint.ascending, || tx.is_closed())
+                    .bound_time_scan(
+                        &mut filter,
+                        hint.rows,
+                        hint.ascending,
+                        || tx.is_closed(),
+                        &mut opened,
+                    )
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
             }
             if !distinct_tags {
                 table
-                    .bulk_batches(&filter, &cols, |batch| Ok(send(batch)))
+                    .counted_batches(&filter, &cols, &mut opened, |batch| Ok(send(batch)))
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
             }
             let emit = |rows: Vec<crate::value::Row>| {

@@ -597,6 +597,56 @@ impl Table {
         }
         None
     }
+    /// The same for the rows that pass the tag predicates, from the key index
+    /// alone. Days without such a series cost one test per series.
+    pub(crate) fn tagged_bound(
+        &self,
+        f: &Filter,
+        mut need: usize,
+        asc: bool,
+        cancel: impl Fn() -> bool,
+    ) -> Option<i64> {
+        use std::ops::Bound::Included;
+        if f.start > f.end {
+            return None;
+        }
+        let mut parts = self
+            .parts
+            .range(f.start.div_euclid(DAY)..=f.end.div_euclid(DAY));
+        while let Some((_, part)) = if asc { parts.next() } else { parts.next_back() } {
+            if cancel() {
+                return None;
+            }
+            let mut times = vec![];
+            for prefix in part.series.iter().filter(|p| f.matches_series(p)) {
+                let key = |t| {
+                    let mut bytes = prefix.to_vec();
+                    bytes.extend(crate::schema::signed(t));
+                    bytes
+                };
+                let (first, last) = (key(f.start), key(f.end));
+                let mut keys = part
+                    .index
+                    .range::<_, [u8]>((Included(first.as_slice()), Included(last.as_slice())));
+                // No series contributes more than `need` rows to the result.
+                let mut left = need;
+                while left > 0
+                    && let Some((key, entry)) = if asc { keys.next() } else { keys.next_back() }
+                {
+                    if !matches!(entry.location, Location::Deleted) {
+                        times.extend(unsigned_time(key));
+                        left -= 1;
+                    }
+                }
+            }
+            if times.len() >= need {
+                let at = if asc { need - 1 } else { times.len() - need };
+                return Some(*times.select_nth_unstable(at).1);
+            }
+            need -= times.len();
+        }
+        None
+    }
     pub fn bytes(&self) -> u64 {
         self.files().map(|b| b.meta.size).sum()
     }
