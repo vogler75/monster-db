@@ -75,7 +75,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         id: "changes",
         syntax: "CREATE TABLE t (..., PRIMARY KEY (...)) | ALTER TABLE t ADD COLUMN name type | INSERT INTO t (columns) VALUES (...) | INSERT INTO t SELECT ... | UPDATE t SET col=value [WHERE ...] | DELETE FROM t [WHERE ...] | CREATE DATABASE name | DROP DATABASE name",
-        result: "Preview, then APPLIED, REJECTED or PENDING with a request ID. A pending attempt may already be committed. Check get_operation on the original writer. Only a separate operator can approve. New nullable columns start as SQL NULL. No foreign keys or arbitrary secondary indexes.",
+        result: "Preview, then APPLIED, REJECTED or PENDING with a request ID. A pending attempt may already be committed. Check get_operation on the original writer. New nullable columns start as SQL NULL. No foreign keys or arbitrary secondary indexes.",
         permissions: "catalog.read and data.read plus the operation grant. Relational rows use the primary key. Use PostgreSQL for explicit transaction boundaries. Active-active uses row clocks for eligible data and restricts schema changes.",
         related: &["time", "influx", "views"],
         title: "Relational DML, tables and databases",
@@ -93,7 +93,7 @@ const TOPICS: &[Topic] = &[
         id: "views",
         syntax: "CREATE [OR REPLACE] VIEW v [(columns)] AS query | DROP VIEW [IF EXISTS] v | CREATE MEASUREMENT name ON source [LEFT JOIN lookup ON ...] [TIME time_col] TAGS (...) FIELDS (...) | DROP MEASUREMENT name",
         result: "A named SQL view fixes its output columns and tracks dependencies. Replacement may append columns. It must preserve existing names, order and types. Each relational measurement needs a non-null timestamp and TEXT NOT NULL tags that together cover its primary key. A time-series table has a native measurement. To add a joined measurement select at least one TEXT lookup tag and equate every lookup primary-key column with a same-type source column.",
-        permissions: "data.read and catalog.write to publish. catalog.drop to remove. A new SQL view may be preauthorized. Replacement always requires approval.",
+        permissions: "data.read and catalog.write to publish. catalog.drop to remove.",
         related: &["query", "time", "influx"],
         title: "CREATE VIEW, UNION ALL and measurement mappings",
         description: r#"CREATE [OR REPLACE] VIEW name AS SELECT ... stores a read-only query over objects of the current database. Use list_objects with TIME_SERIES, follow every cursor and compare column signatures before generating a UNION ALL. Use source labels, explicit projections and typed NULL placeholders for mixed values. Preserve all tags and fields. More than 64 set operations require pure UNION ALL. Columns are fixed even with *. Newly created tables require explicit regeneration. Replacement can only append columns. No parameters, system catalogs, cycles, materialization or CASCADE. Time filters on direct source columns can reach storage. The view reflects live rows. CREATE MEASUREMENT maps time, tags and fields onto an existing table, optionally with a lookup join. Dropping a mapping preserves its source. Use catalog.write, catalog.drop and the connected active-active catalog owner where applicable. See influx."#,

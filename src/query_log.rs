@@ -95,9 +95,7 @@ impl QueryLog {
         self.capacity
     }
     pub fn begin(&self, origin: Origin, sql: &str, parameters: usize) -> Running {
-        // MCP audits record metadata only. SQL text, literals and failure
-        // details from an agent never enter the optional statement log.
-        if self.capacity == 0 || origin.user.starts_with("__mdb_mcp_") {
+        if self.capacity == 0 {
             return Running(None);
         }
         let sql = sql.trim();
@@ -154,7 +152,15 @@ impl Running {
                 elapsed: entry.begun.elapsed(),
                 state,
                 rows,
-                error: error.map(|e| (e.code.to_string(), shorten(&e.message, MAX_ERROR))),
+                error: error.map(|e| {
+                    // Engine messages can echo a bound value. Keep only the code for MCP.
+                    let message = if entry.origin.source == "mcp" {
+                        "MCP statement failed".into()
+                    } else {
+                        shorten(&e.message, MAX_ERROR)
+                    };
+                    (e.code.to_string(), message)
+                }),
             });
         }
     }
@@ -185,7 +191,9 @@ impl Viewer<'_> {
                 } else {
                     // Anonymous readers can share their name with the local
                     // administrator.
-                    !e.origin.admin && e.origin.user == self.user
+                    !e.origin.admin
+                        && e.origin.user == self.user
+                        && (e.origin.source != "mcp" || self.databases.contains(&e.origin.database))
                 }
             })
             .cloned()
@@ -239,6 +247,26 @@ mod tests {
         off.begin(origin("a", true, "lab"), "SELECT 1", 0)
             .finish(&Ok(Output::default()));
         assert!(seen(&off, "a", true, &[]).is_empty());
+    }
+
+    #[test]
+    fn mcp_log_respects_current_database_grants_and_masks_errors() {
+        let log = QueryLog::new(4);
+        for db in ["lab", "other"] {
+            let mut who = origin("__mdb_mcp_token_example", false, db);
+            who.source = "mcp";
+            log.begin(who, "SELECT $1", 1)
+                .fail(&Error::invalid("secret binding"));
+        }
+        assert_eq!(
+            seen(&log, "__mdb_mcp_token_example", false, &["lab".into()]),
+            [1]
+        );
+        let list = log.list.lock();
+        assert_eq!(
+            list.entries[0].end().unwrap().error.as_ref().unwrap().1,
+            "MCP statement failed"
+        );
     }
 
     #[test]

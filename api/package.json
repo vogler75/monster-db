@@ -8,6 +8,7 @@
     "test:mcp": "node mcp.mjs && node mcp-fixture.mjs && node mcp-oauth.mjs && node mcp-replication.mjs",
     "test:mcp-strict": "node mcp-replication.mjs strict",
     "test:mcp-scada": "node mcp-scada.mjs",
+    "test:mcp-lan": "node mcp-lan.mjs",
     "test:pair-secure": "node secure.mjs --pair",
     "test:pair": "node pair.mjs --small",
     "test:active-active": "node active-active.mjs --small",

@@ -193,6 +193,7 @@ function copyProject(stage) {
     "examples/haproxy.cfg",
     "examples/standalone.yaml",
     "examples/mcp.yaml",
+    "examples/mcp-lan.yaml",
     "examples/standalone-lan.yaml",
     "examples/standalone-password.yaml",
     "examples/cluster.yaml",

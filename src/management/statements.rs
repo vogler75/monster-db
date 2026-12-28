@@ -246,8 +246,8 @@ pub(crate) async fn prepare(
     Ok((out.tag, backend.change.into_inner()))
 }
 
-/// Submit exactly the approved writes. Never evaluate predicates or INSERT SELECT
-/// a second time after the reviewer has seen a target and a row count.
+/// Submit exactly the prepared writes. Never evaluate predicates or INSERT SELECT
+/// a second time after the client has seen a target and a row count.
 pub(crate) async fn submit(
     app: &App,
     id: &Identity,

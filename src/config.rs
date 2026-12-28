@@ -102,7 +102,16 @@ impl PasswordAccess {
         lan_connection(&self.allowed_cidrs, peer, local)
     }
 }
-fn lan_connection(networks: &[ipnet::Ipv4Net], peer: IpAddr, local: IpAddr) -> bool {
+pub(crate) fn valid_lan_networks(networks: &[ipnet::Ipv4Net]) -> bool {
+    !networks.is_empty()
+        && networks.iter().all(|net| {
+            net.addr() == net.network()
+                && net.network().is_private()
+                && net.broadcast().is_private()
+        })
+}
+
+pub(crate) fn lan_connection(networks: &[ipnet::Ipv4Net], peer: IpAddr, local: IpAddr) -> bool {
     matches!(local, IpAddr::V4(v) if v.is_private())
         && matches!(peer, IpAddr::V4(v) if v.is_private() && networks.iter().any(|net| net.contains(&v)))
 }
@@ -462,13 +471,7 @@ impl Config {
             ),
         ] {
             let Some(networks) = networks else { continue };
-            if networks.is_empty()
-                || networks.iter().any(|net| {
-                    net.addr() != net.network()
-                        || !net.network().is_private()
-                        || !net.broadcast().is_private()
-                })
-            {
+            if !valid_lan_networks(&networks) {
                 return Err(Error::invalid(format!(
                     "{name}.allowed_cidrs requires one or more private IPv4 networks with zero host bits"
                 )));

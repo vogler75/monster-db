@@ -1,7 +1,7 @@
 // Client-side example only. The server sees ordinary catalog calls, SELECT and DDL.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { call, discover, execution, query, review, timed } from "./mcp-client.mjs"
+import { call, discover, execution, query, timed } from "./mcp-client.mjs"
 
 const quoted = (name) => '"' + name.replaceAll('"', '""') + '"'
 const label = (s) => "'" + s.replaceAll("'", "''") + "'"
@@ -42,7 +42,7 @@ export function union(items) {
     })
     .join(" UNION ALL ")
 }
-export async function combine(c, operator, reviewer, database, name, replace = false, compare) {
+export async function combine(c, database, name, replace = false, compare) {
   const help = await call(c, "get_sql_help", { topic: "views" })
   assert.match(help.topics[0].description, /UNION ALL/)
   const tables = await discover(c, database, "TIME_SERIES", 37)
@@ -61,10 +61,8 @@ export async function combine(c, operator, reviewer, database, name, replace = f
     timeoutMs: limits.changeTimeoutMs,
   })
   assert.equal(prepared.target, name)
-  if (replace) assert.equal(prepared.approvalRequired, true)
   const sources = tables.map((t) => t.name).sort()
   assert.deepEqual(prepared.effects[0].dependencies.toSorted(), sources)
-  if (prepared.approvalRequired) await review(operator, reviewer, prepared)
   const applied = await call(c, "execute_change", execution(prepared))
   timed(applied)
   assert.equal(applied.state, "APPLIED")

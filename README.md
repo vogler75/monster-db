@@ -108,7 +108,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='la
 
 The optional [MCP server](docs/mcp.md) lets a client learn the SQL dialect, inspect time-series and relational tables, run SQL, InfluxQL and PromQL, and explain query plans. For example, ask it to find a meter's numeric field, calculate one-minute averages for yesterday and report the server execution time.
 
-Start with the [read-only loopback example](examples/mcp.yaml) and connect over Streamable HTTP at `http://127.0.0.1:18084/mcp`. MCP is disabled until configured. To let a client change data or schema, grant explicit scopes and set up [independent review](docs/mcp.md#safely-change-data-or-schema).
+Start with the [read-only loopback example](examples/mcp.yaml) and connect over Streamable HTTP at `http://127.0.0.1:18084/mcp`. MCP is disabled until configured. For bearer tokens on a trusted test LAN, see [LAN HTTP](docs/mcp.md#token-access-over-lan-http). To let a client change data or schema, grant explicit scopes and enable [`mcp.auto_approve`](docs/mcp.md#safely-change-data-or-schema).
 
 ## Under the hood
 
@@ -161,7 +161,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Import historical measurements | [Native Parquet import](docs/bulk-import.md) · [SCADA examples](docs/scada-import.md) |
 | Chart rows, download Parquet files or export a time range | [Rows over time](docs/management.md#rows-over-time) · [Exports](docs/management.md#export-a-time-range) |
 | Automate the console or explore the API | [Management](docs/management.md) · [API files](api/) |
-| Connect an AI client or review its changes | [MCP server and tool reference](docs/mcp.md) · [MCP tests](docs/testing.md#mcp-server) |
+| Connect an AI client and configure its grants | [MCP server and tool reference](docs/mcp.md) · [MCP tests](docs/testing.md#mcp-server) |
 | Choose a replication mode or understand dashboard roles | [Clustering and two-node redundancy](docs/replication-modes.md) |
 | Operate, back up or restore a cluster | [Operations](docs/operations.md) |
 | Ingest at two disconnected sites and reconcile | [Active-active guide](docs/active-active.md) · [Acceptance tests](plans/active-active.md) |

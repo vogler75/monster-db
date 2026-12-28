@@ -329,7 +329,7 @@ async fn start_inner(
             admin: id.admin(),
             database: db.name.clone(),
             language,
-            source: "api",
+            source: if permits.is_some() { "mcp" } else { "api" },
             ..Default::default()
         },
         statement,

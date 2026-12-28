@@ -10,7 +10,6 @@ import {
   grant,
   listener,
   query,
-  review,
   secret,
   timed,
   writer,
@@ -39,17 +38,12 @@ const execute = (n, p, fail = false) => call(n.mcp, "execute_change", execution(
 const operation = (n, p) => call(n.mcp, "get_operation", { ...db, requestId: p.requestId })
 async function run(size, settings, test, controls = false) {
   const lab = await Lab.create({ size, controls, settings: { ...settings, checkpoint_seconds: 600 } })
-  const reviewer = secret(),
-    token = secret()
+  const token = secret()
   try {
     for (const n of lab.nodes) {
-      n.url = await listener(
-        n,
-        [grant("builder", token, [...writer, "monitor"], ["lab"], { preauthorize: ["insert"] })],
-        reviewer
-      )
-      n.apply = (s) => change(n.mcp, n.admin + "/mcp", reviewer, "lab", s)
-      n.approve = (p) => review(n.admin + "/mcp", reviewer, p)
+      n.url = await listener(n, [grant("builder", token, [...writer, "monitor"], ["lab"])])
+      n.apply = (s) => change(n.mcp, "lab", s)
+
       n.client = async () => {
         await n.mcp?.close()
         n.mcp = await connect(n.url, token)

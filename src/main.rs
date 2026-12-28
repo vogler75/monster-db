@@ -123,6 +123,8 @@ enum Action {
     /// table from a file written by export.
     Import(client::ImportArgs),
     /// Verify node configuration, TLS files and optional MCP policy without binding ports.
+    /// Plaintext LAN MCP requires allow_insecure_http: true, allowed_cidrs and token mode.
+    /// MCP writes require auto_approve: true and explicit change scopes.
     Validate {
         /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]

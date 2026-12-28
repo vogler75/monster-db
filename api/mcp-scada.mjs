@@ -57,10 +57,8 @@ node.config.data_dir = dataPath
 node.config.checkpoint_seconds = 600
 const database = config.database,
   d = { database }
-const key = secret(),
-  reviewer = secret(),
-  operator = node.admin + "/mcp"
-const endpoint = await listener(node, [grant("scada_test", key, writer, [database])], reviewer)
+const key = secret()
+const endpoint = await listener(node, [grant("scada_test", key, writer, [database])])
 const suffix = randomUUID().replaceAll("-", "").slice(0, 12)
 const view = "mcp_test_all_" + suffix
 const machine = "mcp_test_assets_" + suffix
@@ -100,7 +98,7 @@ function memory() {
   return null
 }
 const apply = async (sql, params) => {
-  const receipt = await change(c, operator, reviewer, database, sql, params)
+  const receipt = await change(c, database, sql, params)
   // Only clean up objects created by this invocation, in reverse dependency order.
   const own = sql.match(/^CREATE (TABLE|MEASUREMENT) (\w+) /)
   if (own && [machine, alias, lookup].includes(own[2])) cleanup.add("DROP " + own[1] + " " + own[2])
@@ -292,7 +290,7 @@ try {
     "SCADA aligned day verified against PostgreSQL and histogram. Empty rolling window preserved. Peak working set so far",
     memory()
   )
-  const summaryView = await combine(c, operator, reviewer, database, view, false, async (args, explain) => {
+  const summaryView = await combine(c, database, view, false, async (args, explain) => {
     await compare("union_plan_first", args, explain, true)
     await compare("union_plan_warm", args, await query(c, args, "explain_sql"), true)
   })
@@ -385,7 +383,7 @@ try {
       2
     )
   )
-  console.log("SCADA copy passed reads, composition, approvals, DML, restart and cleanup")
+  console.log("SCADA copy passed reads, composition, plans, DML, restart and cleanup")
 } finally {
   for (const drop of [...cleanup].reverse()) {
     try {

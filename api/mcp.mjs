@@ -1,4 +1,4 @@
-// Real protocol client, separate authenticated operator, and independent SQL/HTTP oracles.
+// Real protocol client and independent SQL/HTTP oracles.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -16,7 +16,6 @@ import {
   listener,
   query,
   reader,
-  review,
   secret,
   startChecked,
   timed,
@@ -100,19 +99,16 @@ async function local(lab, n) {
     await c.close()
     await n.kill()
   }
-  const reviewer = secret()
+
   n.config.mcp.auth.scopes = writer
-  await listener(n, undefined, reviewer, { auth: n.config.mcp.auth })
+  await listener(n, undefined, { auto_approve: true, auth: n.config.mcp.auth })
   await startChecked(n, false)
   const localWriter = await connect("http://" + n.config.mcp.listen + "/mcp")
   try {
-    const operator = n.admin + "/mcp"
     const p = await call(localWriter, "prepare_change", write("CREATE TABLE disposable (id INT PRIMARY KEY)"))
-    assert.ok(p.approvalRequired)
-    await call(localWriter, "execute_change", execution(p), true)
-    await review(operator, reviewer, p)
+    assert.ok(!("approvalRequired" in p))
     assert.equal((await call(localWriter, "execute_change", execution(p))).state, "APPLIED")
-    await change(localWriter, operator, reviewer, "lab", "DROP TABLE disposable")
+    await change(localWriter, "lab", "DROP TABLE disposable")
   } finally {
     await localWriter.close()
     await n.kill()
@@ -122,8 +118,7 @@ async function local(lab, n) {
 async function test() {
   const lab = await Lab.create({ size: 1, controls: false })
   const [n] = lab.nodes
-  const reviewer = secret(),
-    key = secret(),
+  const key = secret(),
     student = secret(),
     watch = secret(),
     second = secret(),
@@ -137,24 +132,19 @@ async function test() {
   let endpoint
   try {
     await local(lab, n)
-    endpoint = await listener(
-      n,
-      [
-        grant("builder", key, full, ["lab"], {
-          database_targets: ["plant"],
-          preauthorize: ["insert", "create_view"],
-        }),
-        grant("analyst", student),
-        grant("monitor", watch, ["monitor"], []),
-        grant("other", second, writer),
-        grant("limited", limited, [...reader, "data.write"]),
-      ],
-      reviewer
-    )
-    const operator = n.admin + "/mcp"
+    endpoint = await listener(n, [
+      grant("builder", key, full, ["lab"], {
+        database_targets: ["plant"],
+      }),
+      grant("analyst", student),
+      grant("monitor", watch, ["monitor"], []),
+      grant("other", second, writer),
+      grant("limited", limited, [...reader, "data.write"]),
+    ])
+
     n.config.query_log = { entries: 200 }
     await startChecked(n, false)
-    for (const bad of [undefined, secret(), reviewer])
+    for (const bad of [undefined, secret()])
       assert.equal(
         (await fetch(endpoint, { headers: bad ? { Authorization: "Bearer " + bad } : {} })).status,
         401
@@ -200,36 +190,22 @@ async function test() {
     )
     console.log("MCP grants, client discovery, typed schemas and shared SQL reference passed")
 
-    const apply = (sql, params) => change(c, operator, reviewer, "lab", sql, params)
+    const apply = (sql, params) => change(c, "lab", sql, params)
     const prepare = (sql, extra) => call(c, "prepare_change", write(sql, extra))
     const select = (sql, extra) => query(r, read(sql, extra))
     const verify = (requestId) => call(c, "get_operation", { ...db, requestId })
     const pg = await n.pg()
     const create = write("CREATE TABLE machines (id TEXT PRIMARY KEY,properties JSONB)")
     const plan = await call(c, "prepare_change", create)
-    assert.equal(plan.approvalRequired, true)
     assert.equal(plan.target, "machines")
     const run = execution(plan)
     await assert.rejects(call(c, "execute_change", { ...run, confirmed: true }))
     await assert.rejects(call(c, "execute_change", { ...run, statement: "DROP TABLE machines" }))
-    await call(c, "execute_change", run, true)
     await call(other, "execute_change", run, true)
     assert.equal((await verify(plan.requestId)).state, "UNKNOWN")
     assert.equal((await call(c, "list_objects", db)).items.length, 0)
-    const url = operator + "/approvals/" + plan.planId
-    assert.ok(!(await fetch(url, { headers: { Authorization: "Bearer " + key } })).ok)
-    const decide = async (digest) =>
-      fetch(url, {
-        method: "POST",
-        headers: { Authorization: "Bearer " + reviewer, "Content-Type": "application/json" },
-        body: JSON.stringify({ approve: true, digest }),
-      })
-    assert.ok(!(await decide("incorrect")).ok)
-    const approval = await review(operator, reviewer, plan)
-    assert.deepEqual(approval.requester, { mode: "token", id: "builder" })
-    assert.deepEqual(approval.requiredScopes, ["catalog.read", "data.read", "catalog.write"])
-    assert.ok(!plan.requester)
-    assert.ok(!(await decide(plan.digest)).ok)
+    assert.deepEqual(plan.requiredScopes, ["catalog.read", "data.read", "catalog.write"])
+    assert.equal((await fetch(n.admin + "/mcp/approvals/" + plan.planId)).status, 404)
     const concurrent = await Promise.all([call(c, "execute_change", run), call(c, "execute_change", run)])
     assert.equal(concurrent.filter((x) => x.replayed).length, 1)
     const receipt = await verify(plan.requestId)
@@ -252,9 +228,7 @@ async function test() {
       await call(other, "get_operation", request, true)
     }
     assert.equal(JSON.parse(Buffer.from(fragments.join(""), "base64")).statement, text)
-    await review(operator, reviewer, wide, false)
-    await review(operator, reviewer, drop, false)
-    await call(c, "execute_change", execution(drop), true)
+    assert.equal(drop.requiredScope, "catalog.drop")
     for (const statement of [
       "BEGIN",
       "SET TIME ZONE 'UTC'",
@@ -268,7 +242,6 @@ async function test() {
     const params = bind(["TEXT", keyValue], ["JSONB", '{"model":"t1"}'])
     const input = write("INSERT INTO machines (id, properties) VALUES ($1, $2)", { parameters: params })
     const insert = await call(c, "prepare_change", input)
-    assert.equal(insert.approvalRequired, false)
     assert.equal((await pg.query("SELECT * FROM machines")).rows.length, 0)
     await call(
       c,
@@ -283,15 +256,12 @@ async function test() {
     const update = await prepare("UPDATE machines SET properties=$1 WHERE id=$2", {
       parameters: bind(["JSONB", '{"model":"t2"}'], ["TEXT", keyValue]),
     })
-    assert.equal(update.approvalRequired, true)
-    assert.equal((await review(operator, reviewer, update)).parameters[1].value, keyValue)
     assert.equal((await call(c, "execute_change", execution(update))).affectedRows, "1")
     assert.deepEqual((await pg.query("SELECT properties->>'model' AS model FROM machines")).rows, [
       { model: "t2" },
     ])
     const stale = await prepare("DELETE FROM machines")
     assert.ok(stale.warnings.some((w) => w.includes("WHERE")))
-    await review(operator, reviewer, stale)
     await apply("CREATE TABLE copy (id TEXT PRIMARY KEY,properties JSONB)")
     await call(c, "execute_change", execution(stale), true)
     assert.equal((await apply("INSERT INTO copy SELECT * FROM machines")).affectedRows, "1")
@@ -315,16 +285,15 @@ async function test() {
       true
     )
     const obsolete = await prepare("DROP DATABASE plant")
-    await review(operator, reviewer, obsolete)
     await pg.query("DROP DATABASE plant")
     await pg.query("CREATE DATABASE plant")
-    // Both empty databases have catalog revision 1. The previous approval
+    // Both empty databases have catalog revision 1. The previous plan
     // must not allow the recreated database to be destroyed.
     const wrongPlant = await call(c, "execute_change", execution(obsolete), true)
     assert.equal(wrongPlant.error.code, "STALE_PLAN")
     await apply("DROP DATABASE plant")
     console.log(
-      "MCP immutable approvals, receipts, typed DML, JSONB, stale schema rejection and native DDL passed"
+      "MCP immutable plans, receipts, typed DML, JSONB, stale schema rejection and native DDL passed"
     )
 
     const seriesSql =
@@ -353,8 +322,7 @@ async function test() {
       ["INT64", "9223372036854775807"]
     )
     const first = await prepare(point, { parameters: values })
-    assert.ok(first.approvalRequired && first.warnings.some((w) => w.includes("overwrite")))
-    await review(operator, reviewer, first)
+    assert.ok(first.warnings.some((w) => w.includes("overwrite")))
     await call(c, "execute_change", execution(first))
     await apply('INSERT INTO "Input.Watt" (time,"Type","value") VALUES ($1,$2,2.25)', values.slice(0, 2))
     assert.deepEqual((await select('SELECT time,"Type","value",quality,site FROM "Input.Watt"')).rows, [
@@ -463,7 +431,6 @@ async function test() {
     await apply(alias)
     const shared = await prepare("CREATE INFLUX DATABASE plant_events ON TABLE events TAGS (site)")
     assert.ok(shared.warnings.some((w) => w.includes("creates")))
-    await review(operator, reviewer, shared)
     await call(c, "execute_change", execution(shared))
     await n.lp("pump,site=plant value=11.0 1735689600", "s", "plant_events")
     await apply("CREATE INFLUX DATABASE plant_ro AS SELECT time, measurement, site, value FROM events")
@@ -483,28 +450,42 @@ async function test() {
     await apply("DROP INFLUX DATABASE plant_alias")
     assert.equal((await select("SELECT value FROM events")).rows[0][0], 11)
     const redirect = await prepare("CREATE INFLUX DATABASE lab ON TABLE events")
-    assert.ok(redirect.approvalRequired && redirect.warnings.some((w) => w.includes("Redirects")))
-    await review(operator, reviewer, redirect, false)
+    assert.ok(redirect.warnings.some((w) => w.includes("Redirects")))
     const newView = await prepare("CREATE VIEW machine_names AS SELECT id FROM machines")
-    assert.equal(newView.approvalRequired, false)
     await call(c, "execute_change", execution(newView))
     const repl = await prepare("CREATE OR REPLACE VIEW machine_names AS SELECT id,properties FROM machines")
-    assert.ok(repl.approvalRequired)
-    await review(operator, reviewer, repl)
     await call(c, "execute_change", execution(repl))
     assert.ok((await discover(c, "lab", "SQL_VIEW")).some((v) => v.name === "machine_names"))
     assert.equal((await select("SELECT * FROM machine_names")).rows[0][0], keyValue)
     const blocked = await call(c, "prepare_change", write("DROP TABLE machines"), true)
     assert.equal(blocked.error.sqlState, "2BP01")
-    const adminLog = (await pg.query("SELECT user_name,sql FROM monsterdb.query_log")).rows
+    const adminLog = (
+      await pg.query(
+        "SELECT user_name,sql,state,language,parameter_count,row_count,error_message FROM monsterdb.query_log WHERE source = 'mcp'"
+      )
+    ).rows
     assert.ok(adminLog.length > 0)
+    assert.ok(adminLog.every((x) => x.user_name.startsWith("__mdb_mcp_")))
+    assert.ok(!JSON.stringify(adminLog).includes(keyValue))
+    assert.equal(adminLog.filter((x) => x.sql === create.statement).length, 1)
     assert.ok(
-      !adminLog.some(
-        (x) =>
-          x.user_name.startsWith("__mdb_mcp_") || x.sql.includes("machine_names") || x.sql.includes(keyValue)
+      adminLog.some(
+        (x) => x.sql === input.statement && Number(x.parameter_count) === 2 && Number(x.row_count) === 1
       )
     )
-    assert.deepEqual((await select("SELECT sql FROM monsterdb.query_log")).rows, [])
+    assert.ok(adminLog.some((x) => x.sql === typedQuery && x.state === "succeeded"))
+    assert.ok(adminLog.some((x) => x.state === "failed" && x.error_message === "MCP statement failed"))
+    assert.deepEqual(new Set(adminLog.map((x) => x.language)), new Set(["sql", "influxql", "promql"]))
+    const own = (await select("SELECT sql FROM monsterdb.query_log")).rows.flat()
+    assert.ok(own.includes(typedQuery) && !own.includes(create.statement))
+    const { sqlStatements } = await n.data(
+      '{ sqlStatements(search:"machine_names"){items { source statement } } }'
+    )
+    assert.ok(
+      sqlStatements.items.some(
+        (x) => x.source === "MCP" && x.statement.startsWith("CREATE VIEW machine_names")
+      )
+    )
     console.log(
       "MCP direct InfluxQL/PromQL parity, tag discovery, lookup measurements, mappings and views passed"
     )
@@ -523,10 +504,9 @@ async function test() {
     assert.equal(durable.timingAvailable, false)
     await call(c, "get_query_page", { ...db, handle: before.handle }, true)
     const log = await readFile(join(n.dir, "server.log"), "utf8")
-    assert.ok(log.includes("MCP request"))
+    assert.ok(!log.includes("MCP request"))
     for (const sensitive of [
       key,
-      reviewer,
       keyValue,
       ts,
       "SELECT id, properties",

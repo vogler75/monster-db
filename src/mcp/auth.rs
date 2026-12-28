@@ -1,5 +1,5 @@
 //! Credentials terminate here. Only a scoped MonsterDB identity enters the engine.
-use super::config::{Automatic, McpAuth, OAuthGrant, Scope, https};
+use super::config::{McpAuth, OAuthGrant, Scope, https};
 use crate::{
     auth::{Identity, token_hash},
     config::Access,
@@ -22,12 +22,8 @@ use tokio::sync::Mutex;
 #[derive(Clone, Default)]
 pub struct Principal {
     pub id: String,
-    /// Only returned to the separately authenticated operator. The engine
-    /// identity and audit log use the stable pseudonymous ID above.
-    pub(super) requester: super::J,
     pub monitor: bool,
     pub grants: BTreeMap<String, BTreeSet<Scope>>,
-    pub(super) automatic: BTreeMap<String, BTreeSet<Automatic>>,
     pub(super) lifecycle: BTreeSet<(String, Scope, String)>,
 }
 impl Principal {
@@ -35,21 +31,13 @@ impl Principal {
         // Reserved prefix cannot collide with SQL or management accounts.
         Self {
             id: format!("__mdb_mcp_{namespace}_{}", token_hash(name.as_bytes())),
-            requester: serde_json::json!({"mode":namespace,"id":name}),
             ..Default::default()
         }
     }
-    pub(super) fn grant(
-        &mut self,
-        dbs: &[String],
-        scopes: &[Scope],
-        auto: &[Automatic],
-        targets: &[String],
-    ) {
+    pub(super) fn grant(&mut self, dbs: &[String], scopes: &[Scope], targets: &[String]) {
         self.monitor |= scopes.contains(&Scope::Monitor);
         for db in dbs {
             self.grants.entry(db.clone()).or_default().extend(scopes);
-            self.automatic.entry(db.clone()).or_default().extend(auto);
             for &scope in scopes {
                 if matches!(scope, Scope::CreateDatabase | Scope::DropDatabase) {
                     for target in targets {
@@ -61,9 +49,6 @@ impl Principal {
     }
     pub fn allows(&self, db: &str, scope: Scope) -> bool {
         self.grants.get(db).is_some_and(|s| s.contains(&scope))
-    }
-    pub fn automatic(&self, db: &str, op: Automatic) -> bool {
-        self.automatic.get(db).is_some_and(|s| s.contains(&op))
     }
     pub fn any(&self, scope: Scope) -> bool {
         self.grants.values().any(|s| s.contains(&scope))
@@ -152,7 +137,7 @@ impl Auth {
         match &self.policy {
             McpAuth::None { databases, scopes } => {
                 let mut p = Principal::new("local", "anonymous");
-                p.grant(databases, scopes, &[], &[]);
+                p.grant(databases, scopes, &[]);
                 Ok(p)
             }
             McpAuth::Token { tokens } => {
@@ -162,12 +147,7 @@ impl Auth {
                     .find(|t| matches_digest(s, &t.token_hash))
                     .ok_or_else(denied)?;
                 let mut p = Principal::new("token", &t.id);
-                p.grant(
-                    &t.databases,
-                    &t.scopes,
-                    &t.preauthorize,
-                    &t.database_targets,
-                );
+                p.grant(&t.databases, &t.scopes, &t.database_targets);
                 Ok(p)
             }
             McpAuth::Oauth {
@@ -318,7 +298,6 @@ impl OAuth {
             return Err(denied());
         }
         let mut p = Principal::new("oauth", &format!("{issuer}\0{}", claims.sub));
-        p.requester = serde_json::json!({"mode":"oauth","issuer":issuer,"subject":claims.sub});
         let words = claims
             .scope
             .split_ascii_whitespace()
@@ -326,12 +305,7 @@ impl OAuth {
         let mut matched = false;
         for g in grants.iter().filter(|g| words.contains(g.scope.as_str())) {
             matched = true;
-            p.grant(
-                &g.databases,
-                &g.scopes,
-                &g.preauthorize,
-                &g.database_targets,
-            );
+            p.grant(&g.databases, &g.scopes, &g.database_targets);
         }
         if !matched {
             return Err(Error::forbidden());

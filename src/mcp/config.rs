@@ -17,8 +17,15 @@ use std::{
 pub struct Mcp {
     /// Explicit opt-in. A disabled listener registers no HTTP routes.
     pub enabled: bool,
-    /// Dedicated address, independent of network.bind_address. Remote clients require TLS.
+    /// Dedicated address, independent of network.bind_address. Remote clients require TLS unless private LAN HTTP is explicitly enabled.
     pub listen: SocketAddr,
+    /// Accept plaintext bearer tokens over HTTP on a private IPv4 LAN. Requires allowed_cidrs and token authentication.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Private IPv4 client networks for allow_insecure_http only. Use /32 for one host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<String>", length(min = 1))]
+    pub allowed_cidrs: Vec<ipnet::Ipv4Net>,
     /// Exact DNS names (no port). Also accept the bound address and localhost on loopback.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
@@ -27,11 +34,9 @@ pub struct Mcp {
     pub allowed_origins: Vec<String>,
     #[serde(default)]
     pub tls: Option<McpTls>,
-    /// Independent digest from monsterdb token for human review on the management port.
-    /// Required for any grant that can change data or schema.
+    /// Allow granted writes without confirmation. Required for any change scope, including remote grants.
     #[serde(default)]
-    #[schemars(regex(pattern = r"^[a-f0-9]{64}$"))]
-    pub approval_token_hash: Option<String>,
+    pub auto_approve: bool,
     pub auth: McpAuth,
 }
 
@@ -71,15 +76,6 @@ impl Scope {
         )
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Automatic {
-    /// Only INSERT ... VALUES into an ordinary table with an explicit primary key.
-    Insert,
-    /// Only a new SQL view. Never replacement or automatic publication as an Influx name.
-    CreateView,
-}
-
 fn reader() -> Vec<Scope> {
     vec![Scope::CatalogRead, Scope::Read]
 }
@@ -120,8 +116,6 @@ pub struct McpToken {
     /// Explicit names that may be created or dropped from the granted databases.
     #[serde(default)]
     pub database_targets: Vec<String>,
-    #[serde(default)]
-    pub preauthorize: Vec<Automatic>,
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
@@ -134,8 +128,6 @@ pub struct OAuthGrant {
     pub scopes: Vec<Scope>,
     #[serde(default)]
     pub database_targets: Vec<String>,
-    #[serde(default)]
-    pub preauthorize: Vec<Automatic>,
 }
 
 fn invalid(s: &str) -> Error {
@@ -143,11 +135,10 @@ fn invalid(s: &str) -> Error {
 }
 
 fn check_grant(
+    auto_approve: bool,
     dbs: &[String],
     scopes: &[Scope],
     targets: &[String],
-    auto: &[Automatic],
-    reviewer: bool,
 ) -> Result<()> {
     for name in dbs.iter().chain(targets) {
         validate_name(name)?;
@@ -158,10 +149,11 @@ fn check_grant(
     if scopes.contains(&Scope::Read) && !scopes.contains(&Scope::CatalogRead) {
         return Err(invalid("data.read requires catalog.read"));
     }
-    if scopes.iter().any(|s| s.changes()) && !(reviewer && scopes.contains(&Scope::Read)) {
-        return Err(invalid(
-            "change scopes require data.read and a separate approval_token_hash",
-        ));
+    if scopes.iter().any(|s| s.changes()) && !scopes.contains(&Scope::Read) {
+        return Err(invalid("change scopes require data.read"));
+    }
+    if scopes.iter().any(|s| s.changes()) && !auto_approve {
+        return Err(invalid("change scopes require mcp.auto_approve: true"));
     }
     let lifecycle =
         scopes.contains(&Scope::CreateDatabase) || scopes.contains(&Scope::DropDatabase);
@@ -169,11 +161,6 @@ fn check_grant(
         return Err(invalid(
             "database.create/drop require explicit database_targets and vice versa",
         ));
-    }
-    if auto.contains(&Automatic::Insert) && !scopes.contains(&Scope::Write)
-        || auto.contains(&Automatic::CreateView) && !scopes.contains(&Scope::Ddl)
-    {
-        return Err(invalid("preauthorize requires corresponding change scope"));
     }
     Ok(())
 }
@@ -255,7 +242,27 @@ impl Mcp {
             return Err(invalid("choose a separate nonzero port"));
         }
         let local = self.listen.ip().is_loopback();
-        if !local && self.tls.is_none() {
+
+        if self.allow_insecure_http {
+            if self.tls.is_some() || !matches!(self.auth, McpAuth::Token { .. }) {
+                return Err(invalid(
+                    "allow_insecure_http requires token mode without TLS",
+                ));
+            }
+            if !matches!(self.listen.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_unspecified())
+            {
+                return Err(invalid(
+                    "allow_insecure_http requires a private IPv4 listener or 0.0.0.0",
+                ));
+            }
+            if !crate::config::valid_lan_networks(&self.allowed_cidrs) {
+                return Err(invalid(
+                    "allow_insecure_http requires allowed_cidrs with one or more private IPv4 networks with zero host bits",
+                ));
+            }
+        } else if !self.allowed_cidrs.is_empty() {
+            return Err(invalid("allowed_cidrs requires allow_insecure_http"));
+        } else if !local && self.tls.is_none() {
             return Err(invalid("non-loopback listeners require TLS"));
         }
         if self.listen.ip().is_unspecified() && self.allowed_hosts.is_empty() {
@@ -297,10 +304,6 @@ impl Mcp {
             }
             Ok(())
         };
-        let reviewer = self.approval_token_hash.is_some();
-        if let Some(hash) = &self.approval_token_hash {
-            check_hash(hash)?;
-        }
         let mut ids = BTreeSet::new();
         match &self.auth {
             McpAuth::None { databases, scopes } => {
@@ -313,7 +316,7 @@ impl Mcp {
                         "anonymous access requires loopback on a local profile, without origin or host overrides",
                     ));
                 }
-                check_grant(databases, scopes, &[], &[], reviewer)?;
+                check_grant(self.auto_approve, databases, scopes, &[])?;
             }
             McpAuth::Token { tokens } => {
                 if tokens.is_empty() {
@@ -326,11 +329,10 @@ impl Mcp {
                     }
                     check_hash(&t.token_hash)?;
                     check_grant(
+                        self.auto_approve,
                         &t.databases,
                         &t.scopes,
                         &t.database_targets,
-                        &t.preauthorize,
-                        reviewer,
                     )?;
                 }
             }
@@ -366,11 +368,10 @@ impl Mcp {
                         return Err(invalid("expected distinct OAuth scope names"));
                     }
                     check_grant(
+                        self.auto_approve,
                         &g.databases,
                         &g.scopes,
                         &g.database_targets,
-                        &g.preauthorize,
-                        reviewer,
                     )?;
                 }
             }

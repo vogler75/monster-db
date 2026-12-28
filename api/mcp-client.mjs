@@ -1,4 +1,4 @@
-// Real MCP client and operator calls for the process tests. Never print bearer credentials.
+// Real MCP client calls for the process tests. Never print bearer credentials.
 import assert from "node:assert/strict"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -16,13 +16,13 @@ export const full = [...writer, "monitor", "database.create", "database.drop"]
 export function grant(id, value, scopes = reader, databases = ["lab"], extra = {}) {
   return { id, token_hash: digest(value), scopes, databases, ...extra }
 }
-export async function listener(node, tokens, reviewer, options = {}) {
+export async function listener(node, tokens, options = {}) {
   const [port] = await ports(1)
   node.config.mcp = {
     enabled: true,
     listen: "127.0.0.1:" + port,
     auth: tokens ? { mode: "token", tokens } : { mode: "none", databases: ["lab"] },
-    ...(reviewer ? { approval_token_hash: digest(reviewer) } : {}),
+    auto_approve: !!tokens,
     ...options,
   }
   return (node.config.mcp.tls ? "https://" : "http://") + node.config.mcp.listen + "/mcp"
@@ -107,27 +107,8 @@ export async function discover(c, database, kind, pageSize = 50) {
   assert.equal(new Set(items.map((i) => i.id)).size, items.length)
   return items
 }
-export async function review(endpoint, reviewer, plan, approve = true) {
-  const url = endpoint + "/approvals/" + encodeURIComponent(plan.planId)
-  const headers = { Authorization: "Bearer " + reviewer, "Content-Type": "application/json" }
-  const r = await fetch(url, { headers })
-  assert.equal(r.status, 200)
-  const preview = await r.json()
-  assert.equal(preview.digest, plan.digest)
-  assert.equal(preview.requestId, plan.requestId)
-  assert.equal(preview.database, plan.database)
-  if (plan.statement) assert.equal(preview.statement, plan.statement)
-  const result = await fetch(url, {
-    headers,
-    method: "POST",
-    body: JSON.stringify({ approve, digest: preview.digest }),
-  })
-  assert.equal(result.status, 200)
-  assert.equal((await result.json()).approved, approve)
-  return preview
-}
 export const execution = ({ database, planId, requestId }) => ({ database, planId, requestId })
-export async function change(c, endpoint, reviewer, database, statement, parameters = [], more = {}) {
+export async function change(c, database, statement, parameters = [], more = {}) {
   const plan = await call(c, "prepare_change", {
     database,
     statement,
@@ -135,7 +116,6 @@ export async function change(c, endpoint, reviewer, database, statement, paramet
     requestId: randomUUID(),
     ...more,
   })
-  if (plan.approvalRequired) await review(endpoint, reviewer, plan)
   const receipt = await call(c, "execute_change", execution(plan))
   assert.equal(receipt.state, "APPLIED", JSON.stringify(receipt).slice(0, 500))
   timed(receipt)

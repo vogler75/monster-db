@@ -73,7 +73,7 @@ fn select(
         .filter(|e| {
             let o = &e.origin;
             search.is_empty()
-                || [&e.sql, &o.user, &o.database, &o.application]
+                || [&e.sql, &o.user, &o.database, &o.application, o.source]
                     .iter()
                     .any(|t| t.to_lowercase().contains(&search))
         })

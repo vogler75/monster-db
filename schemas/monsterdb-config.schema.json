@@ -209,24 +209,6 @@
       },
       "additionalProperties": false
     },
-    "Automatic": {
-      "oneOf": [
-        {
-          "description": "Only INSERT ... VALUES into an ordinary table with an explicit primary key.",
-          "type": "string",
-          "enum": [
-            "insert"
-          ]
-        },
-        {
-          "description": "Only a new SQL view. Never replacement or automatic publication as an Influx name.",
-          "type": "string",
-          "enum": [
-            "create_view"
-          ]
-        }
-      ]
-    },
     "Cluster": {
       "type": "object",
       "required": [
@@ -353,6 +335,19 @@
         "listen"
       ],
       "properties": {
+        "allow_insecure_http": {
+          "description": "Accept plaintext bearer tokens over HTTP on a private IPv4 LAN. Requires allowed_cidrs and token authentication.",
+          "default": false,
+          "type": "boolean"
+        },
+        "allowed_cidrs": {
+          "description": "Private IPv4 client networks for allow_insecure_http only. Use /32 for one host.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
         "allowed_hosts": {
           "description": "Exact DNS names (no port). Also accept the bound address and localhost on loopback.",
           "default": [],
@@ -369,24 +364,20 @@
             "type": "string"
           }
         },
-        "approval_token_hash": {
-          "description": "Independent digest from monsterdb token for human review on the management port. Required for any grant that can change data or schema.",
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ],
-          "pattern": "^[a-f0-9]{64}$"
-        },
         "auth": {
           "$ref": "#/definitions/McpAuth"
+        },
+        "auto_approve": {
+          "description": "Allow granted writes without confirmation. Required for any change scope, including remote grants.",
+          "default": false,
+          "type": "boolean"
         },
         "enabled": {
           "description": "Explicit opt-in. A disabled listener registers no HTTP routes.",
           "type": "boolean"
         },
         "listen": {
-          "description": "Dedicated address, independent of network.bind_address. Remote clients require TLS.",
+          "description": "Dedicated address, independent of network.bind_address. Remote clients require TLS unless private LAN HTTP is explicitly enabled.",
           "type": "string"
         },
         "tls": {
@@ -542,13 +533,6 @@
         "id": {
           "type": "string"
         },
-        "preauthorize": {
-          "default": [],
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/Automatic"
-          }
-        },
         "scopes": {
           "default": [
             "catalog.read",
@@ -629,13 +613,6 @@
           "type": "array",
           "items": {
             "type": "string"
-          }
-        },
-        "preauthorize": {
-          "default": [],
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/Automatic"
           }
         },
         "scope": {

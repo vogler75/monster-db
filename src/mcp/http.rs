@@ -5,7 +5,10 @@ use super::{
     config::{Mcp, McpAuth},
     tools,
 };
-use crate::{config::Config, server::App};
+use crate::{
+    config::Config,
+    server::{App, HttpConnection},
+};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -75,6 +78,9 @@ impl Listener {
                 "scopes_supported":grants.iter().map(|g|&g.scope).collect::<Vec<_>>()});
             router = router.route(METADATA, get(move || async move { Json(metadata) }));
         }
+        if cfg.allow_insecure_http {
+            tracing::warn!(address=%cfg.listen, allowed_cidrs=?cfg.allowed_cidrs, "MCP LAN HTTP enabled. Bearer tokens and data travel unencrypted");
+        }
         tracing::info!(address=%cfg.listen,tls=self.tls.is_some(),"MCP enabled at /mcp");
         let router = router.layer(middleware::from_fn_with_state(self.guard, guard));
         if let Some(tls) = self.tls {
@@ -82,7 +88,11 @@ impl Listener {
                 .serve(router.into_make_service())
                 .await
         } else {
-            axum::serve(self.socket, router).await
+            axum::serve(
+                self.socket,
+                router.into_make_service_with_connect_info::<HttpConnection>(),
+            )
+            .await
         }
     }
 }
@@ -110,6 +120,19 @@ impl Guard {
     }
 
     fn accepts(&self, req: &Request) -> bool {
+        if self.cfg.allow_insecure_http {
+            let Some(axum::extract::ConnectInfo(connection)) =
+                req.extensions()
+                    .get::<axum::extract::ConnectInfo<HttpConnection>>()
+            else {
+                return false;
+            };
+            if !connection.local.is_some_and(|local| {
+                crate::config::lan_connection(&self.cfg.allowed_cidrs, connection.peer.ip(), local)
+            }) {
+                return false;
+            }
+        }
         if req.uri().query().is_some()
             || req
                 .headers()
@@ -237,22 +260,10 @@ async fn authenticated(g: &Guard, mut req: Request, next: Next) -> Response {
                     .iter()
                     .filter(|grant| {
                         let mut candidate = super::Principal::default();
-                        candidate.grant(
-                            &grant.databases,
-                            &grant.scopes,
-                            &grant.preauthorize,
-                            &grant.database_targets,
-                        );
+                        candidate.grant(&grant.databases, &grant.scopes, &grant.database_targets);
                         allowed(&candidate)
                     })
-                    .min_by_key(|g| {
-                        (
-                            g.scopes.len(),
-                            g.databases.len(),
-                            g.database_targets.len(),
-                            g.preauthorize.len(),
-                        )
-                    });
+                    .min_by_key(|g| (g.scopes.len(), g.databases.len(), g.database_targets.len()));
                 return g.challenge(true, false, grant.map(|v| v.scope.as_str()));
             }
         }

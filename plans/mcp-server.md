@@ -29,7 +29,7 @@ Use **general SQL tools** for composition. The AI writes the SQL. MonsterDB reso
 | `run_query` | Execute one SQL read, one InfluxQL read or instant PromQL. Accept database, language, statement, typed SQL parameters, optional evaluation time, row limit, page size and timeout. Return a first page or job handle. |
 | `explain_sql` | Accept a single read query and the same bindings. Default to `EXPLAIN`. With `analyze: true` run `EXPLAIN ANALYZE` once and return the measured plan. |
 | `get_query_page` / `cancel_query` | Poll, page through or cancel the caller’s own read job. Preserve the snapshot and original timing. |
-| `prepare_change` | Parse, authorize and validate one SQL change without committing it. Return the SQL, exact targets, side effects, warnings, approval requirement and an expiring handle. |
+| `prepare_change` | Parse, authorize and validate one SQL change without committing it. Return the SQL, exact targets, side effects, warnings, required scopes and an expiring handle. |
 | `execute_change` | Apply precisely the prepared SQL and parameters under the caller’s current grants. Return the receipt, timing and affected rows when known. |
 | `get_operation` | Look up a change by request ID on the originating writer after timeout, disconnect or pending replication. Never submit another write as part of this lookup. |
 
@@ -133,8 +133,8 @@ Use one **SQL change path** shared by all clients. Keep `run_query` strictly rea
 - Keep the existing engine’s role checks and add narrower MCP checks on the parsed statement, referenced sources, target, indirect effects and database. Apply permissions per database and principal. A grant on one database never expands a grant on another. Reject an empty data grant. Verify the current database and named target for native database DDL. Authorization to create a database does not confer access to all databases.
 - `prepare_change(database, statement, parameters, requestId, timeoutMs)` parses one statement, checks node eligibility and validates names, types and dependencies. Include the canonical target and statement, bound-value summary, warnings, required scopes, and affected-row estimate **only when available**. Preview must never call the commit path. Identify broad changes, mapping redirection, implicit table creation, existing-view replacement and possible point overwrite.
 - Bind an immutable plan to the principal, database, SQL, typed values, request ID, timeout, relevant catalog versions and writer identity. Suggested lifetime is five minutes. Return a handle and plan digest. Provide the full preview in pages if necessary. A plan alone grants no permission.
-- Default to human approval through the authenticated admin endpoint outside the model’s tools. Show the execution target, exact SQL and values to the authorized reviewer. Allow an operator to preauthorize selected lower-risk operations such as inserts and new views per client and database. Require explicit human approval for destructive operations, unfiltered updates/deletes, replacements and redirects. A model-provided `confirmed: true` cannot authorize itself.
-- `execute_change(database, planId, requestId)` accepts no replacement SQL. Recheck permissions, expiry, writer status and schema versions at execution. Guard catalog preconditions through commit. Reject stale plans and require a new preview. Consume approval once while allowing safe receipt lookup for retries. Data may change between preview and execution. Do not promise an exact affected count from preview.
+- Require `mcp.auto_approve: true` for any change scopes. Apply the same rule to anonymous loopback, token and OAuth grants. Each client can execute only changes covered by its own grants.
+- `execute_change(database, planId, requestId)` accepts no replacement SQL. Recheck permissions, expiry, writer status and schema versions at execution. Guard catalog preconditions through commit. Reject stale plans and require a new preview. Submit each plan once while allowing safe receipt lookup for retries. Data may change between preview and execution. Do not promise an exact affected count from preview.
 - Use one autocommitted statement through [the existing statement path](../src/management/statements.rs). Respect its 256 KiB SQL limit, configured timeout and 50-second ceiling. No multi-statement scripts, session settings, explicit transactions, `RETURNING` or cancellation of a submitted write. Defer cluster administration, file access, failover and unrestricted server configuration.
 - Return `requestId`, originating node, database, state, command tag, affected rows, commit index, delivery status and timing as applicable. Preserve `APPLIED`, `REJECTED` and `PENDING`. A missing receipt is an unknown outcome. A timeout after submission does not prove rollback. A local commit may still await a second copy.
 - Check `get_operation` first after a lost response. Bind lookup to principal, database and operation. Reuse the identical input and request ID on the original writer within the advertised retention period. Reject changed input and never automatically replay on a different writer or after expiry. Replays may lack a command tag or row count. Never substitute zero.
@@ -144,7 +144,7 @@ Use one **SQL change path** shared by all clients. Keep `run_query` strictly rea
 
 **Every executed SQL statement must return server execution time.** This includes SELECT, plan-only EXPLAIN, EXPLAIN ANALYZE, DML and DDL. The same timing contract applies to InfluxQL and PromQL reads.
 
-- Measure `executionMs` with a monotonic clock on the executing node from statement processing through result production or the write outcome. Include planning and any synchronous commit wait. Exclude client transit, page fetching and human approval. Report queue, planning, execution and replication wait breakdowns only where separately instrumented.
+- Measure `executionMs` with a monotonic clock on the executing node from statement processing through result production or the write outcome. Include planning and any synchronous commit wait. Exclude client transit, page fetching and time between calls. Report queue, planning, execution and replication wait breakdowns only where separately instrumented.
 - Record duration on the job or change result itself. The existing job timestamps and optional statement history are useful for diagnostics. Never recover a duration by matching SQL text in that history. Carry the original duration unchanged on every result page. Return `elapsedMs` while running and final duration for failed or cancelled executions. Label pending write attempts and subsequent lookups separately. If a historical receipt lacks timing, say so explicitly.
 - Include node, database, observation time, read index or commit index, row count, warnings, truncation and continuation separately. Preserve integer precision, decimal and timestamp precision and the distinction between SQL NULL and JSON null per the [management contract](../docs/management.md). Report replica freshness separately from local read position.
 - Default to 100 rows per page and 1,000 per query. Permit explicitly larger results, for example 2,000 for one day of minute buckets. Suggested MCP ceilings are 10,000 rows, 256 KiB per serialized page, two active jobs per principal and eight per node. Apply lower server limits. Start with a ten-second timeout. Bound planning, scans, memory, cardinality and request sizes independently. Return a clear error for a single oversized row.
@@ -152,7 +152,7 @@ Use one **SQL change path** shared by all clients. Keep `run_query` strictly rea
 
 ## Configuration and trust
 
-Omitting `mcp` from `node.yaml` leaves it disabled. Enabling it requires an explicit authentication mode and grants. The examples use port 18084. Choose a separate port for each process on the same host. Generate a distinct operator credential for the [management approval endpoint](../docs/mcp.md#safely-change-data-or-schema) when enabling writes. Only ordinary INSERT VALUES and creation of a new SQL view are eligible for preauthorization.
+Omitting `mcp` from `node.yaml` leaves it disabled. Enabling it requires an explicit authentication mode and grants. The examples use port 18084. Choose a separate port for each process on the same host. Set `auto_approve: true` to enable scoped writes.
 
 ### 1. No credentials for a local lab
 
@@ -160,14 +160,14 @@ Omitting `mcp` from `node.yaml` leaves it disabled. Enabling it requires an expl
 mcp:
   enabled: true
   listen: 127.0.0.1:18084
-  approval_token_hash: "<dedicated reviewer digest>"
+  auto_approve: true
   auth:
     mode: none
     databases: [lab]
     scopes: [catalog.read, data.read, data.write, catalog.write]
 ```
 
-Connect to `http://127.0.0.1:18084/mcp`. Allow this mode only on loopback in a local profile. Reject wildcard binds, forwarded requests and browser origins. Never publish this listener through a reverse proxy. This example explicitly enables changes in a disposable lab, subject to approval. Default to read-only scopes when omitted. Every local process shares the configured privileges. Disallow preauthorized writes and native database lifecycle actions in anonymous mode. Treat them as one trust domain. Do not rely on MCP session IDs for identity. Prefer tokens on shared machines.
+Connect to `http://127.0.0.1:18084/mcp`. Allow this mode only on loopback in a local profile. Reject wildcard binds, forwarded requests and browser origins. Never publish this listener through a reverse proxy. This example explicitly enables changes in a disposable lab. Default to read-only scopes when omitted. Every local process shares the configured privileges. Disallow native database lifecycle actions in anonymous mode. Treat them as one trust domain. Do not rely on MCP session IDs for identity. Prefer tokens on shared machines.
 
 ### 2. A dedicated access token
 
@@ -179,7 +179,7 @@ mcp:
   tls:
     cert_file: certs/db-lan.example.com.pem
     key_file: certs/db-lan.example.com.key
-  approval_token_hash: "<dedicated reviewer digest>"
+  auto_approve: true
   auth:
     mode: token
     tokens:
@@ -191,7 +191,6 @@ mcp:
         token_hash: "<dedicated builder digest>"
         databases: [scada]
         scopes: [catalog.read, data.read, data.write, catalog.write]
-        preauthorize: [insert, create_view]
       - id: operations
         token_hash: "<different digest>"
         scopes: [monitor]
@@ -209,7 +208,7 @@ mcp:
   tls:
     cert_file: certs/db.pem
     key_file: certs/db.key
-  approval_token_hash: "<dedicated reviewer digest>"
+  auto_approve: true
   auth:
     mode: oauth
     issuer: https://login.example.com/realms/plant
@@ -234,14 +233,14 @@ MonsterDB acts as the OAuth resource server. The external identity provider hand
 ### Rules shared by all modes
 
 - Every authorized caller can use `get_status` and dialect help. Require catalog access for data reads and restrict helper metadata to authorized objects. Keep the listener independent of LAN and dashboard accounts. Never inherit the [unrestricted local login](../src/auth.rs). Use a reader identity for queries. Grant only the engine role needed by a separately authorized change. Never pass an empty database list to an administrative identity.
-- Validate the request host against the actual destination IP or exact configured hostname and expected port. Require HTTPS for remote access and all OAuth deployments. Ignore forwarded headers. Reject unexpected browser origins with 403. Allow exact HTTPS origins only by explicit opt-in for authenticated modes. Keep these rules separate from GraphQL CORS, LAN grants and `network.bind_address`.
-- Use a distinct MCP principal namespace. Retain the issuer and subject for OAuth, the credential ID for tokens and a local reader for anonymous use. Redact credentials, statements, parameters, plan literals and returned data in MCP logs and the optional server query history. Do not expose other users’ jobs or history through system tables. Audit principal, tool, authorized target, outcome, duration and size. Treat database values and object names as untrusted data.
+- Validate the request host against the actual destination IP or exact configured hostname and expected port. Require HTTPS for OAuth and by default for remote access. Permit [private LAN HTTP](../docs/mcp.md#token-access-over-lan-http) only with explicit opt-in, bearer tokens and a private IPv4 client allowlist enforced on the socket. Reject forwarded headers. Reject unexpected browser origins with 403. Allow exact HTTPS origins only by explicit opt-in for authenticated modes. Keep these rules separate from GraphQL CORS, LAN grants and `network.bind_address`.
+- Use a distinct MCP principal namespace. Use pseudonymous identifiers. Log executed statements with source `mcp` in the bounded query log. Protect bound values, credentials and result data. Restrict history to the current principal and database or authorized administrators. Keep per-tool metadata at debug level. Treat database values and object names as untrusted data.
 
 ## Verification
 
 | Scope | Purpose | Evidence |
 |---|---|---|
-| MCP protocol and authorization | Tool schemas, actual calls, denied operations, human approval, token rotation, TLS and PKCE | [Client](../api/mcp.mjs) and [OAuth provider](../api/mcp-oauth.mjs) |
+| MCP protocol and authorization | Tool schemas, actual calls, denied operations, scoped execution, token rotation, TLS and PKCE | [Client](../api/mcp.mjs) and [OAuth provider](../api/mcp-oauth.mjs) |
 | Generic SQL workflows | Verify every help example, combine 243 sources, regenerate a view, handle gaps and reject lossy mappings | [Generated fixture](../api/mcp-fixture.mjs) and [client composition](../api/mcp-compose.mjs) |
 | Failure handling | Reject wrong writers, lose a majority, merge disconnected writers, interrupt an HTTP response and expire plans | [Replication suite](../api/mcp-replication.mjs) |
 | Real data | Check values, plans, counts, point-in-time results and durable views on a disposable restore | [SCADA runner](../api/mcp-scada.mjs) |
@@ -258,14 +257,14 @@ A 2026-12-28 Windows debug run used an isolated restore with 243 time-series tab
 | One-minute aggregates, 13 pages | 85.3 | 68.8 | 86.1 | 98,302 |
 | Plan for the 243-source union | 877.6 | 1,170.4 | 883.9 | 151,578 |
 
-The first request followed node startup with persisted tag indexes. OS caches remained enabled. Each value represents one observation on a shared development machine. Direct client times include transport and decoding. MCP times measure server processing. This checks execution and result fidelity, with no speed threshold. The server's peak working set before restart was 142,090,240 bytes. The view change took 228.1 ms to prepare and 246.9 ms including submission, excluding human approval.
+The first request followed node startup with persisted tag indexes. OS caches remained enabled. Each value represents one observation on a shared development machine. Direct client times include transport and decoding. MCP times measure server processing. This checks execution and result fidelity, with no speed threshold. The server's peak working set before restart was 142,090,240 bytes. The view change took 228.1 ms to prepare and 246.9 ms including submission, excluding time between calls.
 
 ## Implementation and acceptance checklist
 
 - [x] **Transport and access.** Verify default-off, discovery, permissions and real MCP client calls on Windows and Linux. Test loopback isolation, TLS, Host/Origin checks, token rotation, OAuth discovery and PKCE sign-in, audience and issuer rejection, key rotation, revoked access, mixed database grants and log redaction.
 - [x] **Dialect and discovery.** Exercise `get_sql_help` and MCP resources against the same tested examples. Verify all object types, time-series columns, dotted names, case-sensitive tags, dependency metadata, catalog changes during pagination, and all three forms of `CREATE INFLUX DATABASE`.
 - [x] **Query and explain.** Verify SQL, InfluxQL and PromQL against direct engine results. Test precision, JSON nulls, expiry, cancellation and ownership. Compare 1,440 one-minute results on an aligned full-day fixture, multiple tag groups, missing intervals and an empty recent window. Verify plan-only does not execute the read and analyzed mode executes once. Check timing for every completed statement and across pages.
-- [x] **Data and schema changes.** Run authorized inserts, updates, deletes, native and Influx DDL, view creation and replacement on disposable databases. Verify visible results after restart. Test read-only clients, unauthorized targets, indirect source access, multiple statements, altered parameters, missing approval, stale plans, concurrent execution and duplicate request IDs. Confirm no write on preview or denied execution.
+- [x] **Data and schema changes.** Run authorized inserts, updates, deletes, native and Influx DDL, view creation and replacement on disposable databases. Verify visible results after restart. Test read-only clients, unauthorized targets, indirect source access, multiple statements, altered parameters, missing grants, stale plans, concurrent execution and duplicate request IDs. Confirm no write on preview or denied execution.
 - [x] **Composition test.** Exercise the agent workflow with an SDK client that uses the generic tools to combine all time-series tables. Use an anonymized test fixture with 243 time-series tables (223 numeric and 20 text) and six relational tables. Page discovery. Verify exactly one branch per time-series table, correct source labels and typed nulls, duplicate preservation, filtering and correct numeric/text results. Add a table and regenerate the view explicitly. Repeat with differing tag sets and an incompatible field to test diagnostics.
 - [x] **Replication and failure.** Test standalone, lost majority, passive rejection, disconnected active-active writers, catalog-owner restrictions, reconnect, strict two-copy waits, lost replies and writer restarts. Confirm stale reads are labeled and no write is retried on another node. Verify receipt timing and distinguish replay from execution.
 - [x] **Scale and packaging.** Benchmark first and repeated latest-row, tag discovery, bucketed aggregate and union-plan requests against direct queries, recording cache conditions. Record execution time, planning cost where available, memory and output bytes. Use disposable data for all mutation tests. Generate the YAML configuration schema from Rust, include examples and operational documentation, and run Rust, API, MCP client and release checks on extracted debug packages. Existing configurations must start unchanged.

@@ -72,7 +72,7 @@ pub async fn status(app: &App, p: &Principal) -> Result<J> {
     Ok(
         json!({"version":VERSION,"dialect":format!("MonsterDB {VERSION}"),"mode":mode(&n.config),"ready":ready,"writerNodeId":writer,
         "nodeWritable":writable,"catalogWritable":ddl,"catalogOwnerId":dual.as_ref().map(|v|&v["catalogOwnerId"]),
-        "grants":p.grants,"preauthorized":p.automatic,"databaseTargets":p.lifecycle.iter().map(|(db,action,target)|json!({"database":db,"scope":action,"target":target})).collect::<Vec<_>>(),
+        "grants":p.grants,"databaseTargets":p.lifecycle.iter().map(|(db,action,target)|json!({"database":db,"scope":action,"target":target})).collect::<Vec<_>>(),
         "monitor":p.monitor,"languages":["SQL","INFLUXQL","PROMQL"],"warnings":if quorum{warnings(app)}else{vec!["No current majority. Reads and changes require a quorum."]},
         "limits":{"maxRows":state.setting(0,"MAX_QUERY_ROWS",100_000).min(super::MAX_ROWS as u64),
         "timeoutMs":state.setting(0,"QUERY_TIMEOUT_MS",30_000).min(30000),"changeTimeoutMs":state.setting(0,"QUERY_TIMEOUT_MS",30_000).min(50000),

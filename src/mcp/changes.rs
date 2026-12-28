@@ -1,8 +1,6 @@
-//! Short-lived, principal-bound plans. Approval has its own management-port
-//! credential and is deliberately absent from the model's tool inventory.
+//! Short-lived, principal-bound plans with single submission and retry receipts.
 use super::{
-    App, Error, Instant, J, Principal, Result, Scope, Server, auth, config::Automatic, encoded_len,
-    json, management, value,
+    App, Error, Instant, J, Principal, Result, Scope, Server, encoded_len, json, management, value,
 };
 use crate::{
     auth::{Identity, token_hash},
@@ -15,14 +13,8 @@ use crate::{
         syntax::{self, Sql},
     },
 };
-use axum::{
-    Json,
-    extract::{Path, State as Service},
-    http::{HeaderMap, header},
-};
 use parking_lot::Mutex;
-use serde::Deserialize;
-use sqlparser::ast::{FromTable, ObjectType, SetExpr, Statement};
+use sqlparser::ast::{FromTable, ObjectType, Statement};
 use std::{collections::BTreeMap, time::Duration};
 
 const LIFE: Duration = Duration::from_secs(300);
@@ -31,13 +23,11 @@ const BUDGET: usize = 64 << 20;
 struct Intent {
     target: String,
     scope: Scope,
-    auto: Option<Automatic>,
     warnings: Vec<&'static str>,
 }
 impl Intent {
     fn parse(sql: &Sql) -> Result<Self> {
         let mut warnings = Vec::new();
-        let mut auto = None;
         let (target, scope) = match sql {
             Sql::Series(t, _) => (syntax::name(&t.name)?, Scope::Ddl),
             Sql::AddTag(t, _) => (t.clone(), Scope::Ddl),
@@ -48,23 +38,12 @@ impl Intent {
             Sql::CreateSqlView(v) => {
                 if v.replace {
                     warnings.push("Replaces the view definition for all readers.")
-                } else {
-                    auto = Some(Automatic::CreateView);
                 }
                 (v.name.clone(), Scope::Ddl)
             }
             Sql::CreateInflux(n, _) => (n.clone(), Scope::Ddl),
             Sql::Standard(stmt) => match stmt.as_ref() {
-                Statement::Insert(i) => {
-                    let name = params::target(&i.table)?;
-                    if i.source
-                        .as_ref()
-                        .is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)))
-                    {
-                        auto = Some(Automatic::Insert);
-                    }
-                    (name, Scope::Write)
-                }
+                Statement::Insert(i) => (params::target(&i.table)?, Scope::Write),
                 Statement::Update(u) => {
                     if u.selection.is_none() {
                         warnings.push("No WHERE clause. Updates all rows.")
@@ -106,7 +85,6 @@ impl Intent {
         Ok(Self {
             target,
             scope,
-            auto,
             warnings,
         })
     }
@@ -129,7 +107,6 @@ impl Intent {
                 if matches!(s.as_ref(), Statement::Insert(_))
                     && db.table(&self.target)?.schema.series =>
             {
-                self.auto = None;
                 self.warnings
                     .push("Matching timestamps and tags can overwrite supplied fields.");
             }
@@ -186,17 +163,9 @@ fn writer(app: &App, scope: Scope) -> Result<(u64, Option<u64>)> {
     Ok((status.term, n.pair.as_ref().map(|p| p.epoch())))
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum Decision {
-    Waiting,
-    Approved,
-    Denied,
-    Submitted,
-}
 struct Plan {
     key: String,
     owner: String,
-    requester: J,
     db: String,
     input: J,
     preview: J,
@@ -208,8 +177,7 @@ struct Plan {
     revision: u64,
     read_index: u64,
     writer: (u64, Option<u64>),
-    decided: Decision,
-    automatic: Option<Automatic>,
+    submitted: bool,
     result: Option<J>,
     created: Instant,
     size: usize,
@@ -217,12 +185,7 @@ struct Plan {
 impl Plan {
     fn summary(&self) -> J {
         let mut out = self.preview.clone();
-        out["approval"] = json!(match self.decided {
-            Decision::Approved => "APPROVED",
-            Decision::Waiting => "WAITING",
-            Decision::Denied => "DENIED",
-            Decision::Submitted => "CONSUMED",
-        });
+
         if encoded_len(&out) > super::MAX_RESULT - 2048 {
             out["statement"] = J::Null;
             out["effects"] = J::Null;
@@ -273,66 +236,6 @@ fn expired() -> Error {
         "plan unavailable, check get_operation before preparing again",
     )
 }
-fn reviewer(app: &App, h: &HeaderMap) -> Result<()> {
-    let digest = app
-        .node
-        .config
-        .mcp
-        .as_ref()
-        .filter(|c| c.enabled)
-        .and_then(|c| c.approval_token_hash.as_deref())
-        .ok_or_else(Error::forbidden)?;
-    if h.contains_key(header::ORIGIN)
-        || !auth::bearer(h).is_some_and(|s| auth::matches_digest(s, digest))
-    {
-        return Err(Error::forbidden());
-    }
-    Ok(())
-}
-pub(crate) async fn review(
-    Service(app): Service<App>,
-    Path(id): Path<String>,
-    h: HeaderMap,
-) -> Result<impl axum::response::IntoResponse> {
-    reviewer(&app, &h)?;
-    app.mcp_plans.clean();
-    let plans = app.mcp_plans.0.lock();
-    let p = plans.get(&id).ok_or_else(expired)?;
-    let mut out = p.preview.clone();
-    out["requester"] = p.requester.clone();
-    out["parameters"] = p.input["parameters"].clone();
-    out["approval"] = p.summary()["approval"].clone();
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(out)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Review {
-    digest: String,
-    approve: bool,
-}
-pub(crate) async fn decide(
-    Service(app): Service<App>,
-    Path(id): Path<String>,
-    h: HeaderMap,
-    Json(choice): Json<Review>,
-) -> Result<Json<J>> {
-    reviewer(&app, &h)?;
-    app.mcp_plans.clean();
-    let mut plans = app.mcp_plans.0.lock();
-    let p = plans.get_mut(&id).ok_or_else(expired)?;
-    if p.decided != Decision::Waiting || p.preview["digest"] != choice.digest {
-        return Err(Error::conflict());
-    }
-    p.decided = if choice.approve {
-        Decision::Approved
-    } else {
-        Decision::Denied
-    };
-    tracing::info!(plan=%id,approve=choice.approve,"MCP reviewer decision");
-    Ok(Json(json!({"planId":id,"approved":choice.approve})))
-}
-
 fn actor(p: &Principal, db: &str, node: u64) -> String {
     // Separate durable retry spaces by credential, database and originating node.
     format!("{}:{node}:{}", p.id, token_hash(db.as_bytes()))
@@ -523,20 +426,18 @@ impl Server {
             ))
             .map_err(Error::internal)?,
         );
-        let approval = !intent.auto.is_some_and(|op| p.automatic(db, op));
         let preview = json!({"planId":plan_id,"database":db,"principal":p.id,"nodeId":node.to_string(),"target":intent.target,"digest":hash,
             "requestId":a["requestId"],"statement":text,"parameters":parameter_summary(&input["parameters"]),"parameterCount":input["parameters"].as_array().map_or(0,Vec::len),
             "catalogRevision":database.revision.to_string(),"readIndex":state.index.to_string(),"commandTag":tag,
             "effects":effects(command.as_ref()),"warnings":intent.warnings,"requiredScope":intent.scope,
             "requiredScopes":[Scope::CatalogRead,Scope::Read,intent.scope],
             "writerTerm":role.0.to_string(),"pairEpoch":role.1.map(|e|e.to_string()),
-            "approvalRequired":approval,"expiresAt":value::timestamp(value::now()+LIFE.as_nanos() as i64),
+            "expiresAt":value::timestamp(value::now()+LIFE.as_nanos() as i64),
             "plannedRows":affected(&tag),"timeoutMs":timeout,"planningMs":millis(started),"noOp":command.is_none()});
         let plan = Plan {
-            size: size + encoded_len(&preview) + encoded_len(&input) + encoded_len(&p.requester),
+            size: size + encoded_len(&preview) + encoded_len(&input),
             key: token.key,
             owner: p.id.clone(),
-            requester: p.requester.clone(),
             db: db.to_owned(),
             input,
             preview,
@@ -549,13 +450,8 @@ impl Server {
             read_index: state.index,
             writer: role,
             created: Instant::now(),
-            automatic: intent.auto.filter(|_| !approval),
             result: None,
-            decided: if approval {
-                Decision::Waiting
-            } else {
-                Decision::Approved
-            },
+            submitted: false,
         };
         let mut list = plans.0.lock();
         if let Some(old) = list.values().find(|q| q.key == plan.key) {
@@ -595,47 +491,35 @@ impl Server {
             }
             let mut id = p.writer(db, q.scope, &q.target)?;
             id.id = actor(p, db, node);
-            if q.decided == Decision::Approved && q.automatic.is_some_and(|op| !p.automatic(db, op))
-            {
-                return Err(Error::forbidden());
-            }
-            match q.decided {
-                Decision::Denied => return Err(Error::forbidden()),
-                Decision::Waiting => {
-                    return Err(Error::new(
-                        "APPROVAL_REQUIRED",
-                        "review and approve on the separate management endpoint",
-                    ));
-                }
-                Decision::Submitted => None,
-                Decision::Approved => {
-                    let source = state.database(db)?;
-                    if q.writer != writer(&self.app, q.scope)?
-                        || source.revision != q.revision
-                        || source.loaded_at_index > q.read_index
-                        || q.command.as_ref().is_some_and(|c| {
-                            c.catalog.is_some_and(|rev| {
-                                !state.database(&c.db).is_ok_and(|d| {
-                                    d.revision == rev && d.loaded_at_index <= q.read_index
-                                })
+            if q.submitted {
+                None
+            } else {
+                let source = state.database(db)?;
+                if q.writer != writer(&self.app, q.scope)?
+                    || source.revision != q.revision
+                    || source.loaded_at_index > q.read_index
+                    || q.command.as_ref().is_some_and(|c| {
+                        c.catalog.is_some_and(|rev| {
+                            !state.database(&c.db).is_ok_and(|d| {
+                                d.revision == rev && d.loaded_at_index <= q.read_index
                             })
                         })
-                    {
-                        return Err(Error::new(
-                            "STALE_PLAN",
-                            "catalog or writer changed, prepare a new request",
-                        ));
-                    }
-                    q.decided = Decision::Submitted;
-                    Some((
-                        id,
-                        q.command.take(),
-                        q.input.clone(),
-                        q.tag.clone(),
-                        q.preview["planningMs"].clone(),
-                        q.writer,
-                    ))
+                    })
+                {
+                    return Err(Error::new(
+                        "STALE_PLAN",
+                        "catalog or writer changed, prepare a new request",
+                    ));
                 }
+                q.submitted = true;
+                Some((
+                    id,
+                    q.command.take(),
+                    q.input.clone(),
+                    q.tag.clone(),
+                    q.preview["planningMs"].clone(),
+                    q.writer,
+                ))
             }
         };
         let Some((id, command, input, tag, planning, writer_guard)) = prepared else {
@@ -650,9 +534,25 @@ impl Server {
         // Finish a submitted write and retain its result even if the caller disconnects.
         let app = self.app.clone();
         let token = statements::statement_token(&id, &input)?;
+        let running = app.node.queries.begin(
+            crate::query_log::Origin {
+                user: p.id.clone(),
+                database: db.to_owned(),
+                source: "mcp",
+                language: "SQL",
+                ..Default::default()
+            },
+            input["statement"].as_str().unwrap(),
+            input["parameters"].as_array().map_or(0, Vec::len),
+        );
         tokio::spawn(async move {
             let _permit = permit;
             let r = statements::submit(&app, &id, &input, &tag, command, state, writer_guard).await;
+            match &r {
+                Ok(receipt) if receipt["state"] == "APPLIED" => running.finish(&Ok(value::Output::command(&tag))),
+                Ok(receipt) => running.fail(&Error::new(receipt["issues"][0]["code"].as_str().unwrap_or("UNKNOWN"),"MCP submission failed")),
+                Err(e) => running.fail(e),
+            }
             let mut result = match r {
                 Ok(r) => r,
                 Err(e) => json!({
@@ -674,7 +574,7 @@ impl Server {
             if let Some(q) = app.mcp_plans.0.lock().get_mut(&plan_id) {
                 q.result = Some(result.clone());
             }
-            tracing::info!(actor=%id.id,plan=%plan_id,state=%result["state"],"MCP change");
+            tracing::debug!(actor=%id.id,plan=%plan_id,state=%result["state"],"MCP change");
             Ok(result)
         }).await.map_err(Error::internal)?
     }
@@ -725,7 +625,7 @@ impl Server {
                 } else if done["state"] == "PENDING" {
                     result["attemptMs"] = done["attemptMs"].clone();
                 }
-            } else if plan.decided == Decision::Submitted && result.is_null() {
+            } else if plan.submitted && result.is_null() {
                 result = json!({"requestId":req,"state":"PENDING"});
             }
         }

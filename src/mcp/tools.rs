@@ -147,7 +147,7 @@ pub fn definitions() -> &'static [Tool] {
                 json!({"version":{"type":"string"},"mode":{"type":"string"},"dialect":{"type":"string"},"ready":{"type":"boolean"},
                     "limits":{"type":"object"},"grants":{"type":"object"},"languages":{"type":"array","items":{"type":"string"}},
                     "nodeWritable":{"type":"boolean"},"catalogWritable":{"type":"boolean"},"writerNodeId":{"type":["string","null"]},
-                    "preauthorized":{"type":"object"},"databaseTargets":{"type":"array","items":{"type":"object"}}}),
+                    "databaseTargets":{"type":"array","items":{"type":"object"}}}),
             ),
             tool(
                 "get_replication",
@@ -237,10 +237,10 @@ pub fn definitions() -> &'static [Tool] {
             ),
             tool(
                 "prepare_change",
-                "Validate one SQL data or schema change without committing. Return a short-lived plan. Use get_sql_help for dialect examples. Never approve your own change.",
+                "Validate one SQL data or schema change without committing. Return a short-lived plan. Use get_sql_help for dialect examples.",
                 &["database", "statement", "requestId"],
                 json!({"database":db,"statement":string("One autocommit SQL change"),"parameters":params(),"requestId":req,"timeoutMs":integer(50000)}),
-                json!({"planId":{"type":"string"},"digest":{"type":"string"},"approvalRequired":{"type":"boolean"},"approval":{"type":"string"},
+                json!({"planId":{"type":"string"},"digest":{"type":"string"},
                     "target":{"type":"string"},"readIndex":{"type":"string"},"plannedRows":{"type":["string","null"]},"requestId":{"type":"string"},"catalogRevision":{"type":"string"},
                     "statement":{"type":["string","null"]},"parameters":{"type":["array","null"]},"effects":{"type":["array","null"]},
                     "requiredScope":{"type":"string"},"requiredScopes":{"type":"array","items":{"type":"string"}},
@@ -267,7 +267,7 @@ pub fn definitions() -> &'static [Tool] {
 }
 
 // Validate the small JSON Schema vocabulary emitted above. Reject unknown arguments
-// (including spurious approval flags) before invoking the typed engine boundary.
+// before invoking the typed engine boundary.
 pub fn validate(tool: &Tool, args: &J) -> Result<()> {
     fields(&tool.input_schema, args)
 }

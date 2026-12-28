@@ -77,7 +77,7 @@ Use separate data directories for each process. Relative paths, including `expor
 ## Examples
 
 - [Standalone](../examples/standalone.yaml) uses loopback. [LAN test](../examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
-- [Standalone with MCP](../examples/mcp.yaml) grants local AI clients read-only access to `lab`. See [tokens](mcp.md#dedicated-tokens), [OAuth](mcp.md#oauth) and [approval](mcp.md#safely-change-data-or-schema) for shared deployments and writes.
+- [Standalone with MCP](../examples/mcp.yaml) grants local AI clients read-only access to `lab`. See [LAN HTTP](../examples/mcp-lan.yaml), [tokens](mcp.md#dedicated-tokens), [OAuth](mcp.md#oauth) and [scoped writes](mcp.md#safely-change-data-or-schema) for shared deployments and writes.
 - [Standalone with passwords](../examples/standalone-password.yaml) enables all LAN access from a trusted subnet without TLS: account logins, passwordless reads and passwordless Line Protocol writes.
 - [Local cluster](../examples/cluster.yaml) shows node 1. The [launcher](../tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
 - [Secure cluster](../examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](operations.md) for credential provisioning.
@@ -182,11 +182,13 @@ Use the [setup guide](mcp.md#first-connection) to add a top-level `mcp` block. V
 | `enabled`, `listen` | Explicit opt-in and a dedicated IP and port. Choose a different port on each local node. |
 | `allowed_hosts` | Exact hostnames without ports. Required on a wildcard bind. |
 | `allowed_origins` | Optional exact HTTPS browser origins for authenticated TLS deployments. Empty by default. |
-| `tls` | `cert_file` and `key_file` for MCP. Required for remote access and OAuth. |
+| `tls` | `cert_file` and `key_file` for MCP. Required for OAuth and by default for remote access. |
 | `auth` | Select `mode: none` for local loopback with `databases`, `mode: token` with `tokens`, or `mode: oauth` with `issuer`, `resource`, `grants` and optional issuer `ca_file`. |
-| `approval_token_hash` | Separate operator digest from `monsterdb token`. Required for all change grants. Review takes place on the admin port. |
+| `allow_insecure_http` | Defaults to false. Explicit [plaintext token access](mcp.md#token-access-over-lan-http) requires a private IPv4 bind or 0.0.0.0, token authentication and a nonempty client allowlist. Incompatible with TLS and browser origins. |
+| `allowed_cidrs` | Only for insecure LAN HTTP. Use private IPv4 networks with zero host bits, for example `192.168.1.0/24` or a single client `192.168.1.10/32`. Loopback is excluded. |
+| `auto_approve` | Defaults to false. Write scopes require true. Each authorized client can apply its prepared changes immediately, including over TLS with token or OAuth authentication. Remove write scopes to return to read-only mode. |
 
-MCP has independent credentials, grants and network policy. The [scope table](mcp.md#permissions-and-tools) covers `scopes`, `database_targets` and optional `preauthorize`. Data, queries and parameter values sent through MCP stay out of the query log.
+MCP has independent credentials, grants and network policy. The [scope table](mcp.md#permissions-and-tools) covers `scopes` and `database_targets`. The query log includes MCP statement text and parameter counts. Use bound parameters to keep sensitive values out of the text.
 
 ## Query log
 

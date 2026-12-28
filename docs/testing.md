@@ -69,7 +69,11 @@ npm --prefix api run test:mcp-strict
 cargo build --locked
 ```
 
-The first suite checks access control, direct SQL and HTTP results, help examples, 243-table view composition, OAuth with PKCE and all replication modes. The strict test pauses the second node's durable flush, disconnects a client during a submitted change, resolves the receipt and expires jobs and approvals. Use a normal build for the [release checks](#release-and-benchmark-checks). Package verification also runs the help and composition fixture against the extracted binary.
+The first suite checks access control, direct SQL and HTTP results, help examples, 243-table view composition, OAuth with PKCE and all replication modes. The strict test pauses the second node's durable flush, disconnects a client during a submitted change, resolves the receipt and expires jobs and plans. Use a normal build for the [release checks](#release-and-benchmark-checks). Package verification also runs the help and composition fixture against the extracted binary.
+
+### Optional MCP LAN HTTP test
+
+Run `npm --prefix api run test:mcp-lan -- 192.168.1.7` with a private IPv4 address assigned to this machine. The [test](../api/mcp-lan.mjs) starts a disposable node on an ephemeral port with a random token and a /32 grant. It exercises authenticated SQL writes and reads through the LAN address, invalid credentials, host isolation, forwarded headers and browser origins. It restarts with a different CIDR to verify rejection even with the correct token. No live node or SCADA data is needed.
 
 ### Optional restored SCADA workload
 

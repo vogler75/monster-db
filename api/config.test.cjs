@@ -12,6 +12,7 @@ test("YAML examples match the generated node schema", () => {
   for (const name of [
     "standalone",
     "mcp",
+    "mcp-lan",
     "standalone-lan",
     "standalone-password",
     "cluster",
@@ -21,6 +22,10 @@ test("YAML examples match the generated node schema", () => {
     "production",
   ]) {
     const node = example(name)
+    if (name === "mcp-lan") {
+      assert.equal(check(node), false)
+      node.mcp.auth.tokens[0].token_hash = "a".repeat(64)
+    }
     if (["production", "standalone-password"].includes(name)) {
       // Supply syntactically valid digests in place of intentionally invalid credentials.
       assert.equal(check(node), false)
@@ -36,6 +41,10 @@ test("MCP is optional and its authentication modes have independent settings", (
   const { mcp } = example("mcp")
   const valid = (patch) => check({ ...example("standalone"), mcp: { ...mcp, ...patch } })
   assert.equal(example("standalone").mcp, undefined)
+  assert.equal(valid({ auto_approve: true }), true)
+  assert.equal(valid({ auto_approve: "yes" }), false)
+  assert.equal(valid({ allow_insecure_http: "true" }), false)
+  assert.equal(valid({ allowed_cidrs: [] }), false)
   assert.equal(valid({ approval_token_hash: "plain-text" }), false)
   assert.ok(
     valid({
@@ -74,7 +83,6 @@ test("the MCP guide and plan match the generated YAML schema", () => {
       const { mcp } = parse(body)
       if (!mcp) continue
       modes.push(mcp.auth.mode)
-      if (mcp.approval_token_hash) mcp.approval_token_hash = "a".repeat(64)
       for (const [i, t] of (mcp.auth.tokens ?? []).entries()) t.token_hash = String(i).repeat(64)
       assert(check({ ...example("standalone"), mcp }), JSON.stringify(check.errors))
     }

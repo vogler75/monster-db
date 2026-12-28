@@ -27,7 +27,12 @@ const PAGE = 50
 const LIMIT = 500
 const tones = { SUCCEEDED: "green", RUNNING: "blue", FAILED: "amber" }
 const languages = { SQL: "SQL", INFLUXQL: "InfluxQL", PROMQL: "PromQL" }
-const sources = { POSTGRES: "PostgreSQL", HTTP: "InfluxDB or Prometheus endpoint", API: "Console or API" }
+const sources = {
+  POSTGRES: "PostgreSQL",
+  HTTP: "InfluxDB or Prometheus endpoint",
+  API: "Console or API",
+  MCP: "MCP",
+}
 const view = { node: null, order: "NEWEST", language: "", state: "", search: "" }
 let load = null
 
@@ -84,7 +89,7 @@ const row = (s) => [
   pill(words(s.state), tones[s.state]),
   languages[s.language],
   number(s.rowCount),
-  s.user,
+  s.source === "MCP" ? span("", "MCP · " + s.user.slice(-8)) : s.user,
   button(s.statement.replace(/\s+/g, " ").slice(0, 300), () => details(s), null, "inline statement", {
     title: s.errorMessage || null,
   }),

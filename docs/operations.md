@@ -213,10 +213,11 @@ ORDER BY duration_ms DESC LIMIT 20;
 | `row_count` | Rows returned or changed. For PromQL over HTTP, the number of samples |
 | `sql`, `language`, `parameter_count` | The first 4,096 bytes of the text, its language `sql`, `influxql` or `promql`, and the number of parameters. Parameter values are not recorded. |
 | `user_name`, `database_name`, `application_name`, `client_address` | Who sent the statement. For InfluxQL and PromQL over HTTP, the application is the `User-Agent`. The address is unknown for the console, GraphQL and TLS connections over HTTP. |
-| `source` | `postgres`, `http` for the InfluxDB and Prometheus endpoints, or `api` for the console and GraphQL |
+| `source` | `postgres`, `http` for the InfluxDB and Prometheus endpoints, `api` for the console and GraphQL, or `mcp` for MCP reads and executed changes |
 | `in_transaction` | Whether the statement ran inside an open transaction |
 | `error_code`, `error_message` | Code and message of a failed statement |
 
+- **MCP.** Search for MCP in the console or filter by `source = 'mcp'` in SQL. The log shows query jobs (including EXPLAIN and tag queries) and submitted changes. Write duration covers the submission attempt. Check `get_operation` after a timeout. Planning, paging and receipt lookups are excluded. MCP error details are masked.
 - **Size.** Set [`query_log.entries`](configuration.md#query-log) from 0 to 10,000. 0 turns the log off.
 - **Access.** Administrators see all statements in their databases. Other accounts see only their own. A console opened from the network without signing in is an anonymous reader and shows only the queries of that browser's computer. Sign in as an administrator to see everything. Constants in the text of a statement are visible, so use parameters for sensitive values.
 - **Own entries.** Reading `monsterdb.query_log` is a statement too and appears in the log. The console page and `sqlStatements` do not add entries.

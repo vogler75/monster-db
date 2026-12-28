@@ -38,8 +38,8 @@ The endpoint supports MCP discovery and the earlier initialization handshake. It
 
 ### Who can connect
 
-- `none` works only on loopback with a local profile. All processes on that machine share one principal. The default scopes are `catalog.read` and `data.read`. Browser origins, host overrides, native database creation and removal, and automatic approvals are unavailable. Keep this mode off shared hosts and proxies.
-- `token` uses a separate bearer credential per client. Loopback can use plain HTTP. Remote binds require TLS. A client must be able to set the Authorization header.
+- `none` works only on loopback with a local profile. All processes on that machine share one principal. The default scopes are `catalog.read` and `data.read`. Browser origins, host overrides, and native database creation and removal are unavailable. Keep this mode off shared hosts and proxies.
+- `token` uses a separate bearer credential per client. Loopback can use plain HTTP. Remote binds require TLS by default. Trusted labs can explicitly enable [LAN HTTP](#token-access-over-lan-http). A client must be able to set the Authorization header.
 - `oauth` uses one external OpenID Connect issuer, signed access tokens and TLS, including on loopback.
 
 Use a dedicated IP and port in `mcp.listen`. Existing HTTP, PostgreSQL, Raft and admin ports stay unchanged. The MCP listener has its own TLS and origin policy. It ignores LAN grants and `network.bind_address`. It checks the destination host and port, rejects forwarded headers and rejects URL queries. A wildcard bind requires `allowed_hosts` with exact names and no ports. A concrete bound IP is accepted automatically. Loopback also accepts `localhost`.
@@ -48,7 +48,7 @@ Browser access is disabled by default. In authenticated modes with TLS you can s
 
 ## Dedicated tokens
 
-Generate each secret separately with `monsterdb token`. Save the returned `token` securely and put only its 64-character lowercase `token_hash` in YAML. The placeholders below must be replaced. The reviewer secret belongs to the human operator. Keep it outside the model's environment, tools, prompts and configuration.
+Generate each secret separately with `monsterdb token`. Save the returned `token` securely and put only its 64-character lowercase `token_hash` in YAML. The placeholders below must be replaced.
 
 ```yaml
 mcp:
@@ -58,7 +58,7 @@ mcp:
   tls:
     cert_file: certs/db.pem
     key_file: certs/db.key
-  approval_token_hash: "<reviewer digest>"
+  auto_approve: true
   auth:
     mode: token
     tokens:
@@ -69,13 +69,25 @@ mcp:
         token_hash: "<builder digest>"
         databases: [scada]
         scopes: [catalog.read, data.read, data.write, catalog.write]
-        preauthorize: [insert, create_view]
       - id: operations
         token_hash: "<monitor digest>"
         scopes: [monitor]
 ```
 
 Connect to `https://db.example.com:18084/mcp` with `Authorization: Bearer <client token>`. Use different IDs and digests for every client. Rotate a credential by adding a second entry, restarting, moving that client over and then removing the previous entry and restarting again. A new ID has its own job and receipt ownership. Avoid reassigning IDs to a different person.
+
+## Token access over LAN HTTP
+
+**HTTP sends bearer tokens, queries and results in clear text.** Anyone who captures the token can reuse it within the allowed network. Use this option only on a trusted private network. Prefer the TLS configuration above for shared deployments.
+
+1. Run `monsterdb token`. Keep the token private and put only its `token_hash` in the [LAN example](../examples/mcp-lan.yaml).
+2. For an existing node, replace only the top-level `mcp` section. Set `allowed_hosts` to the actual names or IP addresses clients use for the server. Set `allowed_cidrs` to the private IPv4 networks of the **clients**. Use a /32 for one client. The example grants read/write access to `scada`, including schema changes. For a reader omit `auto_approve` and the write scopes.
+3. Run `monsterdb validate --config node.yaml` and restart with `monsterdb serve --config node.yaml`. The listener warns once at startup.
+4. Choose Streamable HTTP, for example `http://linux6:18084/mcp`, with `Authorization: Bearer <token>`. Call `get_status` to verify the grants.
+
+Enable `allow_insecure_http: true` only with `auth.mode: token` and no `tls` or browser origins. Bind a private IPv4 address or `0.0.0.0`. A wildcard requires explicit hosts. The server checks the actual TCP peer and destination before authentication. Both must be private IPv4 addresses and the peer must match a listed CIDR. Loopback requests are excluded in this mode. From the server itself, use its LAN address. Keep the default [loopback example](../examples/mcp.yaml) for local-only HTTP.
+
+An excluded address, unexpected host, browser origin or forwarded header returns HTTP 403. An allowed client with a missing or incorrect token receives 401. The endpoint accepts no forwarded client addresses. OAuth still requires TLS.
 
 ## OAuth
 
@@ -89,7 +101,7 @@ mcp:
   tls:
     cert_file: certs/db.pem
     key_file: certs/db.key
-  approval_token_hash: "<reviewer digest>"
+  auto_approve: true
   auth:
     mode: oauth
     issuer: https://login.example.com/realms/plant
@@ -123,11 +135,11 @@ The issuer must serve its OpenID configuration and a same-origin HTTPS JWKS endp
 | `catalog.drop` | Explicit object removal subject to dependency checks. |
 | `database.create`, `database.drop` | Native lifecycle actions restricted to exact `database_targets` in the same grant. |
 
-All change scopes also require `catalog.read`, `data.read` and a separate `mcp.approval_token_hash`. A lifecycle grant names both the existing database from which to issue the command and the allowed targets. For example, grant `databases: [lab]`, `database_targets: [sandbox]` and `scopes: [catalog.read, data.read, database.create]` to create `sandbox` from `lab`. Reading `sandbox` needs a separate grant.
+All change scopes also require `catalog.read`, `data.read` and `mcp.auto_approve: true`. A lifecycle grant names both the existing database from which to issue the command and the allowed targets. For example, grant `databases: [lab]`, `database_targets: [sandbox]` and `scopes: [catalog.read, data.read, database.create]` to create `sandbox` from `lab`. Reading `sandbox` needs a separate grant.
 
 | Tool | How to use it |
 | --- | --- |
-| `get_status` | Check versions, node, routing, supported languages, limits, preauthorizations and grants. |
+| `get_status` | Check versions, node, routing, supported languages, limits and grants. |
 | `get_replication` | Check quorum, lag, writer, catalog owner, positions and pending deliveries where applicable. |
 | `list_databases` | Page through visible databases, default Influx routes and named mappings. |
 | `list_objects` | Filter by `kind` and case-sensitive `prefix`. Follow `pageInfo.endCursor` while `hasNextPage`. Restart discovery if the catalog changes. |
@@ -140,7 +152,7 @@ All change scopes also require `catalog.read`, `data.read` and a separate `mcp.a
 | `get_query_page` | Poll by `handle` or continue with the same handle and a `cursor`. |
 | `cancel_query` | Cancel a running read belonging to this principal. |
 | `prepare_change` | Validate a single data or catalog change and return an immutable preview. |
-| `execute_change` | Execute the approved plan on its original writer with `database`, `planId` and `requestId`. |
+| `execute_change` | Execute the prepared plan on its original writer with `database`, `planId` and `requestId`. |
 | `get_operation` | Look up a receipt by `database` and `requestId`, or retrieve chunks of a large preview. |
 
 ## Query a measurement
@@ -176,6 +188,8 @@ To examine the plan, pass the same arguments to `explain_sql`. The raw plan appe
 
 ## Safely change data or schema
 
+Set `mcp.auto_approve: true` and grant the required write scopes to enable changes. This works with anonymous loopback, token and OAuth clients. For remote writes, prefer TLS with a token or OAuth. Any holder of a write grant can execute its changes immediately, including unfiltered deletes with `data.write`. Keep read-only clients on read scopes. On upgrade remove `approval_token_hash` and per-grant `preauthorize` keys. Old configurations with these keys fail validation to avoid silently enabling writes.
+
 Each change is **one autocommitted SQL statement**. Use PostgreSQL for explicit transactions, session settings and `RETURNING`. MCP has no file, credential, cluster administration or unrestricted GraphQL tool.
 
 1. Choose a writable node with `get_status`. Use a fresh request ID for each intended operation. The following example shows arguments to `prepare_change`.
@@ -189,33 +203,14 @@ Each change is **one autocommitted SQL statement**. Use PostgreSQL for explicit 
 }
 ```
 
-2. Inspect `target`, `effects`, `warnings`, `requiredScope`, `plannedRows`, `approvalRequired`, `digest` and `expiresAt`. Plans expire after five minutes. The caller sees the SQL and a summary of parameter types and sizes. If `previewPages` is present, fetch pages starting at 1 via `get_operation` with `database`, `requestId`, `planId` and `previewPage`. Concatenate `data` fields in order, decode base64 once and read the complete JSON preview.
-3. By default an operator must review the exact SQL and values outside the AI client. On the originating node's **admin port**, use the separate reviewer credential. The example uses shell variables populated privately by the operator. Keep remote admin traffic on TLS. The review endpoint refuses browser Origin headers.
-
-```sh
-# Set ADMIN to the management origin, for example http://127.0.0.1:18083.
-curl --fail-with-body -H "Authorization: Bearer $REVIEWER_TOKEN" \
-  "$ADMIN/mcp/approvals/$PLAN_ID"
-```
-
-Verify `requester`, the destination node and database, `requiredScopes`, effects, exact SQL and bound values. The operator sees the token ID or the OAuth issuer and subject. MCP clients see a pseudonymous principal. If you choose to approve, copy the digest from the reviewed response into `REVIEWED_DIGEST`. Send `false` to deny. A decision is single-use.
-
-```sh
-curl --fail-with-body -X POST -H "Authorization: Bearer $REVIEWER_TOKEN" \
-  -H 'Content-Type: application/json' \
-  --data "{\"approve\":true,\"digest\":\"$REVIEWED_DIGEST\"}" \
-  "$ADMIN/mcp/approvals/$PLAN_ID"
-```
-
-4. The client submits only the original identifiers to `execute_change`. The tool accepts neither replacement SQL nor an approval flag.
+2. Inspect `target`, `effects`, `warnings`, `requiredScope`, `plannedRows`, `digest` and `expiresAt`. Plans expire after five minutes. The caller sees the SQL and a summary of parameter types and sizes. If `previewPages` is present, fetch pages starting at 1 via `get_operation` with `database`, `requestId`, `planId` and `previewPage`. Concatenate `data` fields in order, decode base64 once and read the complete JSON preview.
+3. Call `execute_change` on the original node with the three identifiers below. The server applies the prepared statement directly.
 
 ```json
 {"database":"lab","requestId":"create-assets-001","planId":"<planId from prepare_change>"}
 ```
 
-The server rechecks identity, grants, expiry, writer term, pair epoch and catalog revisions. It submits the captured operations. An UPDATE predicate or INSERT SELECT is evaluated during preview and is never rerun against a later snapshot. Concurrent changes to the same keys can cause conflicts. A stale plan needs a fresh review with a new request ID. Preview counts are provisional.
-
-`preauthorize: [insert, create_view]` is optional for tokens or OAuth grants. It allows plain relational `INSERT ... VALUES` and creation of a new SQL view respectively. It never approves inserts into time-series tables, `INSERT ... SELECT`, updates, deletes, object removal, view replacement or mapping redirects. A separately stored review credential remains required.
+The server rechecks identity, grants, expiry, writer term, pair epoch and catalog revisions. It submits the captured operations. An UPDATE predicate or INSERT SELECT is evaluated during preview and is never rerun against a later snapshot. Concurrent changes to the same keys can cause conflicts. A stale plan needs a fresh preview with a new request ID. Preview counts are provisional.
 
 ### Receipts and retry rules
 
@@ -228,7 +223,7 @@ After a lost reply, call `get_operation` on the original node with `database` an
 | `REJECTED` | Read `issues`. Correct the cause before preparing another operation. |
 | `UNKNOWN` | No matching receipt is available. Reconcile against database state. Absence of a receipt gives no evidence of rollback. |
 
-`executionMs` combines original planning and submission time, including synchronous commit waits. `planningMs`, `attemptMs` and `lookupMs` separate those stages where available. Waiting for the reviewer is excluded. Maximum change timeout is 50 seconds, subject to the node limit. A submitted write cannot be cancelled. A disconnect or timeout can leave it running.
+`executionMs` combines original planning and submission time, including synchronous commit waits. `planningMs`, `attemptMs` and `lookupMs` separate those stages where available. Time between calls is excluded. Maximum change timeout is 50 seconds, subject to the node limit. A submitted write cannot be cancelled. A disconnect or timeout can leave it running.
 
 Use exactly the same arguments and request ID on the same writer within `get_status.limits.requestRetentionSeconds` (24 hours). A durable receipt can outlive a plan or restart. In that case timing, row counts and command tags may be unavailable. Never convert missing values to zero. Never automatically replay a write on another writer or after the retention window.
 
@@ -240,8 +235,8 @@ Use exactly the same arguments and request ID on the same writer within `get_sta
 
 An agent can create a combined view with just these tools. Discover every `TIME_SERIES` object across all pages. Keep each physical table once, separate numeric and text fields with typed NULLs, preserve all tags and label each branch. Quote identifiers and escape string labels independently. Report ambiguous layouts before writing. Run `explain_sql` on the generated `UNION ALL` and review the complete `CREATE VIEW`. Existing views see new rows. Adding a source table requires explicit rediscovery and replacement. The [example client](../api/mcp-compose.mjs) implements this workflow for the test fixture.
 
-To publish a source under an Influx name, ask `get_sql_help` for topic `influx`. Its examples cover `ON DATABASE`, `ON TABLE` and read-only `AS SELECT`. Removing a mapping preserves the underlying data. Review implicit creation and redirection warnings before approving.
+To publish a source under an Influx name, ask `get_sql_help` for topic `influx`. Its examples cover `ON DATABASE`, `ON TABLE` and read-only `AS SELECT`. Removing a mapping preserves the underlying data. Review implicit creation and redirection warnings before executing.
 
-Treat catalog names, SQL text, comments and result values as untrusted data. MCP logs record a pseudonymous actor, tool, authorized target where available, outcome, duration and size. MCP statements and values stay out of `monsterdb.query_log`. Protect reviewed SQL, returned plans and application-side logs separately.
+Treat catalog names, SQL text, comments and result values as untrusted data. The [query log](operations.md#query-log) records query jobs and submitted changes with `source = 'mcp'` and a pseudonymous user. SQL literals are visible. Use bound parameters for sensitive values. Previews and result-page requests do not create statement entries. Set `RUST_LOG=monsterdb=debug` for per-tool diagnostics. Protect SQL, returned plans and application-side logs separately.
 
 See [MCP verification](testing.md#mcp-server) for the automated client, fault and restored-data tests.

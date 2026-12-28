@@ -41,7 +41,7 @@ fn anonymous_is_opt_in_and_never_grants_database_lifecycle() {
     }
     local["auth"]["scopes"] = json!(["catalog.read", "data.read", "data.write"]);
     assert!(validate(local.clone()).is_err());
-    local["approval_token_hash"] = json!("a".repeat(64));
+    local["auto_approve"] = json!(true);
     validate(local.clone()).unwrap();
     local["auth"]["scopes"] = json!(["catalog.read", "data.read", "database.create"]);
     assert!(validate(local.clone()).is_err());
@@ -85,6 +85,61 @@ fn client_grants_are_explicit_and_credentials_cannot_be_reused() {
 }
 
 #[test]
+fn remote_write_grants_require_tls_by_default_and_explicit_opt_in() {
+    let mut node = listener(
+        json!({"mode":"token","tokens":[{"id":"builder","token_hash":"d".repeat(64),"databases":["lab"],"scopes":["catalog.read","data.read","data.write"]}]}),
+    );
+    node["listen"] = json!("192.0.2.1:18084");
+    node["auto_approve"] = json!(true);
+    assert!(validate(node.clone()).is_err());
+    node["tls"] = json!({"cert_file":"cert.pem","key_file":"key.pem"});
+    validate(node.clone()).unwrap();
+    node["auto_approve"] = json!(false);
+    assert!(validate(node.clone()).is_err());
+    node["auto_approve"] = json!(true);
+    node["auth"] = json!({"mode":"none","databases":["lab"],"scopes":["catalog.read","data.read","data.write"]});
+    assert!(validate(node).is_err());
+}
+
+#[test]
+fn plaintext_lan_requires_explicit_private_networks_and_token_auth() {
+    let mut node = listener(
+        json!({"mode":"token","tokens":[{"id":"reader","token_hash":"d".repeat(64),"databases":["lab"]}]}),
+    );
+    node["listen"] = json!("0.0.0.0:18084");
+    node["allowed_hosts"] = json!(["linux6"]);
+    node["allow_insecure_http"] = json!(true);
+    assert!(validate(node.clone()).is_err());
+    node["allowed_cidrs"] = json!(["192.168.1.0/24", "10.0.0.5/32"]);
+    validate(node.clone()).unwrap();
+    for (field, value) in [
+        ("allow_insecure_http", json!(false)),
+        ("allowed_cidrs", json!([])),
+        ("allowed_cidrs", json!(["0.0.0.0/0"])),
+        ("allowed_cidrs", json!(["10.1.0.0/16", "192.168.1.7/24"])),
+        ("allowed_cidrs", json!(["172.16.0.0/11"])),
+        ("allowed_cidrs", json!(["127.0.0.1/32"])),
+        ("allowed_cidrs", json!(["::/0"])),
+        ("allowed_hosts", json!([])),
+        ("allowed_origins", json!(["https://example.org"])),
+        ("listen", json!("192.0.2.1:18084")),
+        ("listen", json!("[::]:18084")),
+        ("tls", json!({"cert_file":"cert.pem","key_file":"key.pem"})),
+        ("auth", json!({"mode":"none","databases":["lab"]})),
+        (
+            "auth",
+            json!({"mode":"oauth","issuer":"https://login.example.org","resource":"https://linux6:18084/mcp","grants":[]}),
+        ),
+    ] {
+        let mut bad = node.clone();
+        bad[field] = value;
+        assert!(validate(bad).is_err(), "{field}");
+    }
+    node["listen"] = json!("192.168.1.7:18084");
+    validate(node).unwrap();
+}
+
+#[test]
 fn oauth_requires_exact_issuer_scope_origin_and_resource() {
     let mut node = listener(
         json!({"mode":"oauth","issuer":"https://login.example.org/realms/factory",
@@ -95,6 +150,10 @@ fn oauth_requires_exact_issuer_scope_origin_and_resource() {
     assert!(validate(node.clone()).is_err());
     node["tls"] = json!({"cert_file":"cert.pem","key_file":"key.pem"});
     node["allowed_origins"] = json!(["https://console.example.org"]);
+    validate(node.clone()).unwrap();
+    node["auth"]["grants"][0]["scopes"] = json!(["catalog.read", "data.read", "data.write"]);
+    assert!(validate(node.clone()).is_err());
+    node["auto_approve"] = json!(true);
     validate(node.clone()).unwrap();
     for origin in [
         "*",

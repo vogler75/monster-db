@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Disposable lab only. HTTP exposes the token, statements and results on the wire.
+# For an existing node copy only mcp. Edit the hostnames, CIDRs and database.
+# Run monsterdb token and substitute its token_hash below before starting.
+profile: standalone
+database: scada
+cluster:
+  cluster_id: example-mcp-lan
+  node_id: 1
+  voters: [127.0.0.1:18082]
+network:
+  http: 127.0.0.1:18080
+  postgres: 127.0.0.1:18081
+  raft: 127.0.0.1:18082
+  admin: 127.0.0.1:18083
+storage:
+  data_dir: mcp-lan-data
+mcp:
+  enabled: true
+  listen: 0.0.0.0:18084
+  allowed_hosts: [linux6, 192.168.1.7]
+  allow_insecure_http: true
+  allowed_cidrs: [192.168.1.0/24]
+  auto_approve: true
+  auth:
+    mode: token
+    tokens:
+      - id: scada_rw
+        token_hash: "<replace with token_hash from monsterdb token>"
+        databases: [scada]
+        scopes: [catalog.read, data.read, data.write, catalog.write]

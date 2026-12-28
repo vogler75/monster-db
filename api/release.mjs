@@ -50,6 +50,11 @@ try {
     await cli("validate", "--config", example)
   }
   const schema = await readFile(join(assets, "schemas", "monsterdb-config.schema.json"), "utf8")
+  const lanExample = parseNode(await readFile(join(assets, "examples", "mcp-lan.yaml"), "utf8"))
+  lanExample.mcp.auth.tokens[0].token_hash = token_hash
+  const mcpLanPath = join(nodePath, "mcp-lan.yaml")
+  await writeFile(mcpLanPath, nodeYaml(lanExample))
+  await cli("validate", "--config", mcpLanPath)
   assert.deepEqual(JSON.parse((await cli("config", "schema")).stdout), JSON.parse(schema))
   await assert.rejects(cli("config", "defaults", "--format", "json"))
   for (const name of ["old.json", "renamed.yaml"]) {
@@ -75,7 +80,7 @@ try {
   await reject({ mcp: { ...mcp, listen: "0.0.0.0:18084" } }, /TLS|port/)
   await reject(
     { mcp: { ...mcp, auth: { ...mcp.auth, scopes: ["catalog.read", "data.read", "data.write"] } } },
-    /approval_token_hash/
+    /auto_approve/
   )
   const reader = { database: "lab", allowed_cidrs: ["192.168.1.0/25", "10.1.2.3/32"] }
   const lanPath = join(nodePath, "lan.yaml")

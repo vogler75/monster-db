@@ -19,17 +19,14 @@ const database = "lab"
 const quote = (s) => '"' + s.replaceAll('"', '""') + '"'
 const lab = await Lab.create({ size: 1, controls: false })
 const [node] = lab.nodes
-const reviewer = secret(),
-  builder = secret()
-const endpoint = await listener(
-  node,
-  [grant("builder", builder, full, [database, "plant"], { database_targets: ["plant"] })],
-  reviewer
-)
-const operator = node.admin + "/mcp"
+const builder = secret()
+const endpoint = await listener(node, [
+  grant("builder", builder, full, [database, "plant"], { database_targets: ["plant"] }),
+])
+
 let c
 const run = (statement, extra = {}) => query(c, { database, statement, timeoutMs: 30000, ...extra })
-const apply = (sql, parameters, where = database) => change(c, operator, reviewer, where, sql, parameters)
+const apply = (sql, parameters, where = database) => change(c, where, sql, parameters)
 try {
   await startChecked(node)
   c = await connect(endpoint, builder)
@@ -58,7 +55,7 @@ try {
     )
   }
   assert.equal((await discover(c, database, "RELATIONAL", 2)).length, 6)
-  const env = [c, operator, reviewer, database, "all_readings"]
+  const env = [c, database, "all_readings"]
   const initial = await combine(...env)
   assert.equal(initial.tables.length, 243)
   const at = " WHERE time=TIMESTAMPTZ '2025-01-01 00:00:00+00'"

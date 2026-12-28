@@ -438,29 +438,15 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
             post(crate::replication::membership::change),
         )
         .merge(crate::management::routes(&app.node.config.graphql)?);
-    let r = if app
-        .node
-        .config
-        .mcp
-        .as_ref()
-        .is_some_and(|m| m.enabled && m.approval_token_hash.is_some())
-    {
-        r.route(
-            "/mcp/approvals/{id}",
-            get(crate::mcp::changes::review).post(crate::mcp::changes::decide),
-        )
-    } else {
-        r
-    };
     #[cfg(feature = "test-controls")]
     let r = r.route("/test/{action}", post(test_control));
     Ok(r.with_state(app))
 }
 
 #[derive(Clone, Copy)]
-struct HttpConnection {
-    peer: std::net::SocketAddr,
-    local: Option<std::net::IpAddr>,
+pub(crate) struct HttpConnection {
+    pub(crate) peer: std::net::SocketAddr,
+    pub(crate) local: Option<std::net::IpAddr>,
 }
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>

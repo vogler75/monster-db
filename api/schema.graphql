@@ -66,7 +66,7 @@ type Query {
     order: StatementOrder! = NEWEST
     language: Language
     state: StatementState
-    "Text in the statement, user, database or application name. Ignores case."
+    "Text in the statement, user, database, source or application name. Ignores case."
     search: String
     first: Int! = 50
   ): SqlStatementLog!
@@ -674,7 +674,7 @@ type QueryJob {
 
 enum StatementOrder { NEWEST SLOWEST }
 enum StatementState { RUNNING SUCCEEDED FAILED CANCELLED }
-enum StatementSource { POSTGRES HTTP API }
+enum StatementSource { POSTGRES HTTP API MCP }
 type SqlStatementLog {
   nodeId: ID!
   "Statements this node keeps. 0 if the log is turned off."

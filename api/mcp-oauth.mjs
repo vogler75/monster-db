@@ -17,7 +17,6 @@ import {
   listener,
   query,
   reader,
-  review,
   secret,
   startChecked,
   writer,
@@ -223,12 +222,13 @@ try {
   const issuer = "https://127.0.0.1:" + authorityPort
   const resource = "https://127.0.0.1:" + resourcePort + "/mcp"
   const origin = "https://console.example.org"
-  const reviewer = secret()
+
   let oidc = provider(issuer, resource)
   const issuerTLS = await certificates(n.dir)
   login = createServer(issuerTLS, (req, res) => oidc.handler(req, res))
   await new Promise((ok, fail) => login.once("error", fail).listen(authorityPort, "127.0.0.1", ok))
-  await listener(n, null, reviewer, {
+  await listener(n, null, {
+    auto_approve: true,
     listen: "127.0.0.1:" + resourcePort,
     allowed_origins: [origin],
     tls: { cert_file: "mdb.crt", key_file: "mdb.key" },
@@ -296,11 +296,6 @@ try {
   assert.match(denied.headers.get("www-authenticate"), /insufficient_scope/)
   assert.match(denied.headers.get("www-authenticate"), /scope="lab.ddl"/)
   const preview = await call(client, "prepare_change", { database: "archive", ...sql })
-  assert.ok(preview.approvalRequired)
-  const reviewed = await review(n.admin + "/mcp", reviewer, preview)
-  assert.equal(reviewed.requester.issuer, issuer)
-  assert.ok(reviewed.requester.subject)
-  assert.ok(!preview.requester)
   const reduced = await authorize(issuer, resource, "lab.reader")
   const declined = await probe(reduced.access_token, {
     body: JSON.stringify({
