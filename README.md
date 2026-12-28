@@ -8,11 +8,11 @@ MonsterDB is a Rust database for applications that need both a history of measur
 
 [Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Clustering vs. redundancy](docs/replication-modes.md) · [Test a failover](#test-a-failover) · [Documentation](#documentation)
 
-[Node configuration](docs/configuration.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json) | [Connect an AI client](docs/mcp.md)
+[Node configuration](docs/configuration.md) | [Standalone YAML](examples/standalone.yaml) | [Generated JSON Schema](schemas/monsterdb-config.schema.json) | [MCP server for AI clients](docs/mcp.md)
 
 ## Start a local database
 
-**Version 0.5.0** · [Release notes and upgrade steps](docs/operations.md#upgrading-to-05) · Rust 1.95+ · Native compiler toolchain · CMake
+**Version 0.5.1** · [Release notes and upgrade steps](docs/operations.md#upgrading-to-051) · Rust 1.95+ · Native compiler toolchain · CMake
 
 Download a [GitHub release](https://github.com/vogler75/monster-db/releases) for Debian amd64 or Windows x86-64. See [release builds](docs/testing.md#github-releases) for tag and verification instructions.
 

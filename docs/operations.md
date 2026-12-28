@@ -74,6 +74,16 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.5.1
+
+MonsterDB **0.5.1** adds a built-in [Model Context Protocol (MCP) server](mcp.md) for AI clients. It is disabled by default. Start with the [read-only example](../examples/mcp.yaml) to explore tables, run SQL, InfluxQL and PromQL, and inspect query plans.
+
+- **Access.** Choose anonymous loopback access, bearer tokens or OAuth. The server [recognizes its own hostname and IP addresses](mcp.md#server-hostnames-and-addresses) when you omit `allowed_hosts`.
+- **Writes.** Clients need [explicit write scopes](mcp.md#safely-change-data-or-schema) and `mcp.auto_approve: true`. If you tried a development build, remove `approval_token_hash` and per-grant `preauthorize` before validating the configuration.
+- **Query log.** Select [Language → MCP](#query-log) to inspect tool names, arguments, duration and status. Queries appear separately in their own language. Bound values are masked. SQL literals remain visible.
+
+From 0.5.0, keep your data directories and restart without `--bootstrap`. Install [the same version on every node](#one-version-on-all-nodes). From 0.4.x or earlier, follow the [0.5 upgrade steps](#upgrading-to-05) below, especially for active/active pairs.
+
 ## Upgrading to 0.5
 
 **Active/active pairs cannot be upgraded in place.** The newest measurement value now always wins, and the review of disputed fields is gone. Version 0.5.0 refuses to open the data of an earlier pair and leaves it unchanged. Resolve open disputes and export a backup with the old version, then [restore it into two fresh writers](active-active.md#upgrade-a-pair-from-040-or-041).
