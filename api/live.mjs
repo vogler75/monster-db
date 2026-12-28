@@ -449,6 +449,34 @@ await testLab(async (lab, leader) => {
       },
     })
   )
+  // Each node keeps its own query log. Read it through another node.
+  await result(a, b, "SELECT 1 AS query_log_probe")
+  assert.equal((await execute(a, b, "SELECT * FROM query_log_probe_missing")).state, "FAILED")
+  const logged = (node, filter = {}) =>
+    call(b, "SqlStatements", {
+      node: String(node.id),
+      order: "NEWEST",
+      search: "QUERY_LOG_PROBE",
+      first: 10,
+      ...filter,
+    })
+  const log = await logged(a)
+  assert.equal(log.nodeId, String(a.id))
+  assert.equal(log.matchCount, 2)
+  assert.deepEqual(
+    log.items.map((s) => [s.statement, s.state, s.language, s.source, s.database]),
+    [
+      ["SELECT * FROM query_log_probe_missing", "FAILED", "SQL", "API", "lab"],
+      ["SELECT 1 AS query_log_probe", "SUCCEEDED", "SQL", "API", "lab"],
+    ]
+  )
+  assert.ok(log.items[0].errorCode && log.items[0].errorMessage)
+  assert.equal(log.items[1].rowCount, "1")
+  const page = await logged(a, { first: 1 })
+  assert.deepEqual([page.items.length, page.matchCount], [1, 2])
+  assert.equal((await logged(a, { state: "FAILED" })).matchCount, 1)
+  assert.equal((await logged(a, { language: "PROMQL" })).matchCount, 0)
+  assert.equal((await logged(b)).matchCount, 0, "the other node did not run them")
   const owned = await execute(a, b, "SELECT 1 AS one")
   await a.kill()
   const lost = await b.graphql(operation("Results"), { id: owned.id })
