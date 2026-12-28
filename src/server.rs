@@ -705,7 +705,30 @@ async fn tag_indexes(node: Replica) -> std::io::Result<()> {
         sleep(Duration::from_secs(5)).await;
     }
 }
+/// Average background file reads of the integrity sweep, in bytes per second.
+const SWEEP_RATE: u64 = 32 << 20;
+
 async fn integrity(node: Replica) -> std::io::Result<()> {
+    // A quick start left these checksums open. Do not wait for the daily sweep.
+    let (mut files, mut bytes) = (vec![], 0);
+    for file in node.store.state.load().files().filter(|f| f.deferred()) {
+        bytes += file.meta.size;
+        files.push(Arc::downgrade(file));
+    }
+    if !files.is_empty() {
+        let (begun, count) = (Instant::now(), files.len());
+        let size = bytes as f64 / (1 << 20) as f64;
+        tracing::info!(
+            target: "monsterdb::storage",
+            "verifying the checksums of {count} Parquet files ({size:.1} MiB) in the background"
+        );
+        sweep(&node, files, 0., true).await?;
+        tracing::info!(
+            target: "monsterdb::storage",
+            "verified the checksums of {count} Parquet files ({size:.1} MiB) in {:.2} s",
+            begun.elapsed().as_secs_f64()
+        );
+    }
     loop {
         // Avoid pinning a full generation for a day. Only retain a strong
         // reference for the file being read, so compaction can reclaim space.
@@ -721,28 +744,43 @@ async fn integrity(node: Replica) -> std::io::Result<()> {
             continue;
         }
         let spacing = node.config.scrub_seconds as f64 / files.len() as f64;
-        for file in files {
-            // Stagger work over the sweep and cap average background reads
-            // at 32 MiB/s. Files retired while we slept can be skipped.
-            let Some(size) = file.upgrade().map(|b| b.meta.size) else {
-                continue;
-            };
-            sleep(Duration::from_secs_f64(
-                spacing.max(size as f64 / (32 << 20) as f64),
-            ))
-            .await;
-            let Some(block) = file.upgrade() else {
-                continue;
-            };
-            let guard = node.store.work.checking_files.start();
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                block.scrub()
-            })
-            .await?
-            .map_err(std::io::Error::other)?;
-        }
+        sweep(&node, files, spacing, false).await?;
     }
+}
+/// Checksum files at least `spacing` seconds apart. Optionally skip those that
+/// a checkpoint has verified since they were opened.
+async fn sweep(
+    node: &Replica,
+    files: Vec<std::sync::Weak<crate::storage::Block>>,
+    spacing: f64,
+    deferred: bool,
+) -> std::io::Result<()> {
+    for file in files {
+        // Stagger work over the sweep and cap average background reads.
+        // Files retired while we slept can be skipped.
+        let Some(size) = file
+            .upgrade()
+            .filter(|b| !deferred || b.deferred())
+            .map(|b| b.meta.size)
+        else {
+            continue;
+        };
+        sleep(Duration::from_secs_f64(
+            spacing.max(size as f64 / SWEEP_RATE as f64),
+        ))
+        .await;
+        let Some(block) = file.upgrade() else {
+            continue;
+        };
+        let guard = node.store.work.checking_files.start();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            block.scrub()
+        })
+        .await?
+        .map_err(std::io::Error::other)?;
+    }
+    Ok(())
 }
 async fn maintenance(app: App) -> std::io::Result<()> {
     let node = &app.node;

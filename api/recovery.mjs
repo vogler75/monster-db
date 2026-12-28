@@ -327,6 +327,47 @@ async function online() {
     { size: 1, settings: { scrub_seconds: 1 } }
   )
 }
+async function quick() {
+  await testLab(
+    async (_, node) => {
+      const log = () => readFile(join(node.dir, "server.log"), "utf8")
+      await node.lp(await fixture("readings.lp"))
+      await node.control("compact")
+      await node.kill()
+      await node.start()
+      await until(
+        async () => / verified the checksums of 1 Parquet files/.test(await log()),
+        20000,
+        "first sweep"
+      )
+      assert.match(await log(), /monsterdb::storage: loaded and checked only the size of 1 Parquet files/)
+      assert.doesNotMatch(await log(), /replication::machine: .*(Parquet|leftover)/)
+      await node.kill()
+      // Damage the writer name in the footer. The file stays readable with the
+      // same size, so only the checksum can tell.
+      const dir = join(node.dir, "data", "tables")
+      const files = (await readdir(dir)).filter((f) => f.endsWith(".parquet"))
+      assert.equal(files.length, 1)
+      const path = join(dir, files[0])
+      const bytes = await readFile(path)
+      const at = bytes.lastIndexOf("parquet-rs")
+      assert(at > 0)
+      bytes[at] ^= 1
+      await writeFile(path, bytes)
+      await node.start()
+      assert.notEqual((await exited(node)).code, 0)
+      assert.match(await log(), /published Parquet segment failed integrity check/)
+      // Without the same size not even a quick start succeeds.
+      await node.kill()
+      await writeFile(path, bytes.subarray(1))
+      await node.start()
+      assert.notEqual((await exited(node)).code, 0)
+      assert.match(await log(), /segment [a-f0-9]{64} has \d+ bytes instead of \d+/)
+      console.info("PASS quick start verified checksums in the background and rejected a changed size")
+    },
+    { size: 1, settings: { startup_verification: "quick" } }
+  )
+}
 const cases = {
   sql: () => twoCopies("SQL", false),
   lp: () => twoCopies("LP", false),
@@ -337,6 +378,7 @@ const cases = {
   lostResponse,
   partition,
   online,
+  quick,
 }
 const names = process.argv.slice(2)
 for (const name of names.length ? names : Object.keys(cases)) {

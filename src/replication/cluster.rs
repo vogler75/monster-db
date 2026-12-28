@@ -89,7 +89,7 @@ impl Replica {
         if config.pair() {
             super::pair::recover(&config, &disk)?;
         }
-        let store = Store::open(disk.clone(), &config.database)?;
+        let store = Store::open(disk.clone(), &config.database, config.startup_verification)?;
         let net = Transport::new(config.clone(), client);
         if config.pair() {
             net.pair_epoch.store(

@@ -27,7 +27,10 @@ use std::{
     fs::File,
     io::{Read, Seek},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -49,6 +52,8 @@ pub struct Block {
     pub path: PathBuf,
     metadata: OnceLock<ArrowReaderMetadata>,
     verified: parking_lot::Mutex<Option<SystemTime>>,
+    /// Opened by size only. Its checksum has not been verified yet.
+    deferred: AtomicBool,
     fault: OnceLock<Arc<OnceLock<String>>>,
 }
 pub struct DiskRow<'a> {
@@ -150,6 +155,21 @@ impl Segment {
             return Err(Error::internal(format!(
                 "segment {} failed integrity check",
                 self.hash
+            )));
+        }
+        Ok(path)
+    }
+    /// Only check that the file exists with the expected size. The caller must
+    /// have the checksum verified later, see [`Block::defer`].
+    pub(crate) fn check_size(&self, dir: &Path) -> Result<PathBuf> {
+        let path = self.path(dir)?;
+        let found = std::fs::metadata(&path)
+            .map_err(|e| Error::internal(format!("segment {} is not readable: {e}", self.hash)))?
+            .len();
+        if found != self.size {
+            return Err(Error::internal(format!(
+                "segment {} has {found} bytes instead of {}",
+                self.hash, self.size
             )));
         }
         Ok(path)
@@ -333,6 +353,7 @@ impl Block {
             path,
             metadata: OnceLock::new(),
             verified: parking_lot::Mutex::new(stamp),
+            deferred: AtomicBool::new(false),
             fault: OnceLock::new(),
         }))
     }
@@ -361,6 +382,7 @@ impl Block {
                 }
                 file.rewind().map_err(Error::internal)?;
                 *self.verified.lock() = stamp;
+                self.deferred.store(false, Ordering::Release);
             }
             Ok(file)
         };
@@ -393,6 +415,21 @@ impl Block {
 
     pub(crate) fn scrub(&self) -> Result<()> {
         self.checked_file(true).map(drop)
+    }
+    /// The checksum of this file still has to be verified.
+    pub(crate) fn defer(&self) {
+        self.deferred.store(true, Ordering::Release);
+    }
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred.load(Ordering::Acquire)
+    }
+    /// Verify a deferred checksum now. Call this before deriving another file
+    /// from this one, which would give damaged values a valid checksum.
+    pub(crate) fn confirm(&self) -> Result<()> {
+        if self.deferred() {
+            self.scrub()?;
+        }
+        Ok(())
     }
     #[cfg(feature = "test-controls")]
     pub fn group_count(&self) -> usize {

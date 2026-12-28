@@ -220,6 +220,20 @@ impl QueryLogging {
     }
 }
 
+/// Checks of the published Parquet files before a starting node becomes ready.
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupVerification {
+    /// Check the size and SHA-256 of every file.
+    #[default]
+    Full,
+    /// Check that every table file exists with the expected size. Verify checksums in the
+    /// background after startup.
+    Quick,
+}
+
 /// Validated runtime settings. NodeFile owns the external configuration format.
 #[derive(Clone)]
 pub struct Config {
@@ -259,6 +273,7 @@ pub struct Config {
     /// Combined per-node budget for outgoing Parquet snapshot data.
     pub snapshot_bytes_per_second: u64,
     pub scrub_seconds: u64,
+    pub startup_verification: StartupVerification,
     pub test_controls: bool,
 }
 /// Failure detection between the voters of a majority cluster. Use the same

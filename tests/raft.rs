@@ -107,6 +107,7 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
             checkpoint_seconds: 30,
             snapshot_bytes_per_second: 32 << 20,
             scrub_seconds: 86_400,
+            startup_verification: Default::default(),
             test_controls: false,
         };
         let client = monsterdb::tls::Channels::new(&cfg).unwrap().client;

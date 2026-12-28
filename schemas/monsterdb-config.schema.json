@@ -798,6 +798,25 @@
       },
       "additionalProperties": false
     },
+    "StartupVerification": {
+      "description": "Checks of the published Parquet files before a starting node becomes ready.",
+      "oneOf": [
+        {
+          "description": "Check the size and SHA-256 of every file.",
+          "type": "string",
+          "enum": [
+            "full"
+          ]
+        },
+        {
+          "description": "Check that every table file exists with the expected size. Verify checksums in the background after startup.",
+          "type": "string",
+          "enum": [
+            "quick"
+          ]
+        }
+      ]
+    },
     "Storage": {
       "type": "object",
       "required": [
@@ -853,6 +872,15 @@
           "format": "uint64",
           "maximum": 1073741824.0,
           "minimum": 262144.0
+        },
+        "startup_verification": {
+          "description": "Checks of the Parquet files at startup. full verifies the checksum of every file first. quick checks only that table files exist with the expected size, and verifies checksums in the background. Queries could return damaged data until then.",
+          "default": "full",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StartupVerification"
+            }
+          ]
         }
       },
       "additionalProperties": false

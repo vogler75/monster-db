@@ -20,6 +20,8 @@ storage:
   retained_logs: 512
   checkpoint_seconds: 30
   scrub_seconds: 86400
+  # quick checks only file sizes at startup and verifies checksums in the background.
+  startup_verification: full
   snapshot_bytes_per_second: 33554432
 # The last SQL, InfluxQL and PromQL statements, shown by monsterdb.query_log. 0 turns the log off.
 query_log:

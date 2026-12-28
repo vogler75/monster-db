@@ -84,6 +84,15 @@ struct Entry {
     version: u64,
     location: Location,
 }
+impl Entry {
+    fn file(&self) -> Option<&Block> {
+        match &self.location {
+            Location::Disk(file, _) => Some(file),
+            Location::Patched(p) => Some(&p.file),
+            Location::Pending(_) | Location::Deleted => None,
+        }
+    }
+}
 
 type HourProofs = [Arc<OnceLock<[u8; 32]>>; 24];
 type HourDigests = [[u8; 32]; 24];
@@ -1111,6 +1120,9 @@ impl Table {
             }
             for chunk in keys.chunks(SEGMENT_ROWS) {
                 let entries = chunk.iter().map(|&k| &part.index[k]).collect::<Vec<_>>();
+                for source in entries.iter().filter_map(|e| e.file()) {
+                    source.confirm()?;
+                }
                 let file = Block::write_streamed(
                     dir,
                     &self.schema,

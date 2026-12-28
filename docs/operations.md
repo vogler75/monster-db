@@ -36,7 +36,7 @@ monsterdb serve --config lab-one/node.yaml --bootstrap
 
 After the first successful startup stop the process with Ctrl+C. Unix builds also handle SIGTERM. Restart with the same configuration.
 
-Each start immediately logs the version to standard output, then every startup step. While Parquet files are loaded and verified, a progress message appears about every five seconds. The last startup message gives the total time. Every referenced file is checksummed on up to eight threads, so this grows with the stored data.
+Each start immediately logs the version to standard output, then every startup step. While Parquet files are loaded, a progress message appears about every five seconds. The last startup message gives the total time. By default every referenced file is checksummed on up to eight threads, so this grows with the stored data. [Startup verification](#startup-verification) can move the checksums to the background.
 
 ```powershell
 monsterdb serve --config lab-one/node.yaml
@@ -245,7 +245,7 @@ ORDER BY id DESC LIMIT 20;
 
 ### Configuration limits
 
-The following settings in `node.yaml` require a restart. Place them under `storage` as unquoted integers.
+The following settings in `node.yaml` require a restart. Place them under `storage`. Write numbers without quotes.
 
 Set the optional path `export_dir` in the same section to choose where [time-range exports](management.md#export-a-time-range) go. It defaults to `exports` inside `data_dir`.
 
@@ -256,6 +256,7 @@ Set the optional path `export_dir` in the same section to choose where [time-ran
 | `checkpoint_seconds` | 30 | Periodic checkpoint trigger for pending data, from 1 to 86,400 seconds |
 | `snapshot_bytes_per_second` | 33,554,432 | Shared outgoing file transfer budget per node, from 256 KiB/s to 1 GiB/s |
 | `scrub_seconds` | 86,400 | Target time for a sweep of published files, from 1 second to 7 days, averaging at most 32 MiB/s of file reads |
+| `startup_verification` | `full` | Checks of the Parquet files [before the node becomes ready](#startup-verification), `full` or `quick` |
 
 The configuration editor uses optimistic revisions. Reload after a conflict. The four live settings are validated and replicated before activation.
 
@@ -265,6 +266,25 @@ The configuration editor uses optimistic revisions. Reload after a conflict. The
 | Cluster | `MAX_QUERY_ROWS` | 100,000 | 1 to 250,000 |
 | Node | `FLUSH_BATCH_BYTES` | 16 MiB | 64 KiB to 128 MiB |
 | Node | `COMPACTION_WORKERS` | 1 | 1 to 8 |
+
+### Startup verification
+
+`storage.startup_verification` selects what a node checks before it becomes ready. It applies to every replication mode and to this node only.
+
+| Value | Before the node is ready | Afterwards |
+|---|---|---|
+| `full` | Size and SHA-256 of every file | Regular sweep within `scrub_seconds` |
+| `quick` | Every file exists and has the expected size | A first sweep starts immediately and verifies all checksums at up to 32 MiB/s, then the regular sweep |
+
+Both values build the key index from the files before the node is ready, so `quick` saves only the time for the checksums. The small files with retry records and undelivered active-active changes are always verified in full.
+
+**Queries can return wrong data with `quick`** if a file was damaged without changing its size, until the first sweep reaches that file. The sweep then stops the node, as it does at any other time. At 32 MiB/s it takes about 11 minutes for 21 GB. A restart begins again, so let the first sweep finish. Keep `full` if a wrong result is worse than a longer start, in particular on a standalone node without a replica.
+
+- The log says at startup whether files were verified or only checked for size, and reports the start and the end of the first sweep.
+- Merging files and building a tag index verify the source files first, so damaged values never receive a new valid checksum.
+- Snapshot installation and backup verification always check full checksums. A backup exported before the first sweep has finished can contain a damaged file, which `monsterdb verify --backup` detects.
+
+The messages about loading, verification and leftover files use the log target `monsterdb::storage`. The filter `RUST_LOG=monsterdb=info` includes them.
 
 ### Checkpoints and small files
 

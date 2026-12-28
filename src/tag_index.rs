@@ -110,6 +110,7 @@ impl Table {
                     .map(|(_, v)| 128 + 4 * v.len())
                     .sum::<usize>();
             for run in self.runs.values().skip(cached) {
+                run.block.confirm()?;
                 let mut unique = BTreeSet::new();
                 let filter = Filter {
                     start: run.meta.start,

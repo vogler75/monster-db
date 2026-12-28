@@ -4,6 +4,7 @@ use super::{
     log::{Disk, FORMAT, err},
 };
 use crate::{
+    config::StartupVerification,
     engine::{Applied, Image, State},
     storage::Block,
 };
@@ -26,6 +27,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Neutral log target for local files. Every mode loads them, also standalone.
+const LOG: &str = "monsterdb::storage";
 
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1 << 20) as f64
@@ -53,21 +57,33 @@ impl Manifest {
         let dir = disk.tables();
         self.load_with(disk, &|part| part.verify(&dir))
     }
-    /// Load at server start. This checksums every file and can take minutes,
-    /// so report progress at regular intervals.
-    fn load_reporting(self, disk: &Disk) -> io::Result<Package> {
+    /// Load at server start. This can take minutes, in particular if it checksums
+    /// every file, so report progress at regular intervals. A quick start only
+    /// checks the size of table files and leaves their checksums to the sweep.
+    fn load_reporting(self, disk: &Disk, mode: StartupVerification) -> io::Result<Package> {
+        let full = mode == StartupVerification::Full;
         let (total, size) = self
             .image
             .files()
             .fold((0u64, 0u64), |(n, sum), f| (n + 1, sum + f.size));
         tracing::info!(
-            "loading and verifying {total} Parquet files ({:.1} MiB)",
+            target: LOG,
+            "{} {total} Parquet files ({:.1} MiB)",
+            if full {
+                "loading and verifying"
+            } else {
+                "loading and checking only the size of"
+            },
             mib(size)
         );
         let progress = Mutex::new((0u64, 0u64, Instant::now()));
         let dir = disk.tables();
-        self.load_with(disk, &|f| {
-            let path = f.verify(&dir)?;
+        let package = self.load_with(disk, &|f| {
+            let path = if full {
+                f.verify(&dir)?
+            } else {
+                f.check_size(&dir)?
+            };
             let mut progress = progress.lock();
             let (files, bytes, last) = &mut *progress;
             *files += 1;
@@ -75,14 +91,27 @@ impl Manifest {
             if last.elapsed() >= Duration::from_secs(5) {
                 *last = Instant::now();
                 tracing::info!(
-                    "verified {files} of {total} Parquet files ({:.1} of {:.1} MiB, {:.0}%)",
+                    target: LOG,
+                    "{} {files} of {total} Parquet files ({:.1} of {:.1} MiB, {:.0}%)",
+                    if full { "verified" } else { "checked the size of" },
                     mib(*bytes),
                     mib(size),
                     *bytes as f64 * 100. / size.max(1) as f64
                 );
             }
             Ok(path)
-        })
+        })?;
+        if !full {
+            // Loading reads retry and delivery files in full and has verified them.
+            let databases = package.state.databases.values();
+            for file in databases
+                .flat_map(|d| d.tables.values())
+                .flat_map(|t| t.files())
+            {
+                file.defer();
+            }
+        }
+        Ok(package)
     }
     pub(super) fn load_with(
         self,
@@ -138,11 +167,11 @@ pub struct Store {
     pub transfer_index: AtomicU64,
 }
 impl Store {
-    pub fn open(disk: Arc<Disk>, db: &str) -> io::Result<Arc<Self>> {
+    pub fn open(disk: Arc<Disk>, db: &str, mode: StartupVerification) -> io::Result<Arc<Self>> {
         let begun = Instant::now();
         let current = disk
             .read::<Manifest>("checkpoint")?
-            .map(|m| m.load_reporting(&disk))
+            .map(|m| m.load_reporting(&disk, mode))
             .transpose()?;
         let (meta, mut state) = current
             .as_ref()
@@ -172,14 +201,19 @@ impl Store {
             .files()
             .fold((0u64, 0u64), |(n, sum), b| (n + 1, sum + b.meta.size));
         tracing::info!(
-            "loaded and verified {files} Parquet files ({:.1} MiB) in {:.2} s",
+            target: LOG,
+            "{} {files} Parquet files ({:.1} MiB) in {:.2} s",
+            match mode {
+                StartupVerification::Full => "loaded and verified",
+                StartupVerification::Quick => "loaded and checked only the size of",
+            },
             mib(bytes),
             begun.elapsed().as_secs_f64()
         );
         // Never install files by directory listing. An interrupted manifest
         // switch can leave a verified, unreachable segment behind. Defer its
         // reclamation until publication, so a resuming peer may still reuse it.
-        tracing::info!("checking for leftover files");
+        tracing::info!(target: LOG, "checking for leftover files");
         let live = state.files().map(|b| &b.path).collect::<HashSet<_>>();
         let mut retired = HashMap::new();
         for item in std::fs::read_dir(disk.tables())? {
@@ -471,5 +505,135 @@ impl RaftStateMachine<Types> for Machine {
     }
     async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, Package>>> {
         Ok(self.0.current().map(Package::snapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, ingest};
+    use StartupVerification::{Full, Quick};
+
+    struct Lab {
+        _dir: tempfile::TempDir,
+        config: Config,
+    }
+    impl Lab {
+        /// A checkpoint with one published table file.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("node.yaml");
+            std::fs::write(&path, include_str!("../../examples/standalone.yaml")).unwrap();
+            let config = Config::load(&path).unwrap();
+            let disk = Disk::open(&config).unwrap();
+            let mut state = State::initial("lab");
+            let cmd = ingest::prepare(&state, "lab", "m,tag=a value=1 60", "s", 0).unwrap();
+            state.apply(&cmd, 1).unwrap();
+            let (_, image) = state.checkpoint(&disk.tables(), false).unwrap();
+            let id = LogId::new(
+                openraft::alias::CommittedLeaderIdOf::<Types> {
+                    term: 1,
+                    node_id: 1,
+                },
+                1,
+            );
+            let manifest = Manifest {
+                format: FORMAT,
+                id: "test".into(),
+                cluster: disk.cluster.clone(),
+                meta: Meta {
+                    last_log_id: Some(id),
+                    ..Default::default()
+                },
+                image,
+            };
+            disk.write("checkpoint", &manifest).unwrap();
+            Self { _dir: dir, config }
+        }
+        fn open(&self, mode: StartupVerification) -> io::Result<Arc<Store>> {
+            Store::open(Disk::open(&self.config)?, "lab", mode)
+        }
+        fn file(&self) -> PathBuf {
+            let mut files = std::fs::read_dir(self.config.data_dir.join("tables")).unwrap();
+            let path = files.next().unwrap().unwrap().path();
+            assert!(files.next().is_none());
+            path
+        }
+        /// Change the writer name in the footer. The file keeps its size and
+        /// stays readable, so only its checksum shows the damage.
+        fn damage(&self) {
+            let mut data = std::fs::read(self.file()).unwrap();
+            let name = b"parquet-rs";
+            let at = data.windows(name.len()).rposition(|w| w == name).unwrap();
+            data[at] ^= 1;
+            std::fs::write(self.file(), data).unwrap();
+        }
+    }
+    fn block(store: &Store) -> Arc<Block> {
+        store.state.load().files().next().unwrap().clone()
+    }
+
+    #[test]
+    fn full_start_rejects_a_damaged_file() {
+        let lab = Lab::new();
+        assert!(!block(&lab.open(Full).unwrap()).deferred());
+        lab.damage();
+        let e = lab.open(Full).err().unwrap().to_string();
+        assert!(e.contains("failed integrity check"), "{e}");
+    }
+
+    #[test]
+    fn quick_start_leaves_checksums_to_the_sweep() {
+        let lab = Lab::new();
+        let store = lab.open(Quick).unwrap();
+        assert!(block(&store).deferred());
+        block(&store).scrub().unwrap();
+        assert!(!block(&store).deferred());
+        drop(store);
+
+        lab.damage();
+        let store = lab.open(Quick).unwrap();
+        assert!(store.disk.fault.get().is_none());
+        assert!(block(&store).scrub().is_err());
+        assert!(store.disk.fault.get().is_some());
+    }
+
+    /// Merging a damaged file would store its values under a new, valid checksum.
+    #[test]
+    fn compaction_verifies_deferred_files_first() {
+        let lab = Lab::new();
+        let store = lab.open(Quick).unwrap();
+        let old = block(&store);
+        store
+            .state
+            .load()
+            .checkpoint(&store.disk.tables(), true)
+            .unwrap();
+        assert!(!old.deferred());
+        drop(store);
+
+        lab.damage();
+        let store = lab.open(Quick).unwrap();
+        let e = store
+            .state
+            .load()
+            .checkpoint(&store.disk.tables(), true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("checksum mismatch"), "{e}");
+        assert!(store.disk.fault.get().is_some());
+    }
+
+    #[test]
+    fn quick_start_rejects_missing_and_resized_files() {
+        let lab = Lab::new();
+        let data = std::fs::read(lab.file()).unwrap();
+        std::fs::write(lab.file(), &data[..data.len() - 1]).unwrap();
+        let e = lab.open(Quick).err().unwrap().to_string();
+        assert!(e.contains("bytes instead of"), "{e}");
+        std::fs::remove_file(lab.file()).unwrap();
+        let e = lab.open(Quick).err().unwrap().to_string();
+        assert!(e.contains("is not readable"), "{e}");
     }
 }

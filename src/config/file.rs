@@ -120,6 +120,11 @@ pub struct Storage {
     #[serde(default = "scrub_seconds")]
     #[schemars(range(min = 1, max = 604800))]
     scrub_seconds: u64,
+    /// Checks of the Parquet files at startup. full verifies the checksum of every file first.
+    /// quick checks only that table files exist with the expected size, and verifies checksums
+    /// in the background. Queries could return damaged data until then.
+    #[serde(default)]
+    startup_verification: StartupVerification,
 }
 
 fn min_password_length() -> usize {
@@ -241,6 +246,7 @@ impl NodeFile {
                 checkpoint_seconds: checkpoint_seconds(),
                 snapshot_bytes_per_second: snapshot_rate(),
                 scrub_seconds: scrub_seconds(),
+                startup_verification: StartupVerification::default(),
             },
             security: Security::default(),
             graphql: Graphql::default(),
@@ -337,6 +343,7 @@ impl From<NodeFile> for Config {
             checkpoint_seconds,
             snapshot_bytes_per_second,
             scrub_seconds,
+            startup_verification,
         } = storage;
         let Security {
             anonymous_read_access,
@@ -385,6 +392,7 @@ impl From<NodeFile> for Config {
             checkpoint_seconds,
             snapshot_bytes_per_second,
             scrub_seconds,
+            startup_verification,
             anonymous_read_access,
             anonymous_write_access,
             password_access,
