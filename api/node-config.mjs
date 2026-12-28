@@ -29,6 +29,8 @@ export function nodeYaml({
   min_password_length,
   test_controls,
   graphql,
+  query_log,
+  mcp,
   ...storage
 }) {
   return stringify(
@@ -51,12 +53,14 @@ export function nodeYaml({
             }
           : undefined,
       graphql,
+      query_log,
+      mcp,
     },
     { lineWidth: 0 }
   )
 }
 
 export function parseNode(text) {
-  const { profile, database, cluster, network, storage, security, graphql } = parse(text)
-  return { profile, database, ...cluster, ...network, ...storage, ...security, graphql }
+  const { profile, database, cluster, network, storage, security, graphql, query_log, mcp } = parse(text)
+  return { profile, database, ...cluster, ...network, ...storage, ...security, graphql, query_log, mcp }
 }

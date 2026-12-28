@@ -31,6 +31,7 @@ hmac = "0.13"
 imbl = { version = "7", features = ["serde"] }
 influxdb-line-protocol = "2"
 ipnet = { version = "2", features = ["serde"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 openraft = { version = "0.10.2", features = ["serde","type-alias"] }
 parking_lot = "0.12"
 parquet = { version = "60", default-features = false, features = ["arrow", "arrow_canonical_extension_types", "zstd", "snap"] }
@@ -39,6 +40,7 @@ promql-parser = "0.11"
 rayon = "1.12"
 redb = "3.1"
 regex = "1"
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream","json"] }
 rmp-serde = "1"
 rpassword = "7"

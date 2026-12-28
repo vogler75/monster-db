@@ -11,6 +11,7 @@ const example = (name) => parse(readFileSync(join(__dirname, "../examples", name
 test("YAML examples match the generated node schema", () => {
   for (const name of [
     "standalone",
+    "mcp",
     "standalone-lan",
     "standalone-password",
     "cluster",
@@ -28,6 +29,56 @@ test("YAML examples match the generated node schema", () => {
       })
     }
     assert(check(node), JSON.stringify(check.errors))
+  }
+})
+
+test("MCP is optional and its authentication modes have independent settings", () => {
+  const { mcp } = example("mcp")
+  const valid = (patch) => check({ ...example("standalone"), mcp: { ...mcp, ...patch } })
+  assert.equal(example("standalone").mcp, undefined)
+  assert.equal(valid({ approval_token_hash: "plain-text" }), false)
+  assert.ok(
+    valid({
+      auth: { mode: "token", tokens: [{ id: "operator", token_hash: "a".repeat(64), scopes: ["monitor"] }] },
+    })
+  )
+  assert.ok(
+    valid({
+      tls: { cert_file: "node.pem", key_file: "node.key" },
+      auth: {
+        mode: "oauth",
+        issuer: "https://login.example.org",
+        resource: "https://localhost:18084/mcp",
+        grants: [{ scope: "db.read", databases: ["lab"], scopes: ["catalog.read", "data.read"] }],
+      },
+    })
+  )
+  for (const patch of [
+    { allow_all: true },
+    { auth: {} },
+    { auth: { mode: "none" } },
+    { auth: { ...mcp.auth, scopes: ["admin"] } },
+    { auth: { ...mcp.auth, tokens: [] } },
+    { auth: { mode: "token", tokens: [{ id: "monitor", token: "raw" }] } },
+    { auth: { mode: "oauth", issuer: "https://issuer.example" } },
+  ]) {
+    assert.equal(valid(patch), false, JSON.stringify(patch))
+  }
+})
+
+test("the MCP guide and plan match the generated YAML schema", () => {
+  for (const name of ["docs/mcp.md", "plans/mcp-server.md"]) {
+    const doc = readFileSync(join(__dirname, "..", name), "utf8")
+    const modes = []
+    for (const [, body] of doc.matchAll(/^\x60{3}yaml\r?\n([\s\S]*?)^\x60{3}/gm)) {
+      const { mcp } = parse(body)
+      if (!mcp) continue
+      modes.push(mcp.auth.mode)
+      if (mcp.approval_token_hash) mcp.approval_token_hash = "a".repeat(64)
+      for (const [i, t] of (mcp.auth.tokens ?? []).entries()) t.token_hash = String(i).repeat(64)
+      assert(check({ ...example("standalone"), mcp }), JSON.stringify(check.errors))
+    }
+    assert.deepEqual(modes, ["none", "token", "oauth"])
   }
 })
 

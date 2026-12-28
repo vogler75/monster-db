@@ -47,7 +47,7 @@ impl Interval {
     }
 }
 /// Whole UTC days of a year (YYYY), month (YYYY-MM) or day (YYYY-MM-DD).
-pub(super) fn days(within: &str) -> Result<RangeInclusive<i64>> {
+pub(crate) fn days(within: &str) -> Result<RangeInclusive<i64>> {
     let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
     let first = match (within.len(), within.split_once('-')) {
         (4, None) if digits(within) => format!("{within}-01-01"),

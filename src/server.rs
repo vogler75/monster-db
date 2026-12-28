@@ -41,6 +41,7 @@ impl IntoResponse for Error {
 }
 #[derive(Clone)]
 pub struct App {
+    pub(crate) mcp_plans: Arc<crate::mcp::changes::Plans>,
     pub backups: Arc<Semaphore>,
     pub jobs: Arc<crate::management::Jobs>,
     pub exports: Arc<crate::management::Exports>,
@@ -52,6 +53,7 @@ pub struct App {
 impl App {
     pub fn new(node: Replica) -> Self {
         Self {
+            mcp_plans: Default::default(),
             backups: Arc::new(Semaphore::new(1)),
             jobs: Default::default(),
             exports: Default::default(),
@@ -383,6 +385,7 @@ async fn test_control(
         }
         "release-writes" => n.writes.add_permits(64),
         "expire-jobs" => app.jobs.clean(value::now() + 601_000_000_000),
+        "expire-mcp-plans" => app.mcp_plans.expire_for_test(),
         "isolate" => n.net.isolated.store(true, Ordering::Release),
         "connect" => n.net.isolated.store(false, Ordering::Release),
         "compact" | "checkpoint" => {
@@ -435,6 +438,20 @@ fn admin_routes(app: App) -> anyhow::Result<Router> {
             post(crate::replication::membership::change),
         )
         .merge(crate::management::routes(&app.node.config.graphql)?);
+    let r = if app
+        .node
+        .config
+        .mcp
+        .as_ref()
+        .is_some_and(|m| m.enabled && m.approval_token_hash.is_some())
+    {
+        r.route(
+            "/mcp/approvals/{id}",
+            get(crate::mcp::changes::review).post(crate::mcp::changes::decide),
+        )
+    } else {
+        r
+    };
     #[cfg(feature = "test-controls")]
     let r = r.route("/test/{action}", post(test_control));
     Ok(r.with_state(app))
@@ -752,6 +769,7 @@ async fn maintenance(app: App) -> std::io::Result<()> {
             )));
         }
         app.jobs.clean(value::now());
+        app.mcp_plans.clean();
         {
             let mut slot = node.verification.lock();
             if slot
@@ -802,6 +820,7 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     let c = Arc::new(config);
     let channels = Channels::new(&c)?;
     let bind = c.listeners();
+    let mcp = crate::mcp::Listener::bind(&c).await?;
     let (api, pg, raft, admin) = tokio::try_join!(
         TcpListener::bind(bind.http),
         TcpListener::bind(bind.postgres),
@@ -833,6 +852,9 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
         }
     }
     let mut services = tokio::task::JoinSet::new();
+    if let Some(listener) = mcp {
+        services.spawn(listener.serve(app.clone()));
+    }
     services.spawn(crate::tls::peers(
         raft,
         channels.peer,

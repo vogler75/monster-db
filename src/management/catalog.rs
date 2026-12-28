@@ -9,7 +9,7 @@ use crate::{
     value::Kind,
 };
 
-fn col(s: &Schema, i: usize) -> J {
+pub(crate) fn col(s: &Schema, i: usize) -> J {
     let c = &s.columns[i];
     let role = match c.role {
         Role::Attribute => "ATTRIBUTE",
@@ -29,7 +29,7 @@ fn col(s: &Schema, i: usize) -> J {
         }))
     })
 }
-fn table(db: &Database, t: &Table, dual: bool) -> J {
+pub(crate) fn table(db: &Database, t: &Table, dual: bool) -> J {
     let s = &t.schema;
     let archived = crate::archive::mounted(db).filter(|a| a.catalog.schema.id == s.id);
     let primary = s
@@ -60,7 +60,7 @@ fn table(db: &Database, t: &Table, dual: bool) -> J {
     }
     result
 }
-fn view(db: &Database, v: &View) -> Result<J> {
+pub(crate) fn view(db: &Database, v: &View) -> Result<J> {
     let s = &db.table(&v.table)?.schema;
     let map = |m: &Mapping| json!({"columnId":s.column_id(m.idx),"alias":m.alias});
     let lookup = match &v.join {

@@ -95,7 +95,9 @@ impl QueryLog {
         self.capacity
     }
     pub fn begin(&self, origin: Origin, sql: &str, parameters: usize) -> Running {
-        if self.capacity == 0 {
+        // MCP audits record metadata only. SQL text, literals and failure
+        // details from an agent never enter the optional statement log.
+        if self.capacity == 0 || origin.user.starts_with("__mdb_mcp_") {
             return Running(None);
         }
         let sql = sql.trim();

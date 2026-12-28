@@ -24,6 +24,10 @@ pub const MAX_MUTATIONS: usize = 100_000;
 pub struct Database {
     pub name: String,
     pub revision: u64,
+    /// Local snapshot boundary for volatile plans and cursors. A database can
+    /// be dropped and recreated with the same name and revision. Never use
+    /// this process-local value to decide the result of a replicated command.
+    pub(crate) loaded_at_index: u64,
     pub tables: BTreeMap<String, Table>,
     pub views: BTreeMap<String, View>,
     pub influx: BTreeMap<String, InfluxName>,
@@ -41,10 +45,11 @@ impl Database {
             .chain(archive.into_iter().flat_map(|a| a.segments()))
     }
 
-    fn new(name: &str) -> Self {
+    fn new(name: &str, loaded_at_index: u64) -> Self {
         Self {
             name: name.into(),
             revision: 1,
+            loaded_at_index,
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
             influx: BTreeMap::new(),
@@ -359,7 +364,7 @@ impl Image {
             .build()
             .map_err(Error::internal)?;
         for db in &self.databases {
-            let mut d = Database::new(&db.name);
+            let mut d = Database::new(&db.name, self.index);
             d.views = db.views.clone();
             d.influx = db.influx.clone();
             d.sql_views = db.sql_views.clone();
@@ -382,7 +387,7 @@ impl Image {
 impl State {
     pub fn initial(db: &str) -> Self {
         let mut state = Self::default();
-        state.databases.insert(db.into(), Database::new(db));
+        state.databases.insert(db.into(), Database::new(db, 0));
         state
     }
     pub fn database(&self, name: &str) -> Result<&Database> {
@@ -488,7 +493,7 @@ impl State {
                         "an Influx database with this name already exists",
                     ));
                 }
-                let db = Database::new(&cmd.db);
+                let db = Database::new(&cmd.db, self.index);
                 applied.resource = Some(db.id());
                 applied.revision = Some(db.revision);
                 self.databases.insert(cmd.db.clone(), db);

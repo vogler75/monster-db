@@ -391,12 +391,15 @@ impl Session {
         if let Some(cmd) = cmd {
             let target = cmd.db.clone();
             let result = backend.commit(cmd).await;
-            tracing::info!(
-                actor=%self.user, database=%target, operation=%out.tag,
-                resource=?result.as_ref().ok().and_then(|a| a.resource.as_deref()),
-                state=result.as_ref().map_or_else(|e| e.code.as_str(), |_| "APPLIED"),
-                "SQL catalog change"
-            );
+            // A capture-only planner can validate DDL without applying it.
+            if !result.as_ref().is_ok_and(|applied| applied.index == 0) {
+                tracing::info!(
+                    actor=%self.user, database=%target, operation=%out.tag,
+                    resource=?result.as_ref().ok().and_then(|a| a.resource.as_deref()),
+                    state=result.as_ref().map_or_else(|e| e.code.as_str(), |_| "APPLIED"),
+                    "SQL catalog change"
+                );
+            }
             out.read_index = result?.index
         }
         Ok(out)

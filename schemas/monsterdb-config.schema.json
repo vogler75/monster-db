@@ -36,6 +36,17 @@
         }
       ]
     },
+    "mcp": {
+      "description": "Dedicated Model Context Protocol listener. Omit to keep MCP disabled.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Mcp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "network": {
       "description": "Listener addresses, including port numbers.",
       "allOf": [
@@ -198,6 +209,24 @@
       },
       "additionalProperties": false
     },
+    "Automatic": {
+      "oneOf": [
+        {
+          "description": "Only INSERT ... VALUES into an ordinary table with an explicit primary key.",
+          "type": "string",
+          "enum": [
+            "insert"
+          ]
+        },
+        {
+          "description": "Only a new SQL view. Never replacement or automatic publication as an Influx name.",
+          "type": "string",
+          "enum": [
+            "create_view"
+          ]
+        }
+      ]
+    },
     "Cluster": {
       "type": "object",
       "required": [
@@ -316,6 +345,227 @@
       },
       "additionalProperties": false
     },
+    "Mcp": {
+      "type": "object",
+      "required": [
+        "auth",
+        "enabled",
+        "listen"
+      ],
+      "properties": {
+        "allowed_hosts": {
+          "description": "Exact DNS names (no port). Also accept the bound address and localhost on loopback.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_origins": {
+          "description": "Optional exact HTTPS browser origins. Never allowed with anonymous access.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "approval_token_hash": {
+          "description": "Independent digest from monsterdb token for human review on the management port. Required for any grant that can change data or schema.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "auth": {
+          "$ref": "#/definitions/McpAuth"
+        },
+        "enabled": {
+          "description": "Explicit opt-in. A disabled listener registers no HTTP routes.",
+          "type": "boolean"
+        },
+        "listen": {
+          "description": "Dedicated address, independent of network.bind_address. Remote clients require TLS.",
+          "type": "string"
+        },
+        "tls": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/McpTls"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpAuth": {
+      "oneOf": [
+        {
+          "description": "Local development only. No implicit administrator privileges.",
+          "type": "object",
+          "required": [
+            "databases",
+            "mode"
+          ],
+          "properties": {
+            "databases": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "none"
+              ]
+            },
+            "scopes": {
+              "default": [
+                "catalog.read",
+                "data.read"
+              ],
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Scope"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "mode",
+            "tokens"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "token"
+              ]
+            },
+            "tokens": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/McpToken"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "One external OpenID Connect issuer with signed JWT access tokens.",
+          "type": "object",
+          "required": [
+            "grants",
+            "issuer",
+            "mode",
+            "resource"
+          ],
+          "properties": {
+            "ca_file": {
+              "description": "Optional private CA certificate for the issuer, relative to this YAML file.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "grants": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/OAuthGrant"
+              }
+            },
+            "issuer": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "oauth"
+              ]
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "McpTls": {
+      "type": "object",
+      "required": [
+        "cert_file",
+        "key_file"
+      ],
+      "properties": {
+        "cert_file": {
+          "type": "string"
+        },
+        "key_file": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpToken": {
+      "type": "object",
+      "required": [
+        "id",
+        "token_hash"
+      ],
+      "properties": {
+        "database_targets": {
+          "description": "Explicit names that may be created or dropped from the granted databases.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "databases": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "preauthorize": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Automatic"
+          }
+        },
+        "scopes": {
+          "default": [
+            "catalog.read",
+            "data.read"
+          ],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Scope"
+          }
+        },
+        "token_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
     "Network": {
       "type": "object",
       "required": [
@@ -356,6 +606,47 @@
         "raft": {
           "description": "Private Raft transport.",
           "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OAuthGrant": {
+      "type": "object",
+      "required": [
+        "scope",
+        "scopes"
+      ],
+      "properties": {
+        "database_targets": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "databases": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "preauthorize": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Automatic"
+          }
+        },
+        "scope": {
+          "description": "Exact external OAuth scope, matched as a word.",
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Scope"
+          }
         }
       },
       "additionalProperties": false
@@ -449,6 +740,19 @@
         }
       },
       "additionalProperties": false
+    },
+    "Scope": {
+      "type": "string",
+      "enum": [
+        "monitor",
+        "catalog.read",
+        "data.read",
+        "data.write",
+        "catalog.write",
+        "catalog.drop",
+        "database.create",
+        "database.drop"
+      ]
     },
     "Security": {
       "type": "object",

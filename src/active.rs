@@ -401,6 +401,13 @@ impl State {
         let size = cmd.check_size()?;
         // The origin already performed local snapshot checks. Its MVCC
         // indexes have no meaning here. Compare only portable row clocks.
+        if local
+            && matches!(cmd.changes.first(), Some(Change::Observe(_)))
+            && let Some(revision) = cmd.catalog
+            && self.database(&cmd.db)?.revision != revision
+        {
+            return Err(Error::conflict());
+        }
         if !local || matches!(cmd.changes.first(), Some(Change::Observe(_))) {
             cmd.base = self.index - 1;
             cmd.catalog = None;

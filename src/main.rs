@@ -122,7 +122,7 @@ enum Action {
     /// Import Parquet files into tables of a running server. Creates a missing
     /// table from a file written by export.
     Import(client::ImportArgs),
-    /// Verify a node configuration and TLS files without binding listeners.
+    /// Verify node configuration, TLS files and optional MCP policy without binding ports.
     Validate {
         /// Path to a YAML node file (.yaml or .yml).
         #[arg(long)]
@@ -143,7 +143,16 @@ fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "monsterdb=info,openraft=warn".into()),
         )
-        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        // The MCP SDK traces complete request and result payloads, including
+        // arbitrary client-provided IDs and cancellation reasons. Keep only
+        // MonsterDB's metadata audit even when RUST_LOG includes rmcp=trace.
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::filter_fn(|m| {
+                    m.target() != "rmcp" && !m.target().starts_with("rmcp::")
+                })),
+        )
         .init();
     let cli = Cli::parse();
     match cli.command {
@@ -228,6 +237,9 @@ fn main() -> anyhow::Result<()> {
         Action::Validate { config } => {
             let c = Config::load(&config)?;
             let _ = monsterdb::tls::Channels::new(&c)?;
+            if let Some(mcp) = &c.mcp {
+                mcp.check_files()?;
+            }
             println!(
                 "Configuration valid for node {} in cluster {}",
                 c.node_id, c.cluster_id

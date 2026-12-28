@@ -70,12 +70,14 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access`, [`password_access`](#password-logins-without-tls), [`min_password_length`](#passwords-of-your-own) and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
 | `query_log` | Optional `entries`, the size of the [query log](#query-log). |
 | `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
+| `mcp` | Optional [MCP server](mcp.md) for AI clients. Disabled when omitted. Uses a separate listener and explicit grants. |
 
 Use separate data directories for each process. Relative paths, including `export_dir` and TLS files, resolve beside the YAML file. For Windows paths prefer single quotes, for example `'D:\MonsterDB\single\data'`. Use unquoted integers for limits and quote strings that look like numbers or booleans. Restart to apply file changes.
 
 ## Examples
 
 - [Standalone](../examples/standalone.yaml) uses loopback. [LAN test](../examples/standalone-lan.yaml) allows passwordless reads on a trusted subnet. Set the client networks and restrict the wildcard origin.
+- [Standalone with MCP](../examples/mcp.yaml) grants local AI clients read-only access to `lab`. See [tokens](mcp.md#dedicated-tokens), [OAuth](mcp.md#oauth) and [approval](mcp.md#safely-change-data-or-schema) for shared deployments and writes.
 - [Standalone with passwords](../examples/standalone-password.yaml) enables all LAN access from a trusted subnet without TLS: account logins, passwordless reads and passwordless Line Protocol writes.
 - [Local cluster](../examples/cluster.yaml) shows node 1. The [launcher](../tests/cluster/README.md) creates all three files. The `lan-read-test` profile adds the configured anonymous reader to a test cluster.
 - [Secure cluster](../examples/production.yaml) requires real token digests, certificates and peer fingerprints. For `secure-standalone` use a single voter and node ID 1. See [operations](operations.md) for credential provisioning.
@@ -170,6 +172,21 @@ security:
 - Log in with the account ID and the password, over PostgreSQL or HTTP Basic. `Authorization: Bearer` accepts generated tokens only. In the console, fill in **Account**.
 - After five failed logins in a row, an account pauses new attempts for one second. Each further failure doubles the pause, up to 30 seconds. Clients whose password the server has already verified since its start are not affected.
 - If a known account sends a password that is too short, the server log says so. The client only sees `invalid credentials`.
+
+## MCP listener
+
+Use the [setup guide](mcp.md#first-connection) to add a top-level `mcp` block. Validate the YAML with `monsterdb validate --config node.yaml` before restarting. Grant only the databases and actions intended for this client.
+
+| Key under `mcp` | Meaning |
+| --- | --- |
+| `enabled`, `listen` | Explicit opt-in and a dedicated IP and port. Choose a different port on each local node. |
+| `allowed_hosts` | Exact hostnames without ports. Required on a wildcard bind. |
+| `allowed_origins` | Optional exact HTTPS browser origins for authenticated TLS deployments. Empty by default. |
+| `tls` | `cert_file` and `key_file` for MCP. Required for remote access and OAuth. |
+| `auth` | Select `mode: none` for local loopback with `databases`, `mode: token` with `tokens`, or `mode: oauth` with `issuer`, `resource`, `grants` and optional issuer `ca_file`. |
+| `approval_token_hash` | Separate operator digest from `monsterdb token`. Required for all change grants. Review takes place on the admin port. |
+
+MCP has independent credentials, grants and network policy. The [scope table](mcp.md#permissions-and-tools) covers `scopes`, `database_targets` and optional `preauthorize`. Data, queries and parameter values sent through MCP stay out of the query log.
 
 ## Query log
 

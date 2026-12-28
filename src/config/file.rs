@@ -24,6 +24,9 @@ pub struct NodeFile {
     /// Cross-origin policy for the management API.
     #[serde(default)]
     pub graphql: Graphql,
+    /// Dedicated Model Context Protocol listener. Omit to keep MCP disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<crate::mcp::config::Mcp>,
     /// Log of the last SQL, InfluxQL and PromQL statements, in memory only.
     #[serde(default, skip_serializing_if = "QueryLogging::is_default")]
     pub query_log: QueryLogging,
@@ -241,6 +244,7 @@ impl NodeFile {
             },
             security: Security::default(),
             graphql: Graphql::default(),
+            mcp: None,
             query_log: QueryLogging::default(),
         })
     }
@@ -305,6 +309,7 @@ impl From<NodeFile> for Config {
             storage,
             security,
             graphql,
+            mcp,
             query_log,
         } = file;
         let Cluster {
@@ -361,6 +366,7 @@ impl From<NodeFile> for Config {
             election: election.unwrap_or_default(),
             database,
             graphql,
+            mcp,
             query_log,
             cluster_id,
             node_id,

@@ -1,17 +1,17 @@
 //! Management API. The checked-in SDL builds the HTTP and WebSocket schema.
 //! Typed catalog commands, editor statements and read-only job plans share the
 //! data path.
-mod catalog;
+pub(crate) mod catalog;
 mod dual;
 mod exports;
-mod files;
+pub(crate) mod files;
 mod gql;
-mod jobs;
+pub(crate) mod jobs;
 pub(crate) mod metrics;
-mod pagination;
+pub(crate) mod pagination;
 mod queries;
 mod settings;
-mod statements;
+pub(crate) mod statements;
 use crate::{
     auth::{self, Identity},
     engine::{self, State, Token},
@@ -148,7 +148,7 @@ async fn change(app: &App, id: &Identity, op: &str, input: &J) -> Result<J> {
     };
     Ok(receipt(key, result))
 }
-async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
+pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     match op {
         "activeActive"
         | "activeActiveChanged"

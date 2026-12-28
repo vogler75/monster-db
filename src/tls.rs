@@ -17,7 +17,11 @@ pub struct Channels {
     pub pg: Option<pgwire::tokio::TlsAcceptor>,
     pub client: PeerClients,
 }
-fn server(certificate: &Path, key: &Path, trust: Option<&Path>) -> anyhow::Result<ServerConfig> {
+pub(crate) fn server(
+    certificate: &Path,
+    key: &Path,
+    trust: Option<&Path>,
+) -> anyhow::Result<ServerConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;

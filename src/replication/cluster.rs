@@ -295,6 +295,49 @@ impl Replica {
         let proposal = self.proposals.read().await;
         self.propose(proposal, command).await
     }
+    /// An approved plan belongs to one writer and term. Recheck after waiting
+    /// for the proposal lock and never forward this submission to a new leader.
+    pub(crate) async fn submit_prepared(
+        &self,
+        command: Command,
+        expected: (u64, Option<u64>),
+    ) -> Result<Applied> {
+        // DROP DATABASE is addressed by name and its revision starts over on
+        // recreation. Drain earlier proposals and hold the gate through this
+        // destructive commit. No catalog generation is added to the wire format.
+        if matches!(command.changes.as_slice(), [Change::DropDatabase]) {
+            let _gate = self.proposals.write().await;
+            self.check_prepared(&command, expected)?;
+            self.allow_write()?;
+            if self.dual.is_some() {
+                return Err(Error::unsupported("active-active requires stable schemas"));
+            }
+            self.require_copies(&command)?;
+            return self.local_commit(command).await;
+        }
+        let proposal = self.proposals.read().await;
+        self.check_prepared(&command, expected)?;
+        self.propose(proposal, command).await
+    }
+    fn check_prepared(&self, command: &Command, expected: (u64, Option<u64>)) -> Result<()> {
+        let status = self.status();
+        if expected != (status.term, self.pair.as_ref().map(|p| p.epoch()))
+            || status.leader_id != Some(self.config.node_id)
+        {
+            return Err(Error::new("STALE_PLAN", "writer changed before submission"));
+        }
+        if let Some(revision) = command.catalog {
+            let snapshot = self.store.state.load();
+            let db = snapshot.database(&command.db)?;
+            if db.loaded_at_index > command.base || db.revision != revision {
+                return Err(Error::new(
+                    "STALE_PLAN",
+                    "catalog changed before submission",
+                ));
+            }
+        }
+        Ok(())
+    }
     async fn propose(
         &self,
         _proposal: tokio::sync::RwLockReadGuard<'_, ()>,

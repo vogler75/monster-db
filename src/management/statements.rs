@@ -81,11 +81,7 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
     if text.len() > 256 << 10 || text.trim().is_empty() {
         return Err(Error::invalid("invalid statement size"));
     }
-    let token = Token::new(
-        &id.id,
-        key,
-        &serde_json::to_vec(&("executeStatement", input)).map_err(Error::internal)?,
-    )?;
+    let token = statement_token(id, input)?;
     let state = app.node.read().await?;
     let db = database(&state, id, str_field(input, "databaseId")?)?;
     if let Some(result) = state.receipt(&token, value::now()) {
@@ -157,6 +153,10 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
         )),
     };
     running.finish(&result);
+    result_receipt(key, result)
+}
+
+fn result_receipt(key: &str, result: Result<value::Output>) -> Result<J> {
     match result {
         Ok(out) => {
             let mut done = receipt(
@@ -175,6 +175,136 @@ pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
         Err(e) if matches!(e.code.as_str(), "42501" | "XX000") => Err(e),
         Err(e) => Ok(receipt(key, Err(e))),
     }
+}
+
+pub(crate) fn statement_token(id: &Identity, input: &J) -> Result<Token> {
+    Token::new(
+        &id.id,
+        str_field(input, "requestId")?,
+        &serde_json::to_vec(&("executeStatement", input)).map_err(Error::internal)?,
+    )
+}
+
+/// Run the actual SQL binder and mutation planner against an immutable snapshot.
+/// This backend has no replica or network and cannot submit the captured command.
+struct Preview {
+    state: Arc<State>,
+    change: std::sync::OnceLock<Command>,
+}
+
+#[async_trait::async_trait]
+impl Backend for Preview {
+    async fn read(&self) -> Result<Arc<State>> {
+        Ok(self.state.clone())
+    }
+    async fn commit(&self, mut cmd: Command) -> Result<Applied> {
+        cmd.check_size()?;
+        if let Some(j) = &self.state.dual {
+            j.validate(&self.state, &cmd, j.policy.writer)?;
+        }
+        // Even data changes can depend on catalog objects other than the target.
+        if !matches!(
+            cmd.changes.as_slice(),
+            [crate::engine::Change::CreateDatabase]
+        ) {
+            cmd.catalog = Some(self.state.database(&cmd.db)?.revision);
+        }
+        // Some constraints (notably view dependencies and sealed ranges) are
+        // checked by the state machine. Validate on a private copy without
+        // creating a receipt, writing a log entry or contacting a replica.
+        // Active-active observations use a separate merge path at delivery.
+        if !matches!(cmd.changes.first(), Some(crate::engine::Change::Observe(_))) {
+            let mut simulation = (*self.state).clone();
+            simulation.index += 1;
+            simulation.execute(&cmd)?;
+        }
+        self.change
+            .set(cmd)
+            .map_err(|_| Error::invalid("expected one change"))?;
+        Ok(Applied::default())
+    }
+}
+
+pub(crate) async fn prepare(
+    state: Arc<State>,
+    id: &Identity,
+    input: &J,
+    sql: &Sql,
+) -> Result<(String, Option<Command>)> {
+    check(sql)?;
+    let db = database(&state, id, str_field(input, "databaseId")?)?;
+    let bindings = jobs::parameters(input)?;
+    if params::infer(sql, db, &[])?.len() != bindings.len() {
+        return Err(Error::new("42P02", "parameter count mismatch"));
+    }
+    let mut session = Session::for_identity(&db.name, id);
+    let backend = Preview {
+        state,
+        change: Default::default(),
+    };
+    let out = session.execute(&backend, sql, &bindings).await?;
+    Ok((out.tag, backend.change.into_inner()))
+}
+
+/// Submit exactly the approved writes. Never evaluate predicates or INSERT SELECT
+/// a second time after the reviewer has seen a target and a row count.
+pub(crate) async fn submit(
+    app: &App,
+    id: &Identity,
+    input: &J,
+    tag: &str,
+    command: Option<Command>,
+    state: Arc<State>,
+    writer_guard: (u64, Option<u64>),
+) -> Result<J> {
+    let token = statement_token(id, input)?;
+    let key = str_field(input, "requestId")?;
+    if let Some(result) = state.receipt(&token, value::now()) {
+        let result = match result {
+            Ok(a) => app.node.wait_delivery(a).await,
+            other => other,
+        };
+        let mut r = receipt(key, result);
+        r["replayed"] = serde_json::json!(true);
+        return Ok(r);
+    }
+    let timeout = int(input, "timeoutMs", 10_000)?;
+    if timeout == 0
+        || timeout > MAX_TIME
+        || timeout > state.setting(0, "QUERY_TIMEOUT_MS", 30_000) as usize
+    {
+        return Err(Error::limit("query limits exceed capabilities"));
+    }
+    let _slot = app
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::new("53300", "no query slots available"))?;
+    let _timer = app.node.monitor.measure();
+    let mut out = value::Output::command(tag);
+    if let Some(mut cmd) = command {
+        cmd.token = Some(token);
+        cmd.issued = value::now();
+        let applied = match tokio::time::timeout(
+            Duration::from_millis(timeout as u64),
+            app.node.submit_prepared(cmd, writer_guard),
+        )
+        .await
+        {
+            Ok(Ok(applied)) => applied,
+            Ok(Err(e)) => return result_receipt(key, Err(e)),
+            Err(_) => {
+                return Ok(receipt(
+                    key,
+                    Err(Error::unavailable(
+                        "check the operation by ID, submission timed out",
+                    )),
+                ));
+            }
+        };
+        out.read_index = applied.index;
+    }
+    result_receipt(key, Ok(out))
 }
 
 #[cfg(test)]

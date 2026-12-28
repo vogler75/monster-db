@@ -75,6 +75,7 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
         let id = pos as u64 + 1;
         let p = &peers[&id];
         let cfg = Config {
+            mcp: None,
             query_log: Default::default(),
             pair_timeout: None,
             pair_two_copies: false,

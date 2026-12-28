@@ -9,6 +9,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { Lab, Server, binary, fixture, root } from "./lab.mjs"
 import { basePort } from "./ports.mjs"
+import { connect, grant, listener, query } from "./mcp-client.mjs"
 
 // The package check must exercise the files users receive, even when run from a source checkout.
 const assets = process.argv[2] ?? root
@@ -44,7 +45,7 @@ try {
   }
   await writeFile(defaults, defaultsYaml)
   await cli("validate", "--config", defaults)
-  for (const name of ["pair", "active-active-1", "active-active-2"]) {
+  for (const name of ["mcp", "pair", "active-active-1", "active-active-2"]) {
     const example = join(assets, "examples", name + ".yaml")
     await cli("validate", "--config", example)
   }
@@ -69,6 +70,13 @@ try {
   await reject({ test_controls: true }, /test controls require a test build/)
   await reject({ http: "0.0.0.0:8086" }, /listener/)
   await reject({ typo: true }, /unknown field/)
+  const mcp = parseNode(await readFile(join(assets, "examples", "mcp.yaml"), "utf8")).mcp
+  await reject({ mcp: { ...mcp, listen: config.admin } }, /separate nonzero port/)
+  await reject({ mcp: { ...mcp, listen: "0.0.0.0:18084" } }, /TLS|port/)
+  await reject(
+    { mcp: { ...mcp, auth: { ...mcp.auth, scopes: ["catalog.read", "data.read", "data.write"] } } },
+    /approval_token_hash/
+  )
   const reader = { database: "lab", allowed_cidrs: ["192.168.1.0/25", "10.1.2.3/32"] }
   const lanPath = join(nodePath, "lan.yaml")
   const lanYaml = nodeYaml({ ...config, anonymous_read_access: reader })
@@ -114,6 +122,20 @@ try {
   assert.equal(info.localNode.version, info.capabilities.serverVersion)
   assert.equal(version.trim(), "monsterdb " + info.capabilities.serverVersion)
   assert.equal(await readFile(configPath, "utf8"), template)
+  await lab.stop()
+  const url = await listener(n, [grant("reader", token)])
+  await n.start()
+  await lab.ready()
+  const mcpClient = await connect(url, token)
+  try {
+    const result = await query(mcpClient, { database: "lab", statement: "SELECT count(*) FROM readings" })
+    assert.deepEqual(result.rows, [["4"]])
+    assert.equal(mcpClient.getServerVersion().version, info.capabilities.serverVersion)
+    assert.ok(!(await mcpClient.listTools()).tools.some((t) => t.name === "execute_change"))
+    console.info("PASS packaged MCP client discovery, scoped token and SQL read")
+  } finally {
+    await mcpClient.close()
+  }
   passed = true
   console.info(
     "PASS packaged server, bootstrap guard, restart, JSON, JSONB, SQL, Line Protocol, InfluxQL, GraphQL and embedded UI"

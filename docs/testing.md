@@ -57,7 +57,38 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 
 Each lab creates unique directories and ports, stops its own processes and preserves failed lab directories for diagnosis. `KEEP_MONSTERDB_LAB=1` also keeps successful labs. Treat saved lab files as private because they can contain disposable keys. For a longer repeatable run set `MDB_SEED=42` and `MDB_ROUNDS=300` before invoking `node api/consistency.mjs`.
 
-### External client and browser setup
+## MCP server
+
+Install the JavaScript test dependencies with `npm ci --prefix api`. Use Node 22.22 or 24 and put OpenSSL on PATH for the temporary identity provider. The [MCP client tests](../api/mcp.mjs) use the official JavaScript SDK against real Rust server processes. Its transitive dependencies, including `@hono/node-server`, are pinned in [api/package-lock.json](../api/package-lock.json) for testing. The database executable runs independently of npm. The tests pick free loopback ports and generate temporary credentials.
+
+```sh
+cargo build --locked
+npm --prefix api run test:mcp
+cargo build --locked --features test-controls
+npm --prefix api run test:mcp-strict
+cargo build --locked
+```
+
+The first suite checks access control, direct SQL and HTTP results, help examples, 243-table view composition, OAuth with PKCE and all replication modes. The strict test pauses the second node's durable flush, disconnects a client during a submitted change, resolves the receipt and expires jobs and approvals. Use a normal build for the [release checks](#release-and-benchmark-checks). Package verification also runs the help and composition fixture against the extracted binary.
+
+### Optional restored SCADA workload
+
+This opt-in suite uses a **disposable restore** of the December 2026 SCADA fixture. It changes schema, inserts test rows and restarts the restored node. Never supply a live directory. Follow [backup and restore](operations.md#backup-and-restore) to produce a verified pack. The example creates a new local identity. Leave the restored node stopped.
+
+```sh
+monsterdb init --dir scada-mcp-copy --database scada --base-port 28180
+monsterdb restore --config scada-mcp-copy/node.yaml --backup scada.mdbpack
+```
+
+Read the new `cluster.cluster_id` from the generated YAML. Pass that exact value and the absolute path of the copy to the runner.
+
+```sh
+node api/mcp-scada.mjs --disposable-restore /absolute/path/scada-mcp-copy local-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+```
+
+The [runner](../api/mcp-scada.mjs) checks the identity, standalone profile, loopback configuration and data path. It expects 243 series, six relational tables, one full UTC day for `Meter_Input.Watt` on 2026-12-24 and no readings in the current rolling window. It compares all minute buckets to PostgreSQL, checks InfluxQL and PromQL over HTTP, times first and repeated requests, verifies view and JSONB persistence and removes the test objects. Initial tag index generation can take several minutes on a fresh restore. The test reports that wait separately. It leaves the backup and restored storage for the operator to discard.
+
+## External client and browser setup
 
 The [compatibility table](compatibility.md) records tested versions. Install a JDK (tested with Java 21), Python with psycopg, the .NET 11 SDK, Chrome and Docker with Linux containers. The JDBC test defaults to PostgreSQL JDBC 42.7.12 in the local Maven cache. Set `MDB_JDBC_JAR`, `MDB_PYTHON`, `MDB_CHROME` or `MDB_PSQL` to override individual paths. The default psql client runs in the PostgreSQL container image. For example, on Windows use the following commands.
 
@@ -97,6 +128,8 @@ For the measurements, build a **separate** release with `--features test-control
 4. After both builds pass, the release job checks both archive digests and creates a GitHub Release with generated notes and four assets. Only this job requests write access to repository contents. It uses the built-in GitHub token. The workflow never replaces an existing release.
 
 ### Local package verification
+
+For a local rehearsal with unoptimized binaries, use `node api/package.mjs --debug-test` with the prerequisites below. This checks the same archive, schema, MCP, launcher and recovery paths in `target/dist/debug-tests`. It refuses a release tag and labels the archive as a debug build.
 
 Run `npm ci --prefix api` and install the Rust documentation component with `rustup component add rust-docs`. Use a native x86-64 environment with Windows MSVC and Windows `tar.exe`, or Debian Bookworm, GNU Rust and GNU tar. Run `node api/package.mjs` from the repository root. The [package builder](../api/package.mjs) writes verified packages under `target/dist`. Repeat verification with `node api/package.mjs --check <archive>` and its adjacent checksum file. Only verify trusted packages because verification runs the packaged executables.
 

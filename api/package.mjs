@@ -18,7 +18,9 @@ import { join, dirname, relative, basename, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { basePort } from "./ports.mjs"
 const root = fileURLToPath(new URL("../", import.meta.url))
-const dist = join(root, "target", "dist")
+const debugTest = process.argv[2] === "--debug-test"
+const profile = debugTest ? "debug" : "release"
+const dist = join(root, "target", "dist", debugTest ? "debug-tests" : "")
 const windows = process.platform === "win32"
 const target = windows ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-gnu"
 const exe = windows ? ".exe" : ""
@@ -166,8 +168,8 @@ function copyProject(stage) {
       copyFileSync(src, dest)
     }
   }
-  copy("target/release/monsterdb" + exe, "monsterdb" + exe)
-  copy("tests/cluster/target/release/mdb-cluster-test" + exe, "mdb-cluster-test" + exe)
+  copy("target/" + profile + "/monsterdb" + exe, "monsterdb" + exe)
+  copy("tests/cluster/target/" + profile + "/mdb-cluster-test" + exe, "mdb-cluster-test" + exe)
   for (const path of [
     "README.md",
     "Cargo.toml",
@@ -190,6 +192,7 @@ function copyProject(stage) {
     "api/package-lock.json",
     "examples/haproxy.cfg",
     "examples/standalone.yaml",
+    "examples/mcp.yaml",
     "examples/standalone-lan.yaml",
     "examples/standalone-password.yaml",
     "examples/cluster.yaml",
@@ -233,6 +236,8 @@ async function probe(dir) {
   const binary = join(dir, "monsterdb" + exe)
   const launcher = join(dir, "mdb-cluster-test" + exe)
   run(process.execPath, ["api/release.mjs", dir], { MONSTERDB_BIN: binary })
+  // Exercise the documented SQL examples and the composition workload on the extracted server.
+  run(process.execPath, ["api/mcp-fixture.mjs"], { MONSTERDB_BIN: binary })
   const lab = join(mkdtempSync(join(dist, "smoke-")), "lab with spaces")
   // Three nodes at offsets 0, 10 and 20 with four ports each.
   const port = await basePort(24)
@@ -264,8 +269,9 @@ if (process.argv[2] === "--check") {
       .split(/\s+/)[0]
   )
 } else {
-  assert.equal(process.argv.length, 2)
+  assert.equal(process.argv.length, debugTest ? 3 : 2)
   const tag = process.env.RELEASE_TAG
+  assert(!(tag && debugTest), "A tagged release requires optimized binaries")
   if (tag) {
     const { packages } = JSON.parse(
       output("cargo", "metadata", "--no-deps", "--format-version", "1", "--locked")
@@ -273,12 +279,14 @@ if (process.argv[2] === "--check") {
     const version = packages.find((p) => p.name === "monsterdb").version
     assert(tag === version || tag === "v" + version, "Release tag must match Cargo.toml version " + version)
   }
-  cargo("build", "--locked", "--release", "--bin", "monsterdb")
-  cargo("build", "--locked", "--release", "--manifest-path", harness)
+  const build = debugTest ? ["build", "--locked"] : ["build", "--locked", "--release"]
+  cargo(...build, "--bin", "monsterdb")
+  cargo(...build, "--manifest-path", harness)
   const main = metadata("Cargo.toml"),
     runner = metadata(harness)
   const version = main.packages.find((p) => p.id === main.resolve.root).version
-  const label = "monsterdb-" + version + (windows ? "-windows-x86_64" : "-debian-amd64")
+  const label =
+    "monsterdb-" + version + (debugTest ? "-debug" : "") + (windows ? "-windows-x86_64" : "-debian-amd64")
   const stage = mkdtempSync(join(dist, "stage-"))
   // Use a private path on every run. Do not overwrite an existing verified artifact.
   const destination = existsSync(join(dist, label + extension)) ? mkdtempSync(join(dist, "build-")) : dist

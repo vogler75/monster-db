@@ -355,6 +355,13 @@ pub fn resolve<'a>(
     }
     found
 }
+/// Reject batches before doing any work for a single-statement client.
+pub(crate) fn check_single(sql: &str) -> Result<()> {
+    if parser::parse(sql, value::now())?.len() != 1 {
+        return Err(Error::invalid("expected one InfluxQL statement"));
+    }
+    Ok(())
+}
 pub async fn execute(
     state: &State,
     identity: &Identity,

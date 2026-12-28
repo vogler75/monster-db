@@ -130,7 +130,7 @@ export class Server {
   async pg(database = "lab") {
     const client = new pg.Client({
       host: "127.0.0.1",
-      user: "lab",
+      user: this.config.database ?? "lab",
       database,
       port: Number(this.config.postgres.split(":").at(-1)),
       ssl: false,

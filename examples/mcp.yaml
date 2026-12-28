@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=../schemas/monsterdb-config.schema.json
+# Disposable local lab. Give a new deployment a unique cluster_id and data_dir.
+# For an existing lab copy only the mcp block and set its database grant.
+profile: standalone
+database: lab
+cluster:
+  cluster_id: example-mcp-local
+  node_id: 1
+  voters: [127.0.0.1:18082]
+network:
+  http: 127.0.0.1:18080
+  postgres: 127.0.0.1:18081
+  raft: 127.0.0.1:18082
+  admin: 127.0.0.1:18083
+storage:
+  data_dir: mcp-data
+mcp:
+  enabled: true
+  listen: 127.0.0.1:18084
+  auth:
+    mode: none
+    databases: [lab]
+    scopes: [catalog.read, data.read]

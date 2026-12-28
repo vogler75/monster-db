@@ -214,6 +214,7 @@ impl QueryLogging {
 /// Validated runtime settings. NodeFile owns the external configuration format.
 #[derive(Clone)]
 pub struct Config {
+    pub mcp: Option<crate::mcp::config::Mcp>,
     pub graphql: Graphql,
     pub query_log: QueryLogging,
     pub anonymous_read_access: Option<AnonymousAccess>,
@@ -323,6 +324,9 @@ impl Config {
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let mut cfg = Self::from(NodeFile::read(path)?);
+        if let Some(mcp) = &mut cfg.mcp {
+            mcp.resolve_paths(path.parent().unwrap_or(Path::new(".")));
+        }
         if cfg.data_dir.is_relative() {
             cfg.data_dir = path.parent().unwrap_or(Path::new(".")).join(&cfg.data_dir)
         }
@@ -406,6 +410,9 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.graphql.validate()?;
+        if let Some(mcp) = &self.mcp {
+            mcp.validate(self)?;
+        }
         let scoped_lan = matches!(
             self.profile.as_str(),
             "standalone" | "local-pair" | "local-active-active"

@@ -62,6 +62,10 @@ struct Job {
     token: Token,
     req: String,
     started: i64,
+    began: std::time::Instant,
+    execution_ms: Option<f64>,
+    explain: Option<bool>,
+    snapshot_warnings: Vec<&'static str>,
     finished: Option<i64>,
     state: Status,
     error: Option<Error>,
@@ -76,6 +80,10 @@ impl Job {
             "ownerNodeId":self.node.to_string(),"startedAt":value::timestamp(self.started),"finishedAt":self.finished.map(value::timestamp),
             "expiresAt":self.finished.map(|t|value::timestamp(t+TTL)),"requestId":self.req,"readIndex":self.index.to_string(),
             "issue":self.error.as_ref().map(issue),
+            "executionMs": self.execution_ms,
+            "elapsedMs": self.execution_ms.unwrap_or_else(||self.began.elapsed().as_secs_f64()*1000.0),
+            "analyze": self.explain,
+            "snapshotWarnings": self.snapshot_warnings,
             "rowsProduced":self.data.as_ref().map_or(0,|r|r.rows.len()).to_string(),"truncated":self.data.as_ref().is_some_and(|r|r.truncated),
         })
     }
@@ -105,6 +113,7 @@ impl Jobs {
             return;
         }
         j.finished = Some(value::now());
+        j.execution_ms = Some(j.began.elapsed().as_secs_f64() * 1000.0);
         let res = result.and_then(|out| {
             let bytes =
                 out.rows.iter().flatten().map(Value::bytes).sum::<usize>() + out.rows.len() * 24;
@@ -125,7 +134,7 @@ impl Jobs {
         }
     }
 }
-pub(super) fn parameters(input: &J) -> Result<Vec<(Kind, Value)>> {
+pub(crate) fn parameters(input: &J) -> Result<Vec<(Kind, Value)>> {
     let p = items(input, "parameters")?;
     let mut args = vec![None; p.len()];
     for v in p {
@@ -199,11 +208,37 @@ async fn run(
         return prometheus::editor(db, sql, limit, when, &cancel).await;
     }
     influx::flatten(
-        influx::execute(&state, &id, &db.name, sql, &cancel).await?,
+        influx::execute(
+            &state,
+            &id,
+            input["influxDatabase"].as_str().unwrap_or(&db.name),
+            sql,
+            &cancel,
+        )
+        .await?,
         limit,
     )
 }
 pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
+    start_inner(app, id, input, None).await
+}
+
+pub(crate) async fn start_mcp(
+    app: &App,
+    id: &Identity,
+    input: &J,
+    permits: crate::mcp::Permits,
+    began: std::time::Instant,
+) -> Result<J> {
+    start_inner(app, id, input, Some((permits, began))).await
+}
+
+async fn start_inner(
+    app: &App,
+    id: &Identity,
+    input: &J,
+    mcp: Option<(crate::mcp::Permits, std::time::Instant)>,
+) -> Result<J> {
     if !id.can_read() {
         return Err(Error::forbidden());
     }
@@ -218,6 +253,10 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
         &serde_json::to_vec(input).map_err(Error::internal)?,
     )?;
     let s = app.node.read().await?;
+    let (permits, began) = match mcp {
+        Some((permits, began)) => (Some(permits), began),
+        None => (None, std::time::Instant::now()),
+    };
     let db = database(&s, id, str_field(input, "databaseId")?)?;
     let limit = int(input, "maxRows", 1000)?;
     let timeout = int(input, "timeoutMs", 10_000)?;
@@ -265,6 +304,14 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
             req: key.to_owned(),
             lang: str_field(input, "language")?.into(),
             started: value::now(),
+            began,
+            execution_ms: None,
+            explain: input["analyze"].as_bool(),
+            snapshot_warnings: if permits.is_some() {
+                crate::mcp::snapshot_warnings(app)
+            } else {
+                Vec::new()
+            },
             finished: None,
             state: Status::Running,
             cancel: cancel.clone(),
@@ -294,6 +341,7 @@ pub async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
     let timer = app.node.monitor.measure();
     tokio::spawn(async move {
         use futures::FutureExt;
+        let _mcp_limits = permits;
         let _slot = permit;
         let _timer = timer;
         let task = std::panic::AssertUnwindSafe(run(&log, s, id, input, limit, cancel.clone()))
@@ -340,6 +388,7 @@ pub fn local(app: &App, id: &Identity, op: &str, args: &J) -> Result<J> {
     if op == "cancelQuery" && j.state == Status::Running {
         j.state = Status::Cancelled;
         j.finished = Some(value::now());
+        j.execution_ms = Some(j.began.elapsed().as_secs_f64() * 1000.0);
         j.cancel.cancel();
     }
     if op != "queryPage" {
