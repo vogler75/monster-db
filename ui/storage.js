@@ -316,7 +316,7 @@ export function parquetFiles(id) {
       number(group.fileCount),
       number(group.rowCount),
       size(group.sizeBytes),
-      "",
+      group.source ? words(group.source) : "Mixed",
       "",
     ]
   }

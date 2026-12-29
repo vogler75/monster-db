@@ -444,6 +444,8 @@ type SegmentGroup {
   sizeBytes: UInt64!
   minTime: Instant
   maxTime: Instant
+  "The source of all files, or null if they differ."
+  source: String
   "The file of a group with only one. Otherwise null, use segments with minTime and maxTime."
   file: Segment
 }
@@ -522,6 +524,7 @@ type Segment {
   databaseName: String!
   tableName: String!
   fileName: String!
+  "checkpoint, slice, bulk or archive. A slice holds older rows of a time series, sorted and combined."
   source: String!
   rowCount: UInt64!
   sizeBytes: UInt64!

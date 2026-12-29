@@ -121,7 +121,7 @@ Pass `endCursor` as `after` while `hasNextPage` is true. A cursor holds the posi
 
 Pass `within` as `YYYY`, `YYYY-MM` or `YYYY-MM-DD` to select files whose time bounds touch that UTC period. `segmentPeriods` returns the totals per year, or per month or day inside `within`. A file that crosses a boundary counts in each period it touches. `undatedCount` counts files without time bounds.
 
-Each row represents a file reference on the responding node. Sources are `checkpoint`, `bulk` and `archive`. Stored rows can include older versions and deletion markers. Pending writes appear after checkpoint. Time bounds are null for ordinary tables and files without usable timestamp statistics. Sizes count compressed file bytes per table, excluding logs, indexes in memory and obsolete files. Shared files can contribute to multiple tables. Compaction may produce different files on each node.
+Each row represents a file reference on the responding node. The source is `checkpoint` for newly saved rows, `slice` for older rows that were [moved out of the memory index](operations.md#memory-for-time-series) or combined, `bulk` for imports and `archive` for a mounted archive. A slice replaces checkpoint files once they have no other current rows. Until then both are listed and their time ranges can overlap. Stored rows can include older versions and deletion markers. Pending writes appear after checkpoint. Time bounds are null for ordinary tables and files without usable timestamp statistics. Sizes count compressed file bytes per table, excluding logs, indexes in memory and obsolete files. Shared files can contribute to multiple tables. Compaction may produce different files on each node.
 
 ### File details and download
 

@@ -75,7 +75,7 @@ query TableSegmentGroups($id: ID!, $after: String, $within: String) {
   segmentGroups(tableId: $id, first: 25, after: $after, within: $within) {
     totalCount totalBytes totalRows minTime maxTime
     items {
-      fileCount rowCount sizeBytes minTime maxTime
+      fileCount rowCount sizeBytes minTime maxTime source
       file { fileName source rowCount sizeBytes minTime maxTime }
     }
     pageInfo { hasNextPage endCursor }

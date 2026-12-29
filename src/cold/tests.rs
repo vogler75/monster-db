@@ -315,6 +315,8 @@ fn an_unreadable_slice_is_no_outcome_of_a_command() {
     let height = s.clone();
     publish(&mut s, dir.path(), &done, height);
     assert_eq!(s.index_size(), 0);
+    let sources = table(&s).segments().map(|f| f.source).collect::<Vec<_>>();
+    assert_eq!(sources, ["slice"]);
     let cmd = ingest::prepare(&s, "lab", "m,a=a x=2 60", "s", 0).unwrap();
     for file in std::fs::read_dir(dir.path()).unwrap() {
         std::fs::write(file.unwrap().path(), b"damaged").unwrap();

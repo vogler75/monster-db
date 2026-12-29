@@ -11,10 +11,12 @@ use crate::{
     error::{Error, Result},
     replication::{cluster::Replica, machine::Store},
     schema::DAY,
-    table::{Rewrite, Rewritten},
+    table::{MINUTE, Rewrite, Rewritten},
 };
 use parking_lot::Mutex;
 use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,6 +32,10 @@ impl Limit {
     /// Start moving rows out of the index here,
     pub fn high(self) -> usize {
         self.0 / 4 * 3
+    }
+    /// also those of the current minute here,
+    pub fn urgent(self) -> usize {
+        self.0 / 8 * 7
     }
     /// until it is this small again.
     pub fn low(self) -> usize {
@@ -48,6 +54,9 @@ impl Limit {
 /// Size of combined slices that may wait for a checkpoint. The slices that they
 /// replace need about the same space until then.
 const WAITING_BYTES: u64 = 1 << 30;
+
+/// Rows of a minute can arrive this much later without a second slice.
+const LATE: i64 = 5_000_000_000;
 
 type Place = (String, (i64, i64));
 pub(crate) struct Job {
@@ -142,12 +151,18 @@ impl State {
     /// enough. Changed slices are rewritten when they take a large share of the
     /// index or nothing else is left, those with the most changes first.
     pub(crate) fn plan_moves(&self, limit: Limit, busy: &[Place]) -> (Vec<Job>, bool) {
+        self.plan_moves_at(limit, busy, crate::value::now())
+    }
+    /// The oldest minutes of all tables go first, independent of the table. A
+    /// minute that still receives rows would have to be written again soon. It
+    /// only moves when the index gets close to its limit.
+    fn plan_moves_at(&self, limit: Limit, busy: &[Place], now: i64) -> (Vec<Job>, bool) {
         let size = self.index_size();
         let mut changed = vec![];
-        let mut days = vec![];
+        let mut days = BTreeMap::<i64, Vec<_>>::new();
         for (database, t) in self.series() {
             for day in t.days() {
-                days.push((day, database, t));
+                days.entry(day).or_default().push((database, t));
                 let ranges = t.changed_ranges(day).into_iter();
                 changed.extend(ranges.map(|(range, bytes)| (bytes, range, database, t)));
             }
@@ -157,6 +172,7 @@ impl State {
         if size <= limit.high() && !crowded {
             return (vec![], true);
         }
+        let urgent = size > limit.urgent();
         let mut need = if size > limit.high() {
             size.saturating_sub(limit.low())
         } else {
@@ -166,31 +182,68 @@ impl State {
             let place = (t.schema.id.clone(), range);
             !busy.iter().any(|b| overlaps(b, &place))
         };
+        let ready = |end: i64| urgent || end < now.saturating_sub(LATE);
+        let mut blocked = false;
         let mut jobs = vec![];
-        days.sort_by_key(|d| d.0);
-        for (day, database, t) in days {
+        for (day, tables) in days {
             if need == 0 {
                 break;
             }
-            for (range, bytes) in t.hot_ranges(day, need, limit.slice()) {
-                if free(t, range) {
-                    jobs.extend(self.job(database, t, range));
-                    need = need.saturating_sub(bytes);
+            let mut minutes = vec![];
+            for (i, (_, t)) in tables.iter().enumerate() {
+                for (minute, bytes) in t.hot_minutes(day) {
+                    let start = minute.saturating_mul(MINUTE);
+                    let range = (start, start.saturating_add(MINUTE - 1));
+                    if !ready(range.1) {
+                        break;
+                    }
+                    if free(t, range) {
+                        minutes.push((minute, Reverse(bytes), i));
+                    } else {
+                        blocked = true;
+                    }
+                }
+            }
+            minutes.sort_unstable();
+            // The last minute to move from each table.
+            let mut last = BTreeMap::new();
+            let mut open = need;
+            for (minute, Reverse(bytes), i) in minutes {
+                if open == 0 {
+                    break;
+                }
+                last.insert(i, minute);
+                open = open.saturating_sub(bytes);
+            }
+            for (i, minute) in last {
+                let (database, t) = tables[i];
+                for (range, bytes) in t.hot_ranges(day, minute, usize::MAX, limit.slice()) {
+                    if free(t, range) {
+                        jobs.extend(self.job(database, t, range));
+                        need = need.saturating_sub(bytes);
+                    }
                 }
             }
         }
-        changed.sort_by_key(|c| std::cmp::Reverse(c.0));
+        changed.sort_by_key(|c| Reverse(c.0));
         for (bytes, range, database, t) in changed {
-            if need == 0 && !(crowded && replaced > limit.0 / 8) {
+            if (need == 0 || !urgent) && !(crowded && replaced > limit.0 / 8) {
                 break;
+            }
+            if !ready(range.1) {
+                continue;
             }
             if free(t, range) {
                 jobs.extend(self.job(database, t, range));
                 need = need.saturating_sub(bytes);
                 replaced = replaced.saturating_sub(bytes);
+            } else {
+                blocked = true;
             }
         }
-        (jobs, need == 0)
+        // Until the index is close to its limit, the rest can wait for the end
+        // of the minute. Do not stop a merge for it.
+        (jobs, need == 0 || !(urgent || blocked))
     }
     pub(crate) fn plan_merge(&self, now: SystemTime, today: i64, busy: &[Place]) -> Option<Job> {
         self.series().find_map(|(database, t)| {
@@ -472,5 +525,62 @@ mod tests {
         }
         let (saved, _) = state.checkpoint(dir.path(), false).unwrap();
         assert_eq!(saved.slice_totals(), (2, 16));
+    }
+
+    /// Three tables with one row per second from the start of an hour.
+    fn live(seconds: i64) -> State {
+        let mut state = State::initial("lab");
+        let lines = (0..seconds)
+            .flat_map(|s| ["a", "b", "c"].map(|table| format!("{table} v=1 {s}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cmd = ingest::prepare(&state, "lab", &lines, "s", 0).unwrap();
+        state.apply(&cmd, 1).unwrap();
+        state
+    }
+    fn moves(jobs: &[Job]) -> Vec<(&str, i64, i64)> {
+        let minutes = |j: &Job| (j.place.1.0 / MINUTE, j.place.1.1 / MINUTE);
+        jobs.iter()
+            .map(|j| (&j.table[..], minutes(j).0, minutes(j).1))
+            .collect()
+    }
+
+    #[test]
+    fn oldest_minutes_of_all_tables_move_first() {
+        let state = live(600);
+        let size = state.index_size();
+        // Almost half has to go. This is more than all rows of one table.
+        let limit = Limit(size * 10 / 9 + 64);
+        let need = size - limit.low();
+        let (jobs, enough) = state.plan_moves_at(limit, &[], i64::MAX);
+        assert!(enough);
+        let moved = moves(&jobs);
+        for table in ["a", "b", "c"] {
+            let mine = moved.iter().filter(|m| m.0 == table).collect::<Vec<_>>();
+            assert_eq!(mine[0].1, 0, "{moved:?}");
+            let last = mine.iter().map(|m| m.2).max().unwrap();
+            // The tables differ by one minute at most.
+            let expected = (need * 10 / size) as i64;
+            assert!((expected - 1..=expected).contains(&last), "{moved:?}");
+        }
+    }
+
+    #[test]
+    fn current_minute_moves_only_close_to_the_limit() {
+        // Minute 1 is still being written.
+        let state = live(90);
+        let size = state.index_size();
+        let now = 90_000_000_000;
+        let plan = |limit, now| {
+            let (jobs, enough) = state.plan_moves_at(Limit(limit), &[], now);
+            let last = moves(&jobs).iter().map(|m| m.2).max();
+            (last, enough)
+        };
+        // Between 75% and 87.5% of the limit.
+        assert_eq!(plan(size * 5 / 4, now), (Some(0), true));
+        // Late rows of a minute that has just ended are still expected.
+        assert_eq!(plan(size * 5 / 4, MINUTE + LATE / 2), (None, true));
+        // Nearly full. The first minute alone is not enough.
+        assert_eq!(plan(size / 2, now), (Some(1), true));
     }
 }

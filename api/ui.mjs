@@ -542,13 +542,15 @@ try {
       await at(".bars svg").press("Enter")
       await folder.getByText("1 file · 1 stored rows").waitFor()
       await snap("files")
-      // Four series fill two files. Each file holds two complete series.
+      // Each checkpoint writes one file with two complete series.
       const wide = Array.from(
         { length: 65536 },
         (_, i) => `grouped,machine=M${i >> 14} value=1 ${1735689600 + (i & 16383)}`
       )
-      for (let i = 0; i < wide.length; i += 8192)
+      for (let i = 0; i < wide.length; i += 8192) {
         await follower.lp(wide.slice(i, i + 8192).join("\n"), "s", "console_lab")
+        if (i + 8192 === wide.length / 2) await follower.persist()
+      }
       await follower.persist()
       await nav("Overview")
       await nav("Databases")
@@ -559,7 +561,7 @@ try {
       const group = folder.locator(".button.group")
       await group.waitFor()
       assert.equal(await at(".parquet-files tbody tr").count(), 1)
-      assert.match(await at(".parquet-files tbody tr").innerText(), /\s2\s+65,536\s/)
+      assert.match(await at(".parquet-files tbody tr").innerText(), /\s2\s+65,536\s.*Checkpoint/s)
       await group.click()
       await at(".parquet-files .member .file").nth(1).waitFor()
       assert.equal(await group.getAttribute("aria-expanded"), "true")

@@ -168,12 +168,14 @@ pub(super) fn groups(s: &State, id: &Identity, args: &J) -> Result<J> {
         .iter()
         .map(|group| {
             let (min, max) = times(group[0].bounds);
+            let source = group[0].source;
+            let same = group.iter().all(|f| f.source == source);
             let single = (group.len() == 1).then(|| entry(db, table, &group[0]));
             json!({
                 "fileCount": group.len().to_string(),
                 "rowCount": group.iter().map(|f| f.rows as u64).sum::<u64>().to_string(),
                 "sizeBytes": group.iter().map(|f| f.bytes).sum::<u64>().to_string(),
-                "minTime": min, "maxTime": max, "file": single,
+                "minTime": min, "maxTime": max, "source": same.then_some(source), "file": single,
             })
         })
         .collect();
@@ -598,6 +600,7 @@ mod tests {
         assert_eq!(group["fileCount"], "3");
         assert_eq!(group["rowCount"], "4");
         assert_eq!(group["file"], J::Null);
+        assert_eq!(group["source"], "checkpoint");
         assert_eq!(single["fileCount"], "1");
         assert_eq!(single["file"]["rowCount"], "1");
         // The bounds of the group select its files, page by page.

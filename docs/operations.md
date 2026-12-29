@@ -325,7 +325,7 @@ Checkpoints need pending writes. An idle node merges finished days after the nex
 
 ### Memory for time series
 
-Each node keeps an index of recent time-series points in memory. `storage.index_memory_bytes` limits its size for all databases together. Before the index reaches the limit, the node moves the oldest points into **time slices**, which are Parquet files that queries search without the index. All points stay available, and late points, corrections and deletes still work for any time.
+Each node keeps an index of recent time-series points in memory. `storage.index_memory_bytes` limits its size for all databases together. Before the index reaches the limit, the node moves the oldest minutes of all tables into **time slices**, which are Parquet files that queries search without the index. The current minute stays in the index unless the limit is close. All points stay available, and late points, corrections and deletes still work for any time.
 
 - **Choose the limit** with about 250 bytes per point, plus the length of long tags. The default of 1 GiB holds about four million points, which is seven minutes at 10,000 points per second. The process needs more memory than this for queries, checkpoints and pending writes.
 - **A higher limit** keeps more recent data in the index. Queries for one series in a slice read a few pages, similar to indexed rows in a file. Late points in a slice cost a lookup in its files, so they are slower.

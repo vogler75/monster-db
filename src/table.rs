@@ -46,7 +46,7 @@ const LIMITS: Limits = Limits {
     file_bytes: 64 << 20,
     group_rows: 16384,
 };
-const MINUTE: i64 = 60_000_000_000;
+pub(crate) const MINUTE: i64 = 60_000_000_000;
 /// Files of a past day must be this old before the day counts as finished.
 /// Late data and backfills would otherwise rewrite it again and again.
 const SETTLE: Duration = Duration::from_secs(3600);
@@ -742,7 +742,7 @@ impl Table {
         let cold = cold.flat_map(|s| {
             let bounds = Some((s.meta.start, s.meta.end));
             let files = s.meta.files.iter();
-            files.map(move |f| SegmentInfo::native(&f.segment, "checkpoint", bounds))
+            files.map(move |f| SegmentInfo::native(&f.segment, "slice", bounds))
         });
         blocks.chain(cold).chain(self.runs.values().map(|run| {
             SegmentInfo::native(
@@ -1529,11 +1529,31 @@ impl Table {
     pub(crate) fn days(&self) -> impl Iterator<Item = i64> {
         self.parts.keys().copied()
     }
+    /// Indexed minutes of a day outside of its slices, oldest first, and their
+    /// index memory.
+    pub(crate) fn hot_minutes(&self, day: i64) -> Vec<(i64, usize)> {
+        let Some(p) = self.parts.get(&day) else {
+            return vec![];
+        };
+        let average = p.average();
+        let mut cold = p.cold.values().peekable();
+        p.minutes
+            .iter()
+            .filter(|&(&minute, _)| {
+                let start = minute.saturating_mul(MINUTE);
+                while cold.next_if(|s| s.meta.end < start).is_some() {}
+                !cold.peek().is_some_and(|s| s.covers(start))
+            })
+            .map(|(&minute, keys)| (minute, keys.len() * average))
+            .collect()
+    }
     /// The oldest indexed ranges of a day outside of its slices, each of about
-    /// `target` bytes of index memory, until they add up to `need`.
+    /// `target` bytes of index memory, until they add up to `need`. Minutes
+    /// after `last` stay in the index.
     pub(crate) fn hot_ranges(
         &self,
         day: i64,
+        last: i64,
         need: usize,
         target: usize,
     ) -> Vec<((i64, i64), usize)> {
@@ -1561,7 +1581,7 @@ impl Table {
                 close(&mut open, &mut out);
                 continue;
             }
-            if total >= need {
+            if total >= need || minute > last {
                 break;
             }
             let bytes = keys.len() * average;
@@ -1733,7 +1753,7 @@ impl Table {
         target: usize,
     ) -> Result<()> {
         let before = self.parts[&day].blocks.clone();
-        for (range, _) in self.hot_ranges(day, need, target) {
+        for (range, _) in self.hot_ranges(day, i64::MAX, need, target) {
             let job = self
                 .rewrite(day, range, height)
                 .ok_or_else(|| Error::internal("missing day"))?;
