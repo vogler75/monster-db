@@ -194,6 +194,8 @@ impl Segment {
         let file = tmp.persist(&dest).map_err(Error::internal)?;
         file.sync_all().map_err(Error::internal)?;
         sync_dir(dir)?;
+        #[cfg(feature = "test-controls")]
+        crate::scan_stats::published();
         Ok(dest)
     }
 }

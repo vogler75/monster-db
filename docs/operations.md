@@ -312,10 +312,10 @@ The dashboard at `/ui/` is available as soon as the server process runs. While t
 
 ### Checkpoints and small files
 
-A checkpoint writes at least one Parquet file for every changed table and UTC day. Frequent checkpoints with slow sensors therefore create files with only a few rows. MonsterDB merges them in two steps.
+A checkpoint writes at least one Parquet file for every changed table and UTC day. A file ends at 1,048,576 rows or about 64 MiB. Frequent checkpoints with slow sensors therefore create files with only a few rows. MonsterDB merges them in two steps.
 
-- **Current data:** once a day of a table has at least six files, a checkpoint that adds data to it can rewrite them into as few files as possible.
-- **Finished days:** a checkpoint merges a past UTC day of a time series when its files have not changed for an hour. Each checkpoint limits this work to about one million rows or 256 days across all tables, so a backlog takes several checkpoints. Days with many files keep up to a quarter more than necessary.
+- **Current data:** a checkpoint that adds data to a day can rewrite its files into as few as possible. It does so when there are too many files for the amount of data, but at least six, or when more than a third of the rows are old versions. Small tables keep up to six files with old versions.
+- **Finished days:** a checkpoint merges a past UTC day of a time series when its files have not changed for an hour. Each checkpoint limits this work to about one million rows or 256 days across all tables, so a backlog takes several checkpoints. Large days are not merged until they have clearly more than one file per 32,768 rows or 64 MiB, because rewriting them costs more than the additional files.
 
 Checkpoints need pending writes. An idle node merges finished days after the next write. Raise both `checkpoint_seconds` and `checkpoint_interval` to write fewer files and rewrite the current day less often. Acknowledged writes remain in the synchronized Raft log until then. A restart replays more entries.
 

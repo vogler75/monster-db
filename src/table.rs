@@ -4,7 +4,7 @@ use crate::{
     cold::{self, Builder, Cursor, Slice, Stored},
     error::{Error, Result},
     schema::{DAY, Key, Role, Schema, unsigned_time},
-    storage::{Block, DiskRow, Options, Segment},
+    storage::{Block, DiskRow, Options, Segment, SegmentWriter},
     value::{Row, Value},
 };
 pub(crate) struct SegmentInfo {
@@ -27,7 +27,25 @@ impl SegmentInfo {
     }
 }
 
-const SEGMENT_ROWS: usize = 32768;
+/// Size of checkpoint files and what the merge rule expects.
+struct Limits {
+    /// Rows of one file as the merge rule counts them. A higher value makes
+    /// fewer files look fragmented already, so large days are rewritten more
+    /// often. It is deliberately independent of the size of the files.
+    merge_rows: usize,
+    /// Rows in one file.
+    file_rows: usize,
+    /// Large rows reach this size first. The merge rule expects such files.
+    file_bytes: usize,
+    /// Rows in one row group. A file only grows by complete ones.
+    group_rows: usize,
+}
+const LIMITS: Limits = Limits {
+    merge_rows: 32768,
+    file_rows: 1 << 20,
+    file_bytes: 64 << 20,
+    group_rows: 16384,
+};
 const MINUTE: i64 = 60_000_000_000;
 /// Files of a past day must be this old before the day counts as finished.
 /// Late data and backfills would otherwise rewrite it again and again.
@@ -229,13 +247,37 @@ impl Partition {
         };
         self.series.len().saturating_mul(4) < keys
     }
-    fn ideal_blocks(&self) -> usize {
-        self.index.len().div_ceil(SEGMENT_ROWS)
+    fn stored_rows(&self) -> usize {
+        self.blocks.iter().map(|b| b.meta.rows).sum()
+    }
+    /// Number of files that the merge rule expects for the indexed rows. Large
+    /// rows need more files than their number suggests. Without them, a day
+    /// that was just merged would look fragmented again.
+    fn ideal_blocks(&self, limits: &Limits) -> usize {
+        let rows = self.index.len();
+        let bytes: u64 = self.blocks.iter().map(|b| b.meta.size).sum();
+        // Files can also contain replaced rows, which a merge leaves out.
+        let expected = u128::from(bytes) * rows as u128 / self.stored_rows().max(1) as u128;
+        let by_size = expected.div_ceil(limits.file_bytes as u128) as usize;
+        rows.div_ceil(limits.merge_rows).max(by_size)
+    }
+    /// Whether to merge a day with new rows, because it has too many files or
+    /// too many replaced rows. A file counts by its rows for the latter, as a
+    /// large table can have all of its old versions in very few files.
+    fn crowded(&self, limits: &Limits) -> bool {
+        let units: usize = self
+            .blocks
+            .iter()
+            .map(|b| b.meta.rows.div_ceil(limits.merge_rows))
+            .sum();
+        let replaced = self.stored_rows().saturating_sub(self.index.len());
+        self.blocks.len() > self.ideal_blocks(limits).saturating_mul(2).max(5)
+            || (units >= 6 && replaced > self.index.len() / 3)
     }
     /// Whether an unchanged day has avoidable files and none is recent.
     /// Large days tolerate a few extra files before a complete rewrite.
-    fn settled(&self, now: SystemTime) -> bool {
-        let ideal = self.ideal_blocks();
+    fn settled(&self, now: SystemTime, limits: &Limits) -> bool {
+        let ideal = self.ideal_blocks(limits);
         self.dirty.is_empty()
             && self.blocks.len() > ideal + ideal / 4
             && self.blocks.iter().all(|b| {
@@ -1718,17 +1760,26 @@ impl Table {
         compact: bool,
         budget: &MergeBudget,
     ) -> Result<Self> {
+        self.checkpoint_within(dir, compact, budget, &LIMITS)
+    }
+    fn checkpoint_within(
+        &self,
+        dir: &Path,
+        compact: bool,
+        budget: &MergeBudget,
+        limits: &Limits,
+    ) -> Result<Self> {
         let mut out = self.clone();
         let cols = self.columns();
         let now = SystemTime::now();
         let today = crate::value::now().div_euclid(DAY);
         for (&day, part) in &self.parts {
-            // A large immutable partition naturally spans many segments. Merge
+            // A large immutable partition naturally spans many files. Merge
             // when deltas accumulate, never merely because it is large.
             let finished = !compact
                 && self.schema.series
                 && day < today
-                && part.settled(now)
+                && part.settled(now, limits)
                 && budget.take(part.index.len());
             if !part.superseded.is_empty() {
                 let mut part = (**part).clone();
@@ -1738,12 +1789,7 @@ impl Table {
             if part.dirty.is_empty() && !compact && !finished {
                 continue;
             }
-            let physical: usize = part.blocks.iter().map(|b| b.meta.rows).sum();
-            let ideal = part.ideal_blocks();
-            let crowded = part.blocks.len() >= 6
-                && (part.blocks.len() > ideal.saturating_mul(2).max(5)
-                    || physical.saturating_sub(part.index.len()) > part.index.len() / 3);
-            let merge = !part.blocks.is_empty() && (compact || finished || crowded);
+            let merge = !part.blocks.is_empty() && (compact || finished || part.crowded(limits));
             if part.dirty.is_empty() && !merge {
                 continue;
             }
@@ -1756,37 +1802,11 @@ impl Table {
             if merge {
                 updated.blocks.clear()
             }
-            for chunk in keys.chunks(SEGMENT_ROWS) {
-                let entries = chunk.iter().map(|&k| &part.index[k]).collect::<Vec<_>>();
-                for source in entries.iter().filter_map(|e| e.file()) {
-                    source.confirm()?;
-                }
-                let file = Block::write_streamed(
-                    dir,
-                    &self.schema,
-                    entries.len(),
-                    &Options::default(),
-                    |append| {
-                        let batch = self.batch_size(&cols);
-                        for (keys, window) in chunk.chunks(batch).zip(entries.chunks(batch)) {
-                            let rows = materialize(&self.schema, window.iter().copied(), &cols)?;
-                            let items = keys
-                                .iter()
-                                .zip(window)
-                                .zip(&rows)
-                                .map(|((&key, e), row)| DiskRow {
-                                    key,
-                                    version: e.version,
-                                    row: (!matches!(e.location, Location::Deleted))
-                                        .then_some(row.as_slice()),
-                                })
-                                .collect::<Vec<_>>();
-                            append(&items)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                for (offset, (&key, e)) in chunk.iter().zip(&entries).enumerate() {
+            let mut keys = keys.as_slice();
+            while !keys.is_empty() {
+                let (file, entries) = self.write_file(dir, part, keys, &cols, limits)?;
+                let (stored, rest) = keys.split_at(entries.len());
+                for (offset, (&key, e)) in stored.iter().zip(entries).enumerate() {
                     if !matches!(e.location, Location::Deleted) {
                         updated.index.insert(
                             key.clone(),
@@ -1798,12 +1818,61 @@ impl Table {
                     }
                 }
                 updated.blocks.push(file);
+                keys = rest;
             }
             updated.dirty.clear();
             updated.superseded.clear();
             out.parts.insert(day, Arc::new(updated));
         }
         Ok(out)
+    }
+    /// Write as many of these keys as fit into one file, in their order. Return
+    /// the file and the entries of the keys in it. Only a bounded batch of rows
+    /// is in memory at a time.
+    fn write_file<'a>(
+        &self,
+        dir: &Path,
+        part: &'a Partition,
+        keys: &[&SharedKey],
+        cols: &[usize],
+        limits: &Limits,
+    ) -> Result<(Arc<Block>, Vec<&'a Entry>)> {
+        let mut writer = SegmentWriter::new(
+            dir,
+            &self.schema,
+            &Options {
+                rows: limits.group_rows,
+                ..Options::default()
+            },
+        )?;
+        let mut entries = Vec::new();
+        let batch = self.batch_size(cols).min(limits.group_rows);
+        for keys in keys[..keys.len().min(limits.file_rows)].chunks(batch) {
+            if writer.size() >= limits.file_bytes {
+                break;
+            }
+            let window = keys.iter().map(|&k| &part.index[k]).collect::<Vec<_>>();
+            for source in window.iter().filter_map(|e| e.file()) {
+                source.confirm()?;
+            }
+            let rows = materialize(&self.schema, window.iter().copied(), cols)?;
+            let items = keys
+                .iter()
+                .zip(&window)
+                .zip(&rows)
+                .map(|((&key, e), row)| DiskRow {
+                    key,
+                    version: e.version,
+                    row: (!matches!(e.location, Location::Deleted)).then_some(row.as_slice()),
+                })
+                .collect::<Vec<_>>();
+            writer.append(&self.schema, &items)?;
+            entries.extend(window);
+        }
+        let file = writer.finish(dir, &self.schema, None)?;
+        // Keep the footer, it has the time range of the file.
+        file.reader(&self.schema)?;
+        Ok((file, entries))
     }
     /// Install a checkpoint without blocking subsequent log application. Preserve
     /// the newer schema, dirty keys and tombstones from the live generation.
@@ -1920,6 +1989,8 @@ impl Rewrite {
     }
 }
 
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,6 +17,7 @@ static FORCE: AtomicBool = AtomicBool::new(false);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 static STATS: Mutex<Stats> = Mutex::new(Stats {
     scanned: 0,
     returned: 0,
@@ -75,7 +76,9 @@ pub fn usage(disk: &Disk) -> std::io::Result<Value> {
         json!({"rssBytes":p.memory(),"cpuMs":p.accumulated_cpu_time(),
         "ioWriteBytes":p.disk_usage().total_written_bytes,"ioReadBytes":p.disk_usage().total_read_bytes,
         "logBytesAppended":disk.log_bytes_appended.load(Ordering::Relaxed),
-        "parquetBytesWritten":WRITTEN_TOTAL.load(Ordering::Relaxed)}),
+        "parquetBytesWritten":WRITTEN_TOTAL.load(Ordering::Relaxed),
+        "parquetFilesPublished":PUBLISHED.load(Ordering::Relaxed),
+        "parquetSyncs":PUBLISHED.load(Ordering::Relaxed) * SYNCS_PER_FILE}),
     )
 }
 pub fn footprint(state: &State, disk: &Disk) -> std::io::Result<Value> {
@@ -113,6 +116,12 @@ pub fn tally(series: bool, keys: usize, rows: usize) {
         s.keys += keys as u64;
         s.returned += rows as u64;
     }
+}
+/// A new file is synchronized before and after its rename, and its directory
+/// where the system supports that.
+const SYNCS_PER_FILE: u64 = if cfg!(unix) { 3 } else { 2 };
+pub fn published() {
+    PUBLISHED.fetch_add(1, Ordering::Relaxed);
 }
 pub fn written(bytes: u64) {
     WRITTEN_TOTAL.fetch_add(bytes, Ordering::Relaxed);

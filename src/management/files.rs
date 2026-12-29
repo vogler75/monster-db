@@ -578,12 +578,13 @@ mod tests {
             role: Access::Reader,
             databases: vec!["lab".into()],
         };
-        // More series than rows per file, all at the same time.
-        let lines = (0..70_000)
-            .map(|i| format!("s,n={i} v=1 86400"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for (index, lines) in [(1, "s,n=0 v=1 0"), (2, &lines)] {
+        // Three checkpoints with other series at the same time.
+        for (index, lines) in [
+            (1, "s,n=0 v=1 0"),
+            (2, "s,n=0 v=1 86400\ns,n=1 v=1 86400"),
+            (3, "s,n=2 v=1 86400"),
+            (4, "s,n=3 v=1 86400"),
+        ] {
             let cmd = crate::ingest::prepare(&state, "lab", lines, "s", 0)?;
             state.apply(&cmd, index)?;
             state = state.checkpoint(dir.path(), false)?.0;
@@ -595,7 +596,7 @@ mod tests {
         assert_eq!(page["totalCount"], "4");
         let (group, single) = (&page["items"][0], &page["items"][1]);
         assert_eq!(group["fileCount"], "3");
-        assert_eq!(group["rowCount"], "70000");
+        assert_eq!(group["rowCount"], "4");
         assert_eq!(group["file"], J::Null);
         assert_eq!(single["fileCount"], "1");
         assert_eq!(single["file"]["rowCount"], "1");

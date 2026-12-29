@@ -175,10 +175,15 @@ export async function resources(lab, fn) {
   const final = tally(await get())
   const perNode = final.map((v, i) => {
     const delta = Object.fromEntries(
-      ["ioReadBytes", "ioWriteBytes", "cpuMs", "logBytesAppended", "parquetBytesWritten"].map((f) => [
-        f,
-        v[f] - baseline[i][f],
-      ])
+      [
+        "ioReadBytes",
+        "ioWriteBytes",
+        "cpuMs",
+        "logBytesAppended",
+        "parquetBytesWritten",
+        "parquetFilesPublished",
+        "parquetSyncs",
+      ].map((f) => [f, v[f] - baseline[i][f]])
     )
     return {
       node: v.node,
