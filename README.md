@@ -98,11 +98,13 @@ CREATE MEASUREMENT plant ON readings
 2. Import the [example dashboard](tests/grafana/machines.json) and select the data source.
 3. Set the time range to **January 1, 2025, 00:00–00:02 UTC**. The fixture uses fixed timestamps, so a relative range such as “last hour” will appear empty.
 
-To check the InfluxQL endpoint directly, run this in PowerShell.
+To send an InfluxQL query to the endpoint directly, run this in PowerShell.
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='lab'; q='SELECT mean(temperature) FROM readings GROUP BY machine'} | ConvertTo-Json -Depth 10
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8086/query' -Body @{db='lab'; q="SELECT mean(temperature) FROM readings WHERE time >= '2025-01-01T00:00:00Z' AND time < '2025-01-01T00:02:00Z' GROUP BY time(1m), machine fill(none)"} | ConvertTo-Json -Depth 10
 ```
+
+The result has one mean per minute and machine: **21 °C** and **24 °C** for M7, **30 °C** for M8.
 
 ## Connect measurements with property graphs
 
