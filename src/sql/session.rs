@@ -116,7 +116,7 @@ impl Session {
             ..Self::new(db, &id.id)
         }
     }
-    fn viewer<'a>(&'a self, backend: &'a dyn Backend) -> Option<Viewer<'a>> {
+    pub(crate) fn viewer<'a>(&'a self, backend: &'a dyn Backend) -> Option<Viewer<'a>> {
         Some(Viewer {
             log: backend.query_log()?,
             user: &self.user,

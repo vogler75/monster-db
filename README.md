@@ -165,6 +165,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Group measurements, traverse networks and query past membership | [Property graphs](docs/graphs.md) · [Validation and benchmarks](docs/graph-validation.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |
 | Copy tables to Parquet files and back | [Export and import](docs/export-import.md) |
+| Query live tables from DuckDB | [PostgreSQL attachment and binary COPY](docs/duckdb.md) |
 | Import historical measurements | [Native Parquet import](docs/bulk-import.md) · [SCADA examples](docs/scada-import.md) |
 | Chart rows, download Parquet files or export a time range | [Rows over time](docs/management.md#rows-over-time) · [Exports](docs/management.md#export-a-time-range) |
 | Automate the console or explore the API | [Management](docs/management.md) · [API files](api/) |

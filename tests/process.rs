@@ -128,6 +128,113 @@ storage:
     Ok(addresses)
 }
 #[tokio::test]
+async fn binary_copy_out() -> Result<()> {
+    use futures::{TryStreamExt, pin_mut};
+    use tokio_postgres::{binary_copy::BinaryCopyOutStream, types::Type};
+
+    let d = tempfile::tempdir()?;
+    let addresses = configure(d.path())?;
+    let mut server = spawn(d.path(), true)?;
+    let port = addresses[3].port();
+    let c = wait(&mut server, port).await?;
+    c.batch_execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, ready BOOLEAN, doc JSONB);
+         INSERT INTO items VALUES (1, 'ü', true, '{\"x\":1}'), (2, NULL, false, NULL);
+         BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+    )
+    .await?;
+    let other = connect(port).await?;
+    other
+        .batch_execute("INSERT INTO items (id) VALUES (3)")
+        .await?;
+    let stream = c
+        .copy_out("COPY (SELECT * FROM items ORDER BY id) TO STDOUT (FORMAT \"binary\")")
+        .await?;
+    let rows = BinaryCopyOutStream::new(stream, &[Type::INT4, Type::TEXT, Type::BOOL, Type::JSONB]);
+    pin_mut!(rows);
+    let row = rows.try_next().await?.unwrap();
+    ensure!(row.get::<i32>(0) == 1 && row.get::<&str>(1) == "ü" && row.get::<bool>(2));
+    ensure!(row.get::<Value>(3) == json!({"x":1}));
+    let row = rows.try_next().await?.unwrap();
+    ensure!(row.get::<i32>(0) == 2 && row.get::<Option<String>>(1).is_none());
+    ensure!(rows.try_next().await?.is_none());
+    c.batch_execute("COMMIT").await?;
+
+    let empty = c
+        .copy_out("COPY (SELECT id FROM items WHERE false) TO STDOUT WITH (FORMAT binary)")
+        .await?;
+    let empty = BinaryCopyOutStream::new(empty, &[Type::INT4]);
+    pin_mut!(empty);
+    ensure!(empty.try_next().await?.is_none());
+    let table = c.copy_out("COPY items (id) TO STDOUT BINARY").await?;
+    let ids = BinaryCopyOutStream::new(table, &[Type::INT4]);
+    pin_mut!(ids);
+    let mut count = 0;
+    while ids.try_next().await?.is_some() {
+        count += 1;
+    }
+    ensure!(count == 3);
+
+    for sql in [
+        "COPY items TO STDOUT",
+        "COPY items TO STDOUT (FORMAT csv)",
+        "COPY items TO STDOUT (FORMAT binary, HEADER)",
+        "COPY items TO 'forbidden' (FORMAT binary)",
+        "COPY items FROM 'forbidden' (FORMAT binary)",
+        "COPY items FROM STDIN (FORMAT binary)",
+        "COPY (SELECT * FROM read_parquet('forbidden')) TO STDOUT (FORMAT binary)",
+        "DELETE FROM items; COPY items TO STDOUT (FORMAT binary)",
+    ] {
+        ensure!(
+            c.batch_execute(sql).await.is_err(),
+            "unexpected success: {sql}"
+        );
+    }
+    ensure!(
+        c.query_one("SELECT COUNT(*) FROM items", &[])
+            .await?
+            .get::<_, i64>(0)
+            == 3
+    );
+    let long = c
+        .copy_out("COPY (SELECT * FROM generate_series(1,10000000)) TO STDOUT (FORMAT binary)")
+        .await?;
+    pin_mut!(long);
+    ensure!(long.try_next().await?.is_some());
+    c.cancel_token().cancel_query(NoTls).await?;
+    let error = timeout(Duration::from_secs(10), async {
+        while long.try_next().await?.is_some() {}
+        Ok::<_, tokio_postgres::Error>(())
+    })
+    .await?
+    .unwrap_err();
+    ensure!(
+        error.code().is_some_and(|code| code.code() == "57014"),
+        "{error:?}"
+    );
+    c.batch_execute("BEGIN; SET statement_timeout = '1ms'")
+        .await?;
+    let timed = async {
+        let stream = c
+            .copy_out("COPY (SELECT * FROM generate_series(1,10000000)) TO STDOUT (FORMAT binary)")
+            .await?;
+        pin_mut!(stream);
+        while stream.try_next().await?.is_some() {}
+        Ok::<_, tokio_postgres::Error>(())
+    };
+    let error = timeout(Duration::from_secs(10), timed).await?.unwrap_err();
+    ensure!(
+        error.code().is_some_and(|code| code.code() == "57014"),
+        "{error:?}"
+    );
+    let aborted = c.simple_query("SELECT 1").await.unwrap_err();
+    ensure!(aborted.code().is_some_and(|code| code.code() == "25P02"));
+    c.batch_execute("ROLLBACK").await?;
+    c.simple_query("SELECT 1").await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn wire_json_commit_kill_restart() -> Result<()> {
     let d = tempfile::tempdir()?;
     let addresses = configure(d.path())?;

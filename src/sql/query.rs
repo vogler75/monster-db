@@ -18,7 +18,7 @@ use crate::{
 use datafusion::{
     catalog::{TableProvider, view::ViewTable},
     common::{DataFusionError, TableReference},
-    execution::{context::SQLOptions, runtime_env::RuntimeEnvBuilder},
+    execution::{SendableRecordBatchStream, context::SQLOptions, runtime_env::RuntimeEnvBuilder},
     logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, logical_plan::Analyze},
     prelude::{SessionConfig, SessionContext},
     sql::parser::Statement as DFStatement,
@@ -357,15 +357,21 @@ pub async fn execute(
     execute_as(db, statement, limit, describe, "monsterdb", None, None).await
 }
 
-async fn execute_as(
+struct PlannedRead {
+    ctx: SessionContext,
+    plan: LogicalPlan,
+    fields: Vec<Field>,
+    graph: Vec<String>,
+}
+
+async fn prepare_read(
     db: &Database,
     mut statement: Statement,
-    limit: usize,
     describe: bool,
     user: &str,
     log: Option<&Viewer<'_>>,
     selection: Option<crate::graph::optimize::Selection>,
-) -> Result<Output> {
+) -> Result<PlannedRead> {
     let hints = hints(&statement, db);
     let ctx = context(db)?;
     super::views::register(&ctx, db, &statement, describe).await?;
@@ -383,6 +389,47 @@ async fn execute_as(
             nullable: f.is_nullable(),
         })
         .collect::<Vec<_>>();
+    Ok(PlannedRead {
+        ctx,
+        plan,
+        fields,
+        graph,
+    })
+}
+
+/// COPY consumes batches under backpressure instead of collecting a bounded
+/// interactive result. Use the same providers, rewrites and read-only checks.
+pub(crate) async fn copy_stream(
+    db: &Database,
+    mut statement: Statement,
+    user: &str,
+    log: Option<&Viewer<'_>>,
+) -> Result<(Vec<Field>, SendableRecordBatchStream)> {
+    params::bind(&mut statement, &[])?;
+    let PlannedRead {
+        ctx, plan, fields, ..
+    } = prepare_read(db, statement, false, user, log, None).await?;
+    Source::plan_time_limit(&plan);
+    Source::plan_distinct(&plan);
+    let frame = ctx.execute_logical_plan(plan).await.map_err(df_error)?;
+    Ok((fields, frame.execute_stream().await.map_err(df_error)?))
+}
+
+async fn execute_as(
+    db: &Database,
+    statement: Statement,
+    limit: usize,
+    describe: bool,
+    user: &str,
+    log: Option<&Viewer<'_>>,
+    selection: Option<crate::graph::optimize::Selection>,
+) -> Result<Output> {
+    let PlannedRead {
+        ctx,
+        plan,
+        fields,
+        graph,
+    } = prepare_read(db, statement, describe, user, log, selection).await?;
     if describe {
         return Ok(Output::select(fields, vec![]));
     }

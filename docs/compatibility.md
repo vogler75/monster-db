@@ -10,6 +10,7 @@ These checks used fresh local data. The example database, user and client host w
 
 | Interface | Client or reference | What was exercised |
 |---|---|---|
+| PostgreSQL | [DuckDB 2.0.0](duckdb.md) | Read-only attachment, binary COPY, live corrections, local joins, filtered scans, remote aggregation and exact nanosecond keys |
 | PostgreSQL | Rust postgres 0.19, tokio-postgres 0.7 and Node pg 8 | Simple and extended commands, binary parameters, JSON types, transactions, error recovery, joins and restart |
 | PostgreSQL | psql 17 | Connect, list objects with `\dt`, describe with `\d` and `\d+`, join records to readings |
 | PostgreSQL | DBeaver 26.3.0 with its PostgreSQL JDBC driver | Actual desktop connection in an isolated workspace, schema expansion, column types and the [report](../tests/cluster/fixtures/report.sql) in the editor. M7 returned site A, three samples, average 22 and three pressures. M8 returned B, one sample, average 30 and one pressure. The automated test separately covers captured metadata queries. |
@@ -41,7 +42,8 @@ Use a normal driver, set the database and username explicitly, and configure ver
 | Conflicts | Written keys are checked against the read index. Concurrent changes to the same key can fail at commit with `40001`. Retry the entire transaction after a confirmed conflict. Disjoint writes can exhibit write skew. Serializable isolation, distributed transactions and savepoints are outside this profile. |
 | Time series | Use Line Protocol or SQL `INSERT` in autocommit. The point key is timestamp plus its complete tag set. A supplied field replaces the prior value. An omitted field survives. An explicit nullable SQL field can be cleared with `NULL`. Tags cannot be empty. Omit absent optional tags. Explicit NULL tags are rejected. |
 | Session features | UTF-8, UTC, supported `SET` and `SHOW` options, `RESET`, `DEALLOCATE` and `DISCARD ALL`. See the [actual settings](../src/sql/preferences.rs). |
-| Scope | The current engine has no foreign keys, arbitrary secondary indexes, custom PostgreSQL extensions, procedural language, COPY import/export or cross-database queries. It uses its own control plane for identities and settings. |
+| Binary export | `COPY (SELECT …) TO STDOUT (FORMAT binary)` and `COPY table (columns) TO STDOUT (FORMAT binary)` stream rows from a single read snapshot. Send COPY as its own command. See [limits and examples](duckdb.md#binary-copy). |
+| Scope | The current engine has no foreign keys, arbitrary secondary indexes, custom PostgreSQL extensions, procedural language, COPY FROM, text or CSV COPY, server-side COPY files or cross-database queries. It uses its own control plane for identities and settings. |
 
 SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PRECISION`, `DECIMAL(p,s)`, `TEXT`, `TIMESTAMPTZ`, `JSON` and `JSONB`. Decimal precision is at most 38. Unqualified `NUMERIC` defaults to precision 38 and scale 12. `SMALLINT` uses the 32-bit type and `VARCHAR(n)` uses text storage. The length modifier does not impose a character limit. PostgreSQL binary timestamps are microsecond values while native timestamps and point identity use signed UTC nanoseconds. Do not use a round trip through a microsecond timestamp to identify points closer together than a microsecond.
 

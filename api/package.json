@@ -5,6 +5,7 @@
     "format": "prettier --write \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
     "format:check": "prettier --check \"*.{mjs,cjs}\" \"../ui/*.{js,html,css}\"",
     "test": "node --test schema.test.cjs config.test.cjs pair.test.cjs docs.test.cjs && node report.mjs --check",
+    "test:duckdb": "node duckdb.mjs",
     "test:mcp": "node mcp.mjs && node mcp-fixture.mjs && node mcp-oauth.mjs && node mcp-replication.mjs",
     "test:mcp-strict": "node mcp-replication.mjs strict",
     "test:mcp-scada": "node mcp-scada.mjs",

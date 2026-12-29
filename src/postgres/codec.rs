@@ -250,11 +250,15 @@ fn encode(v: &Value, k: Kind, binary: bool, buf: &mut BytesMut) -> Result<()> {
     }
     Ok(())
 }
-fn row(v: &[Value], cols: &[Field], format: &Format) -> Result<DataRow> {
+pub(super) fn encode_fields(
+    v: &[Value],
+    cols: &[Field],
+    format: &Format,
+    buf: &mut BytesMut,
+) -> Result<()> {
     if v.len() != cols.len() || v.len() > i16::MAX as usize {
         return Err(Error::internal("invalid row width"));
     }
-    let mut buf = BytesMut::new();
     for (i, (v, f)) in v.iter().zip(cols).enumerate() {
         if v == &Value::Null {
             buf.put_i32(-1);
@@ -262,10 +266,15 @@ fn row(v: &[Value], cols: &[Field], format: &Format) -> Result<DataRow> {
         }
         let pos = buf.len();
         buf.put_i32(0);
-        encode(v, f.kind, format.is_binary(i), &mut buf)?;
+        encode(v, f.kind, format.is_binary(i), buf)?;
         let len = buf.len() - pos - 4;
         buf[pos..pos + 4].copy_from_slice(&(len as i32).to_be_bytes());
     }
+    Ok(())
+}
+fn row(v: &[Value], cols: &[Field], format: &Format) -> Result<DataRow> {
+    let mut buf = BytesMut::new();
+    encode_fields(v, cols, format, &mut buf)?;
     Ok(DataRow::new(buf, v.len() as i16))
 }
 pub fn response(out: Output, format: Format) -> Result<Response> {

@@ -1,4 +1,5 @@
 pub mod codec;
+mod copy;
 use crate::{
     auth,
     error::Error,
@@ -23,7 +24,7 @@ use pgwire::{
         query::{ExtendedQueryHandler, SimpleQueryHandler},
         results::{FieldInfo, Response},
         stmt::{QueryParser, StoredStatement},
-        store::PortalStore,
+        store::{Entry, PortalStore},
     },
     error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_FATAL},
     messages::{
@@ -314,6 +315,14 @@ impl SimpleQueryHandler for Pg {
             return Ok(vec![Response::EmptyQuery]);
         }
         let single = statements.len() == 1;
+        if statements.iter().any(copy::is_copy) {
+            if !single {
+                return Err(pg(Error::unsupported("send COPY as a separate statement")));
+            }
+            // Keep socket writes inside pgwire's cancellation future.
+            self.copy_out(client, &s, text, &statements[0]).await?;
+            return Ok(vec![]);
+        }
         let mut out = vec![];
         for sql in statements {
             // One message can hold several statements. Log each on its own.
@@ -360,6 +369,21 @@ impl QueryParser for Pg {
             return Err(pg(Error::syntax("prepared statements require one command")));
         }
         let sql = statements.remove(0);
+        if copy::is_copy(&sql) {
+            if !requested.is_empty() {
+                return Err(pg(Error::unsupported("COPY parameters are not supported")));
+            }
+            copy::source(&sql)
+                .inspect_err(|e| self.log(&s, text, 0).fail(e))
+                .map_err(pg)?;
+            // COPY describes no result columns. The response carries its own formats.
+            return Ok(Some(Prepared {
+                sql,
+                text: text.into(),
+                params: vec![],
+                fields: vec![],
+            }));
+        }
         let types = requested
             .iter()
             .map(|t| t.as_ref().map(codec::kind).transpose().map(Option::flatten))
@@ -458,7 +482,14 @@ impl ExtendedQueryHandler for Pg {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let result = self._on_execute(client, message).await;
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        let result = if let Some(Entry::Value(portal)) = client.portal_store().get_portal(name)
+            && copy::is_copy(&portal.statement.statement.sql)
+        {
+            self.execute_copy(client, &portal).await
+        } else {
+            self._on_execute(client, message).await
+        };
         if result.is_err() {
             self.failed(client).await
         }
