@@ -317,6 +317,8 @@ A checkpoint writes at least one Parquet file for every changed table and UTC da
 - **Current data:** a checkpoint that adds data to a day can rewrite its files into as few as possible. It does so when there are too many files for the amount of data, but at least six, or when more than a third of the rows are old versions. Small tables keep up to six files with old versions.
 - **Finished days:** a checkpoint merges a past UTC day of a time series when its files have not changed for an hour. Each checkpoint limits this work to about one million rows or 256 days across all tables, so a backlog takes several checkpoints. Large days are not merged until they have clearly more than one file per 32,768 rows or 64 MiB, because rewriting them costs more than the additional files.
 
+**Many tables** share each checkpoint, so every table gets only its part of the rows. A checkpoint starts after `FLUSH_BATCH_BYTES` of new data, `checkpoint_seconds` or `checkpoint_interval` log entries, whichever comes first. Moving rows [out of the key index](#memory-for-time-series) also starts one. A low `index_memory_bytes` therefore creates smaller files.
+
 Checkpoints need pending writes. An idle node merges finished days after the next write. Raise both `checkpoint_seconds` and `checkpoint_interval` to write fewer files and rewrite the current day less often. Acknowledged writes remain in the synchronized Raft log until then. A restart replays more entries.
 
 **In a cluster** each node merges its own files at its own time. Merging keeps every key, version and deletion marker and adds nothing to the Raft log. File names, counts and sizes can differ between nodes while the logical contents are equal. A node that has fallen too far behind installs the files of the leader.
@@ -327,7 +329,7 @@ Each node keeps an index of recent time-series points in memory. `storage.index_
 
 - **Choose the limit** with about 250 bytes per point, plus the length of long tags. The default of 1 GiB holds about four million points, which is seven minutes at 10,000 points per second. The process needs more memory than this for queries, checkpoints and pending writes.
 - **A higher limit** keeps more recent data in the index. Queries for one series in a slice read a few pages, similar to indexed rows in a file. Late points in a slice cost a lookup in its files, so they are slower.
-- **Slices are combined in the background**, in the end to one slice for a finished UTC day. Expect each point to be written several times in total.
+- **Slices are combined in the background**, in the end to one slice for a finished UTC day. Expect each point to be written several times in total. Combined slices replace the old ones at the next checkpoint, so both need disk space until then. If they take more than about 1 GiB, a checkpoint follows immediately.
 - **When writes are faster than the disk**, the node first delays them. If the index exceeds its limit by a quarter, writes fail with `53300` or HTTP 503 and can be repeated.
 - **Only time series count.** Ordinary tables and the series history of bulk imports are not part of this limit.
 

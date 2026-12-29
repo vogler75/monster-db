@@ -3,7 +3,9 @@
 //! The oldest indexed rows move to time slices before the index reaches its
 //! limit, and small slices are combined in the background. Both write new files
 //! from a pinned state. The next checkpoint puts them in place, so that the
-//! manifest and the index always change together.
+//! manifest and the index always change together. Only moving rows requests a
+//! checkpoint at once. Each one also writes the new rows of every table, which
+//! would leave many tiny files after each merge.
 use crate::{
     engine::State,
     error::{Error, Result},
@@ -43,16 +45,23 @@ impl Limit {
     }
 }
 
+/// Size of combined slices that may wait for a checkpoint. The slices that they
+/// replace need about the same space until then.
+const WAITING_BYTES: u64 = 1 << 30;
+
 type Place = (String, (i64, i64));
 pub(crate) struct Job {
     database: String,
     table: String,
     place: Place,
+    merge: bool,
     rewrite: Rewrite,
 }
 pub(crate) struct Finished {
     database: String,
     table: String,
+    place: Place,
+    merge: bool,
     installed: u64,
     pub done: Rewritten,
 }
@@ -72,6 +81,21 @@ impl Slices {
         self.closed.store(true, Ordering::Release);
         self.stop_merge.store(true, Ordering::Release);
     }
+    /// Combined slices that no checkpoint has taken yet. Read them before the
+    /// state, which has them in place once they are gone from here.
+    fn waiting(&self) -> Vec<Arc<Finished>> {
+        let finished = self.finished.lock();
+        finished.iter().filter(|f| f.merge).cloned().collect()
+    }
+}
+/// Whether to request a checkpoint for combined slices now. On a quiet node it
+/// writes no other files, and no regular checkpoint would follow.
+fn due(waiting: &[Arc<Finished>], quiet: bool, limit: u64) -> bool {
+    let files = waiting.iter().flat_map(|f| &f.done.slice.blocks);
+    !waiting.is_empty() && (quiet || files.map(|b| b.meta.size).sum::<u64>() >= limit)
+}
+fn places(finished: &[Arc<Finished>]) -> impl Iterator<Item = Place> {
+    finished.iter().map(|f| f.place.clone())
 }
 
 fn overlaps(a: &Place, b: &Place) -> bool {
@@ -110,6 +134,7 @@ impl State {
             database: database.into(),
             table: table.schema.name.clone(),
             place: (table.schema.id.clone(), range),
+            merge: false,
             rewrite: table.rewrite(day, range, self.index)?,
         })
     }
@@ -175,7 +200,8 @@ impl State {
                 if busy.iter().any(|b| overlaps(b, &place)) {
                     return None;
                 }
-                self.job(database, t, range)
+                let job = self.job(database, t, range)?;
+                Some(Job { merge: true, ..job })
             })
         })
     }
@@ -197,6 +223,8 @@ impl Job {
         Ok(Finished {
             database: self.database.clone(),
             table: self.table.clone(),
+            place: self.place.clone(),
+            merge: self.merge,
             installed,
             done: self.rewrite.run(dir, cancel)?,
         })
@@ -209,10 +237,11 @@ impl Finished {
     }
 }
 
-async fn write(node: &Replica, job: Job, merge: bool) -> Result<Arc<Finished>> {
+async fn write(node: &Replica, job: Job) -> Result<Arc<Finished>> {
     let store = node.store.clone();
     let installed = store.installed.load(Ordering::Acquire);
     tokio::task::spawn_blocking(move || {
+        let merge = job.merge;
         let _task = merge.then(|| store.work.compaction.start());
         let cancel = if merge {
             &store.slices.stop_merge
@@ -264,6 +293,14 @@ async fn publish(node: &Replica, mine: &[Arc<Finished>]) -> std::io::Result<()> 
 pub async fn keep_limit(node: Replica) -> std::io::Result<()> {
     let store = node.store.clone();
     let limit = Limit(store.disk.index_limit);
+    // A merge is added to the waiting ones before it is no longer running.
+    let blocked = || {
+        let merging = store.slices.merging.lock().clone();
+        let waiting = store.slices.waiting();
+        let busy = merging.iter().cloned().chain(places(&waiting));
+        let busy = busy.collect::<Vec<_>>();
+        (merging, waiting, busy)
+    };
     crate::cold::set_cache(limit.cache());
     if store.state.load().converted() {
         // Loading has already moved rows. Make this permanent at once.
@@ -275,13 +312,23 @@ pub async fn keep_limit(node: Replica) -> std::io::Result<()> {
     }
     loop {
         sleep(Duration::from_millis(100)).await;
-        let state = store.state.load_full();
-        let busy = store.slices.merging.lock().clone();
-        let (mut jobs, enough) = state.plan_moves(limit, busy.as_slice());
-        if !enough && busy.is_some() {
+        let (mut merging, mut waiting, mut busy) = blocked();
+        let mut state = store.state.load_full();
+        let (mut jobs, mut enough) = state.plan_moves(limit, &busy);
+        if !enough && !waiting.is_empty() {
+            // Rows between or in combined slices leave the index with them.
+            drop(state);
+            publish(&node, &waiting).await?;
+            (merging, waiting, busy) = blocked();
+            state = store.state.load_full();
+            (jobs, enough) = state.plan_moves(limit, &busy);
+        }
+        if !enough && merging.is_some() {
             // Memory matters more than the work of a running merge.
             store.slices.stop_merge.store(true, Ordering::Release);
-            jobs = state.plan_moves(limit, &[]).0;
+            jobs = state
+                .plan_moves(limit, &places(&waiting).collect::<Vec<_>>())
+                .0;
         }
         drop(state);
         if jobs.is_empty() {
@@ -291,7 +338,7 @@ pub async fn keep_limit(node: Replica) -> std::io::Result<()> {
         let mut done = vec![];
         let mut failed = None;
         for job in jobs {
-            match write(&node, job, false).await {
+            match write(&node, job).await {
                 Ok(f) => done.push(f),
                 Err(e) => {
                     failed = Some(e);
@@ -308,26 +355,32 @@ pub async fn keep_limit(node: Replica) -> std::io::Result<()> {
     }
 }
 
-/// Combine small slices, one range at a time.
+/// Combine small slices, one range at a time. The results wait for the next
+/// checkpoint, while other ranges can already be combined.
 pub async fn merge(node: Replica) -> std::io::Result<()> {
     let store = node.store.clone();
     loop {
         sleep(Duration::from_secs(1)).await;
-        let job = {
+        let waiting = store.slices.waiting();
+        let (job, pending) = {
             let moving = store.slices.moving.lock();
+            let busy = moving.iter().cloned().chain(places(&waiting));
+            let busy = busy.collect::<Vec<_>>();
             let today = crate::value::now().div_euclid(DAY);
             let state = store.state.load_full();
-            let job = state.plan_merge(SystemTime::now(), today, &moving);
+            let job = state.plan_merge(SystemTime::now(), today, &busy);
             *store.slices.merging.lock() = job.as_ref().map(|j| j.place.clone());
-            job
+            (job, state.pending_bytes)
         };
+        // Without pending rows, first combine whatever is left.
+        let quiet = pending == 0 && job.is_none();
+        if due(&waiting, quiet, WAITING_BYTES) {
+            publish(&node, &waiting).await?;
+        }
         let Some(job) = job else { continue };
         let closed = store.slices.closed.load(Ordering::Acquire);
         store.slices.stop_merge.store(closed, Ordering::Release);
-        let result = write(&node, job, true).await;
-        if let Ok(f) = &result {
-            publish(&node, std::slice::from_ref(f)).await?;
-        }
+        let result = write(&node, job).await;
         *store.slices.merging.lock() = None;
         if let Err(e) = result
             && !store.slices.stop_merge.load(Ordering::Acquire)
@@ -365,5 +418,59 @@ pub(crate) async fn admit(store: &Store, refuse: bool) -> Result<()> {
             return Ok(());
         }
         sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest;
+
+    /// Combined slices of several tables share one checkpoint.
+    #[test]
+    fn combined_slices_wait_for_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |job: Job| Arc::new(job.run(dir.path(), 0, &AtomicBool::new(false)).unwrap());
+        let mut state = State::initial("lab");
+        let lines = (0..8)
+            .flat_map(|minute| ["a", "b"].map(|table| format!("{table} v=1 {}", minute * 60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cmd = ingest::prepare(&state, "lab", &lines, "s", 0).unwrap();
+        state.apply(&cmd, 1).unwrap();
+        let slices = Slices::default();
+        for job in state.plan_moves(Limit(1), &[]).0 {
+            let moved = run(job);
+            assert!(state.swap(&moved));
+            slices.finished.lock().push(moved);
+        }
+        assert_eq!(state.slice_totals(), (16, 16));
+        assert!(slices.waiting().is_empty(), "moved rows never wait");
+        slices.finished.lock().clear();
+        state = state.checkpoint(dir.path(), false).unwrap().0;
+
+        // A waiting slice blocks its own range, but not those of other tables.
+        let plan = |state: &State| {
+            let busy = places(&slices.waiting()).collect::<Vec<_>>();
+            state.plan_merge(SystemTime::now(), 5, &busy)
+        };
+        for count in 1..=2 {
+            let merged = run(plan(&state).unwrap());
+            slices.finished.lock().push(merged);
+            assert_eq!(slices.waiting().len(), count);
+        }
+        assert!(plan(&state).is_none());
+
+        let waiting = slices.waiting();
+        assert!(!due(&waiting, false, u64::MAX));
+        assert!(due(&waiting, true, u64::MAX));
+        assert!(due(&waiting, false, 1), "too much disk space");
+        assert!(!due(&[], true, 0));
+
+        for merged in &waiting {
+            assert!(state.swap(merged));
+        }
+        let (saved, _) = state.checkpoint(dir.path(), false).unwrap();
+        assert_eq!(saved.slice_totals(), (2, 16));
     }
 }
