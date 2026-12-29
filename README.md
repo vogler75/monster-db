@@ -2,9 +2,9 @@
 
 # MonsterDB
 
-**Write sensor readings with Influx Line Protocol. Join them to machine records with SQL. Plot them in Grafana.** All three use the same stored points.
+**One database for your measurements and everything around them, stored in open Parquet files. You own your data.** MonsterDB combines [time series](docs/ingestion.md), relational tables, [JSON documents](docs/json-sql.md) and property graphs, and a single SQL query can join them. **[Graphs](docs/graphs.md) show how your measurements are connected:** model plants, rooms, sensor groups or power networks as trees and networks, and link them to the readings you already store. Links can have start and end dates, so you can ask which meters a feeder supplied at noon last Tuesday and what they measured, even if the wiring has changed since. Tables are stored as compressed Apache Parquet. [Export any table](docs/export-import.md) while the server is running and open the file in DuckDB or any other tool that reads Parquet.
 
-MonsterDB is a Rust database for applications that need both a history of measurements and the context behind them. Ordinary tables support transactions and JSON documents. Time-series tables add timestamp and tag indexes. Both use compressed Apache Parquet, and the server includes a browser console.
+**It works with the tools you already use.** Write with Influx Line Protocol, query with SQL, InfluxQL or PromQL, and plot the results in Grafana. PostgreSQL clients connect directly, and [DuckDB](docs/duckdb.md) can attach to the live tables. The built-in [MCP server](docs/mcp.md) lets AI clients query your data and build graphs with the permissions you grant. One Rust binary contains the database and its web console, where you can also browse and edit graphs. Run it on a single machine, as a [simple two-node pair](docs/replication-modes.md) (active/passive or active/active), or as a Raft cluster with automatic failover.
 
 [Quick start](#start-a-local-database) · [Ingestion](docs/ingestion.md) · [SQL and JSON](#join-readings-to-machines) · [Grafana](#plot-the-same-points-in-grafana) · [Property graphs](#connect-measurements-with-property-graphs) · [Clustering vs. redundancy](docs/replication-modes.md) · [Test a failover](#test-a-failover) · [Documentation](#documentation)
 
