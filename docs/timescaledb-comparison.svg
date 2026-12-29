@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 392" width="760" height="392" font-family="system-ui,-apple-system,Segoe UI,sans-serif" role="img" aria-labelledby="t">
+<title id="t">Median query time by length of the time range, MonsterDB and TimescaleDB</title>
+<rect width="760" height="392" fill="#ffffff"/>
+<text x="16" y="24" font-size="15" font-weight="600" fill="#191919">Median query time in milliseconds, shorter is better</text>
+<rect x="16" y="36" width="12" height="12" rx="3" fill="#257de0"/><text x="34" y="46.5" font-size="13" fill="#191919">MonsterDB</text>
+<rect x="118" y="36" width="12" height="12" rx="3" fill="#f47230"/><text x="136" y="46.5" font-size="13" fill="#191919">TimescaleDB</text>
+<line x1="80.0" x2="80.0" y1="58" y2="364" stroke="#e6e6e6"/><text x="80.0" y="382" font-size="12" fill="#666666" text-anchor="middle">0</text>
+<line x1="232.5" x2="232.5" y1="58" y2="364" stroke="#e6e6e6"/><text x="232.5" y="382" font-size="12" fill="#666666" text-anchor="middle">100</text>
+<line x1="385.0" x2="385.0" y1="58" y2="364" stroke="#e6e6e6"/><text x="385.0" y="382" font-size="12" fill="#666666" text-anchor="middle">200</text>
+<line x1="537.5" x2="537.5" y1="58" y2="364" stroke="#e6e6e6"/><text x="537.5" y="382" font-size="12" fill="#666666" text-anchor="middle">300</text>
+<line x1="690.0" x2="690.0" y1="58" y2="364" stroke="#e6e6e6"/><text x="690.0" y="382" font-size="12" fill="#666666" text-anchor="middle">400</text>
+<text x="70" y="87" font-size="13" fill="#191919" text-anchor="end">1 day</text>
+<path d="M80,64h16.4q4,0 4,4v10q0,4 -4,4h-16.4z" fill="#257de0"/><text x="106.4" y="77.5" font-size="13" fill="#191919">13.4</text>
+<path d="M80,84h15.5q4,0 4,4v10q0,4 -4,4h-15.5z" fill="#f47230"/><text x="105.5" y="97.5" font-size="13" fill="#191919">12.8</text>
+<text x="70" y="137" font-size="13" fill="#191919" text-anchor="end">7 days</text>
+<path d="M80,114h29.4q4,0 4,4v10q0,4 -4,4h-29.4z" fill="#257de0"/><text x="119.4" y="127.5" font-size="13" fill="#191919">21.9</text>
+<path d="M80,134h67.1q4,0 4,4v10q0,4 -4,4h-67.1z" fill="#f47230"/><text x="157.1" y="147.5" font-size="13" fill="#191919">46.6</text>
+<text x="70" y="187" font-size="13" fill="#191919" text-anchor="end">14 days</text>
+<path d="M80,164h47.5q4,0 4,4v10q0,4 -4,4h-47.5z" fill="#257de0"/><text x="137.5" y="177.5" font-size="13" fill="#191919">33.8</text>
+<path d="M80,184h126.1q4,0 4,4v10q0,4 -4,4h-126.1z" fill="#f47230"/><text x="216.1" y="197.5" font-size="13" fill="#191919">85.3</text>
+<text x="70" y="237" font-size="13" fill="#191919" text-anchor="end">30 days</text>
+<path d="M80,214h88.4q4,0 4,4v10q0,4 -4,4h-88.4z" fill="#257de0"/><text x="178.4" y="227.5" font-size="13" fill="#191919">60.6</text>
+<path d="M80,234h196.8q4,0 4,4v10q0,4 -4,4h-196.8z" fill="#f47230"/><text x="286.8" y="247.5" font-size="13" fill="#191919">132</text>
+<text x="70" y="287" font-size="13" fill="#191919" text-anchor="end">60 days</text>
+<path d="M80,264h159.6q4,0 4,4v10q0,4 -4,4h-159.6z" fill="#257de0"/><text x="249.6" y="277.5" font-size="13" fill="#191919">107</text>
+<path d="M80,284h365.3q4,0 4,4v10q0,4 -4,4h-365.3z" fill="#f47230"/><text x="455.3" y="297.5" font-size="13" fill="#191919">242</text>
+<text x="70" y="337" font-size="13" fill="#191919" text-anchor="end">90 days</text>
+<path d="M80,314h232.6q4,0 4,4v10q0,4 -4,4h-232.6z" fill="#257de0"/><text x="322.6" y="327.5" font-size="13" fill="#191919">155</text>
+<path d="M80,334h546.0q4,0 4,4v10q0,4 -4,4h-546.0z" fill="#f47230"/><text x="636.0" y="347.5" font-size="13" fill="#191919">361</text>
+</svg>

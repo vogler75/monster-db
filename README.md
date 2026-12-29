@@ -174,6 +174,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Ingest at two disconnected sites and reconcile | [Active-active guide](docs/active-active.md) · [Acceptance tests](plans/active-active.md) |
 | Understand storage, indexing and consensus | [Architecture](docs/architecture.md) · [Design goals](plans/design-goals.md) |
 | Reproduce tests and performance measurements | [Testing](docs/testing.md) · [Benchmarks](docs/benchmarks.md) |
+| Compare Grafana queries on 2.36 billion rows with TimescaleDB | [TimescaleDB comparison](docs/timescaledb-comparison.md) |
 | Explore implementation choices and dependencies | [Source guide](docs/references.md) |
 
 For a first development check, run `cargo test --locked --lib`. The [test plan](docs/testing.md) covers protocol clients, crash recovery, Grafana and cluster behavior.
