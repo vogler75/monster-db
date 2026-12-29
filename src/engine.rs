@@ -358,8 +358,11 @@ impl Image {
         self.databases
             .iter()
             .flat_map(|d| &d.tables)
-            .flat_map(|t| t.parts.values())
-            .flatten()
+            .flat_map(|t| {
+                let cold = t.cold.values().flat_map(|d| &d.slices);
+                let cold = cold.flat_map(|s| s.files.iter().map(|f| &f.segment));
+                t.parts.values().flatten().chain(cold)
+            })
             .chain(
                 self.databases
                     .iter()
@@ -373,13 +376,15 @@ impl Image {
             .chain(self.dual.iter().flat_map(|d| d.files()))
     }
     pub fn load(&self, dir: &Path) -> Result<State> {
-        self.load_with(dir, &|part| part.verify(dir))
+        self.load_with(dir, usize::MAX, &|part| part.verify(dir))
     }
     /// The caller verifies each table segment, so that it can show progress or
-    /// reuse an earlier checksum of the same file.
+    /// reuse an earlier checksum of the same file. If the key index would exceed
+    /// the limit, the oldest rows move to time slices while loading.
     pub(crate) fn load_with(
         &self,
         dir: &Path,
+        limit: usize,
         verify: &(dyn Fn(&Segment) -> Result<std::path::PathBuf> + Sync),
     ) -> Result<State> {
         use rayon::prelude::*;
@@ -402,6 +407,16 @@ impl Image {
             .num_threads(threads)
             .build()
             .map_err(Error::internal)?;
+        let limit = crate::slices::Limit(limit);
+        let rows = self
+            .databases
+            .iter()
+            .flat_map(|d| &d.tables)
+            .filter(|t| t.schema.series)
+            .flat_map(|t| t.parts.values().flatten())
+            .map(|s| s.rows)
+            .sum();
+        let large = crate::table::estimate(rows) > limit.high();
         for db in &self.databases {
             let mut d = Database::new(&db.name, self.index);
             d.views = db.views.clone();
@@ -413,14 +428,65 @@ impl Image {
                 db.tables
                     .par_iter()
                     .map(|t| {
-                        let table = Table::load(t, self.index, verify)?;
+                        let table = if large && t.schema.series {
+                            Table::shell(t)?
+                        } else {
+                            Table::load(t, self.index, verify)?
+                        };
                         Ok((t.schema.name.clone(), table))
                     })
                     .collect::<Result<_>>()
             })?;
             state.databases.insert(db.name.clone(), d);
         }
+        if large {
+            self.load_series(&mut state, dir, limit, verify)?;
+        }
         Ok(state)
+    }
+    /// Load the newest days first and keep as many rows indexed as fit. At most
+    /// one day exceeds the limit for a moment.
+    fn load_series(
+        &self,
+        state: &mut State,
+        dir: &Path,
+        limit: crate::slices::Limit,
+        verify: &(dyn Fn(&Segment) -> Result<std::path::PathBuf> + Sync),
+    ) -> Result<()> {
+        let mut days = vec![];
+        for db in &self.databases {
+            for t in db.tables.iter().filter(|t| t.schema.series) {
+                days.extend(t.parts.keys().map(|&day| (day, &db.name, t)));
+            }
+        }
+        days.sort_by_key(|d| std::cmp::Reverse(d.0));
+        let mut used = 0;
+        for (day, db, image) in days {
+            let table = state
+                .databases
+                .get_mut(db)
+                .and_then(|d| d.tables.get_mut(&image.schema.name))
+                .ok_or_else(|| Error::internal("missing table"))?;
+            let part = table.load_part(image, day, self.index, verify)?;
+            used += part.index_size();
+            table.add_part(day, part);
+            if used > limit.low() {
+                let before = table.index_size();
+                let need = used - limit.low();
+                table.shed(dir, day, self.index, need, limit.slice())?;
+                used -= before - table.index_size();
+            }
+        }
+        for db in &self.databases {
+            for image in db.tables.iter().filter(|t| t.schema.series) {
+                let tables = state.databases.get_mut(&db.name).map(|d| &mut d.tables);
+                let table = tables.and_then(|t| t.get_mut(&image.schema.name));
+                table
+                    .ok_or_else(|| Error::internal("missing table"))?
+                    .load_runs(image, self.index, verify)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -792,11 +858,12 @@ impl State {
                     if t.schema.id != *id || t.schema.revision != *revision {
                         return Err(Error::conflict());
                     }
+                    let prior = t.prior(rows.iter().map(|m| &m.key))?;
                     for m in rows {
                         if t.sealed(&m.key) {
                             return Err(Error::unsupported("overlapping write to sealed history"));
                         }
-                        if t.version(&m.key) > cmd.base {
+                        if t.version_with(&prior, &m.key) > cmd.base {
                             return Err(Error::conflict());
                         }
                         if let Some(row) = &m.row {
@@ -814,7 +881,7 @@ impl State {
                                 v.check_tags(row)?
                             }
                         }
-                        t.put(&m.key, m.row.clone(), self.index);
+                        t.put_with(&prior, &m.key, m.row.clone(), self.index, None);
                         #[cfg(feature = "test-controls")]
                         if table == crate::graph::REGISTRY {
                             crate::faults::crash(crate::faults::GRAPH_ROW);

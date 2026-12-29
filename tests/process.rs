@@ -786,3 +786,126 @@ fn with_some(line: &str) -> String {
         })
         .collect()
 }
+
+/// Time series beyond the memory limit survive killed processes, a start with a
+/// lower limit and a backup.
+#[tokio::test]
+async fn sliced_history_survives_crashes_and_backup() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let addresses = configure(d.path())?;
+    let path = d.path().join("node.yaml");
+    let original = std::fs::read_to_string(&path)?;
+    let mut server = spawn(d.path(), true)?;
+    let port = addresses[3].port();
+    let mut c = wait(&mut server, port).await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let write = format!("http://{}/write?db=lab&precision=s", addresses[1]);
+    let send = async |body: String| -> Result<()> {
+        // A full index answers with 503. Nothing was written then.
+        for _ in 0..30 {
+            let r = http.post(&write).body(body.clone()).send().await?;
+            if r.status().as_u16() != 503 {
+                r.error_for_status()?;
+                return Ok(());
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        anyhow::bail!("index stays full")
+    };
+    let index = async || -> Result<u64> {
+        let query = json!({"query": "{ cluster { nodes { latest { indexBytes } } } }"});
+        let url = format!("http://{}/graphql", addresses[2]);
+        let r = http.post(url).json(&query).send().await?;
+        let v: serde_json::Value = r.json().await?;
+        let bytes = v["data"]["cluster"]["nodes"][0]["latest"]["indexBytes"].as_str();
+        Ok(bytes.unwrap_or("18446744073709551615").parse()?)
+    };
+    let batch = |round: usize| -> String {
+        (0..500)
+            .map(|i| format!("m,k=k{} v={}i {}\n", i % 9, 1, round * 500 + i))
+            .collect()
+    };
+    let check = async |c: &Client, rounds: usize| -> Result<()> {
+        let sql = "SELECT count(*), sum(v)::bigint, count(DISTINCT time) FROM m WHERE k <> 'late'";
+        let r = c.query_one(sql, &[]).await?;
+        let n = (rounds * 500) as i64;
+        ensure!(
+            r.try_get::<_, i64>(0)? == n,
+            "{} of {n}",
+            r.try_get::<_, i64>(0)?
+        );
+        ensure!(r.try_get::<_, i64>(1)? == n);
+        ensure!(r.try_get::<_, i64>(2)? == n);
+        Ok(())
+    };
+    let mut rounds = 0;
+    while rounds < 16 {
+        send(batch(rounds)).await?;
+        rounds += 1;
+    }
+    // The next start must move existing rows out of the index.
+    drop(c);
+    drop(server);
+    let limit = "  data_dir: data\n  index_memory_bytes: 1048576\n  checkpoint_seconds: 1\n";
+    std::fs::write(&path, original.replace("  data_dir: data\n", limit))?;
+    server = spawn(d.path(), false)?;
+    c = wait(&mut server, port).await?;
+    check(&c, rounds).await?;
+    for crash in 0..5 {
+        for _ in 0..8 {
+            send(batch(rounds)).await?;
+            rounds += 1;
+        }
+        // A stored point again and a new late one.
+        let time = 3 + crash * 900;
+        send(format!(
+            "m,k=k{} v=1i {time}\nm,k=late v=5i {crash}",
+            time % 500 % 9
+        ))
+        .await?;
+        sleep(Duration::from_millis(crash as u64 * 150)).await;
+        drop(c);
+        drop(server);
+        server = spawn(d.path(), false)?;
+        c = wait(&mut server, port).await?;
+        check(&c, rounds).await?;
+    }
+    timeout(Duration::from_secs(20), async {
+        while index().await? > 1 << 20 {
+            sleep(Duration::from_millis(200)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    check(&c, rounds).await?;
+
+    let url = format!("http://{}/cluster/backup", addresses[2]);
+    let pack = http
+        .post(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let file = d.path().join("backup.mdbpack");
+    std::fs::write(&file, pack)?;
+    let other = tempfile::tempdir()?;
+    let addresses = configure(other.path())?;
+    let yaml = other.path().join("node.yaml");
+    let config = std::fs::read_to_string(&yaml)?;
+    std::fs::write(yaml, config.replace("standalone-process", "restored"))?;
+    let status = Command::new(env!("CARGO_BIN_EXE_monsterdb"))
+        .current_dir(other.path())
+        .args(["restore", "--config", "node.yaml", "--backup"])
+        .arg(&file)
+        .status()?;
+    ensure!(status.success());
+    let mut restored = spawn(other.path(), false)?;
+    let c = wait(&mut restored, addresses[3].port()).await?;
+    check(&c, rounds).await?;
+    let late = c
+        .query_one("SELECT count(*) FROM m WHERE k='late'", &[])
+        .await?;
+    ensure!(late.try_get::<_, i64>(0)? == 5);
+    Ok(())
+}

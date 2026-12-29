@@ -297,7 +297,7 @@ impl Table {
             }
             return Err(Error::invalid("overlapping history"));
         }
-        if self.occupied(m.start, m.end) {
+        if self.occupied(m.start, m.end)? {
             return Err(Error::invalid("range contains live data"));
         }
         Ok(true)

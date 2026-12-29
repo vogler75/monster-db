@@ -220,8 +220,8 @@ async fn count_includes_bulk_and_live_points_after_restore() {
         V::Float(5.),
     ];
     let key = table.schema.key(&row).unwrap();
-    table.put(&key, Some(Arc::new(row.clone())), 202);
-    table.put(&key, Some(Arc::new(row)), 203);
+    table.put(&key, Some(Arc::new(row.clone())), 202).unwrap();
+    table.put(&key, Some(Arc::new(row)), 203).unwrap();
     state.index = 203;
     let restored = state
         .checkpoint(dir.path(), true)
@@ -393,7 +393,7 @@ async fn tag_filters_skip_files_without_the_tag() {
         .chain([V::Text("1".into()), V::Float(5.)])
         .collect::<Vec<_>>();
     let key = table.schema.key(&row).unwrap();
-    table.put(&key, Some(Arc::new(row)), 1000);
+    table.put(&key, Some(Arc::new(row)), 1000).unwrap();
 
     let expected = ask(&state)
         .await
@@ -595,7 +595,7 @@ async fn joined_measurement_reads_sealed_files() {
         .unwrap();
     let row = vec![V::Text("B".into()), V::Text("north".into())];
     let key = sensors.schema.key(&row).unwrap();
-    sensors.put(&key, Some(Arc::new(row)), 1000);
+    sensors.put(&key, Some(Arc::new(row)), 1000).unwrap();
     let db = state.database("lab").unwrap();
     // The scan reads only the listed tags. A computed tag hides them from it.
     for list in ["'A','B'", "'B','missing'", "'A','B','C','D','E'"] {

@@ -125,6 +125,12 @@ pub struct Storage {
     /// in the background. Queries could return damaged data until then.
     #[serde(default)]
     startup_verification: StartupVerification,
+    /// Memory in bytes for the key index of time series on this node, 1 GiB by default. Before
+    /// the index reaches it, the oldest rows move to files that are searched without the index.
+    /// Allow about 250 bytes for each recent point. Members of a cluster can use different values.
+    #[serde(default = "index_memory")]
+    #[schemars(range(min = 1048576, max = 1099511627776u64))]
+    index_memory_bytes: u64,
 }
 
 fn min_password_length() -> usize {
@@ -247,6 +253,7 @@ impl NodeFile {
                 snapshot_bytes_per_second: snapshot_rate(),
                 scrub_seconds: scrub_seconds(),
                 startup_verification: StartupVerification::default(),
+                index_memory_bytes: index_memory(),
             },
             security: Security::default(),
             graphql: Graphql::default(),
@@ -344,6 +351,7 @@ impl From<NodeFile> for Config {
             snapshot_bytes_per_second,
             scrub_seconds,
             startup_verification,
+            index_memory_bytes,
         } = storage;
         let Security {
             anonymous_read_access,
@@ -393,6 +401,7 @@ impl From<NodeFile> for Config {
             snapshot_bytes_per_second,
             scrub_seconds,
             startup_verification,
+            index_memory_bytes,
             anonymous_read_access,
             anonymous_write_access,
             password_access,

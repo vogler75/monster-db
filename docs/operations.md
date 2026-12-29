@@ -257,6 +257,7 @@ Set the optional path `export_dir` in the same section to choose where [time-ran
 | `snapshot_bytes_per_second` | 33,554,432 | Shared outgoing file transfer budget per node, from 256 KiB/s to 1 GiB/s |
 | `scrub_seconds` | 86,400 | Target time for a sweep of published files, from 1 second to 7 days, averaging at most 32 MiB/s of file reads |
 | `startup_verification` | `full` | Checks of the Parquet files [before the node becomes ready](#startup-verification), `full` or `quick` |
+| `index_memory_bytes` | 1,073,741,824 | [Memory for the key index](#memory-for-time-series) of time series, from 1 MiB to 1 TiB |
 
 The configuration editor uses optimistic revisions. Reload after a conflict. The four live settings are validated and replicated before activation.
 
@@ -276,7 +277,7 @@ The configuration editor uses optimistic revisions. Reload after a conflict. The
 | `full` | Size and SHA-256 of every file | Regular sweep within `scrub_seconds` |
 | `quick` | Every file exists and has the expected size | A first sweep starts immediately and verifies all checksums at up to 32 MiB/s, then the regular sweep |
 
-Both values build the key index from the files before the node is ready, so `quick` saves only the time for the checksums. The small files with retry records and undelivered active-active changes are always verified in full.
+Both values build the key index of recent rows from the files before the node is ready, so `quick` saves only the time for the checksums. The small files with retry records and undelivered active-active changes are always verified in full.
 
 **Queries can return wrong data with `quick`** if a file was damaged without changing its size, until the first sweep reaches that file. The sweep then stops the node, as it does at any other time. At 32 MiB/s it takes about 11 minutes for 21 GB. A restart begins again, so let the first sweep finish. Keep `full` if a wrong result is worse than a longer start, in particular on a standalone node without a replica.
 
@@ -305,6 +306,22 @@ A checkpoint writes at least one Parquet file for every changed table and UTC da
 Checkpoints need pending writes. An idle node merges finished days after the next write. Raise both `checkpoint_seconds` and `checkpoint_interval` to write fewer files and rewrite the current day less often. Acknowledged writes remain in the synchronized Raft log until then. A restart replays more entries.
 
 **In a cluster** each node merges its own files at its own time. Merging keeps every key, version and deletion marker and adds nothing to the Raft log. File names, counts and sizes can differ between nodes while the logical contents are equal. A node that has fallen too far behind installs the files of the leader.
+
+### Memory for time series
+
+Each node keeps an index of recent time-series points in memory. `storage.index_memory_bytes` limits its size for all databases together. Before the index reaches the limit, the node moves the oldest points into **time slices**, which are Parquet files that queries search without the index. All points stay available, and late points, corrections and deletes still work for any time.
+
+- **Choose the limit** with about 250 bytes per point, plus the length of long tags. The default of 1 GiB holds about four million points, which is seven minutes at 10,000 points per second. The process needs more memory than this for queries, checkpoints and pending writes.
+- **A higher limit** keeps more recent data in the index. Queries for one series in a slice read a few pages, similar to indexed rows in a file. Late points in a slice cost a lookup in its files, so they are slower.
+- **Slices are combined in the background**, in the end to one slice for a finished UTC day. Expect each point to be written several times in total.
+- **When writes are faster than the disk**, the node first delays them. If the index exceeds its limit by a quarter, writes fail with `53300` or HTTP 503 and can be repeated.
+- **Only time series count.** Ordinary tables and the series history of bulk imports are not part of this limit.
+
+The `indexBytes` and `indexLimitBytes` metrics show the current size and the limit. The dashboard shows the size as **Time series index**. The limit applies to one node and is not replicated. Nodes of a cluster can use different values and still hold the same data.
+
+Lowering the limit takes effect at the next start, which then moves the oldest rows before the node is ready. The first start after an upgrade does the same if the existing points exceed the limit. It handles one day at a time and needs memory for the largest one.
+
+**There is no way back to an older version once a node has slices.** It refuses the data directory and backups with slices instead of returning incomplete results. Export a backup before the upgrade.
 
 ## One version on all nodes
 

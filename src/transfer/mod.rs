@@ -453,6 +453,7 @@ fn change(
     let mut seen = BTreeSet::new();
     let mut points = Points::new();
     let mut kept = vec![];
+    let mut keyed = Vec::with_capacity(rows.len());
     for values in rows {
         let mut row = vec![Value::Null; s.columns.len()];
         for (i, v) in &values {
@@ -460,8 +461,16 @@ fn change(
                 row[*i] = v.clone();
             }
         }
-        let key = s.key(&row)?;
-        if existing != Existing::Replace && (table.exists(&key) || !seen.insert(key.clone())) {
+        keyed.push((s.key(&row)?, row, values));
+    }
+    let prior = match existing {
+        Existing::Replace => table.prior([])?,
+        _ => table.prior(keyed.iter().map(|(key, ..)| key))?,
+    };
+    for (key, row, values) in keyed {
+        if existing != Existing::Replace
+            && (table.exists_with(&prior, &key) || !seen.insert(key.clone()))
+        {
             if existing == Existing::Skip {
                 continue;
             }

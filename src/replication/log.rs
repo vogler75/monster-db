@@ -83,6 +83,8 @@ pub struct Disk {
     pub cluster: String,
     pub id: u64,
     pub active: Option<crate::active::Policy>,
+    /// Memory in bytes for the key index of time series.
+    pub index_limit: usize,
     pub durable: AtomicU64,
     pub fault: Arc<std::sync::OnceLock<String>>,
     pub gate: Gate,
@@ -244,6 +246,7 @@ impl Disk {
             cluster: cfg.cluster_id.clone(),
             active: crate::active::Policy::new(cfg),
             id: cfg.node_id,
+            index_limit: usize::try_from(cfg.index_memory_bytes).unwrap_or(usize::MAX),
             dir: dir.clone(),
             db,
             durable: AtomicU64::new(last),

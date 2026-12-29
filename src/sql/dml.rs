@@ -137,7 +137,7 @@ async fn returning(
     let mut db = db.clone();
     let mut t = Table::new(s.clone());
     for r in rows {
-        t.put(&r.key, r.row.clone(), 1)
+        t.put(&r.key, r.row.clone(), 1)?
     }
     db.tables.insert(s.name.clone(), t);
     query::execute(
@@ -247,7 +247,7 @@ async fn insert(
                 row[i] = v
             }
             let key = s.key(&row)?;
-            if table.exists(&key) {
+            if table.exists(&key)? {
                 return Err(duplicate());
             }
             unique(&mut points, key, row)?;
@@ -341,8 +341,9 @@ async fn modify(db: &Database, stmt: Statement, tx: bool) -> Result<(Output, Cha
         }
     }
     let mut changes = vec![];
+    let prior = table.prior(inserted.keys().filter(|k| !removed.contains(k)))?;
     for (key, row) in inserted {
-        if !removed.remove(&key) && table.exists(&key) {
+        if !removed.remove(&key) && table.exists_with(&prior, &key) {
             return Err(duplicate());
         }
         let m = Mutation {

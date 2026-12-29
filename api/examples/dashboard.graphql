@@ -33,7 +33,7 @@ query Dashboard {
 
 query NodeHistory($id: ID!, $from: Instant!, $to: Instant!, $step: Int! = 60) {
   metrics(nodeId: $id, from: $from, to: $to, stepSeconds: $step) {
-    time memoryBytes cpuCores pointsPerSecond queryP95Ms activeQueries
+    time memoryBytes indexBytes cpuCores pointsPerSecond queryP95Ms activeQueries
   }
 }
 

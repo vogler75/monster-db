@@ -57,9 +57,10 @@ impl Transaction {
             .get_mut(db)
             .and_then(|d| d.tables.get_mut(&table))
             .ok_or_else(Error::conflict)?;
+        let prior = t.prior(rows.iter().map(|r| &r.key))?;
         for r in rows {
             self.bytes += r.bytes();
-            t.put(&r.key, r.row.clone(), state.index + 1);
+            t.put_with(&prior, &r.key, r.row.clone(), state.index + 1, None);
             if let Some(old) = staged.insert(r.key.clone(), r) {
                 self.bytes -= old.bytes()
             }

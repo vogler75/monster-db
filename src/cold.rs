@@ -1,0 +1,909 @@
+//! Time slices of live series whose keys are no longer in memory.
+//!
+//! A slice holds the complete content of one time range of a table at one log
+//! index, as Parquet files ordered by key that do not overlap. The key index of
+//! the partition only keeps what was written to the range afterwards. Each file
+//! describes its series in its footer, so the segment hash also protects that
+//! summary and snapshots and backups carry it along. Which ranges are cold is a
+//! local choice of each node and never part of the replicated state.
+use crate::{
+    columnar::decode,
+    error::{Error, Result},
+    schema::{DAY, Schema, signed, unsigned_time},
+    storage::{Block, DiskRow, Options, ParquetSource, SYSTEM, Segment, SegmentWriter},
+    table::Filter,
+    value::{Row, Value},
+};
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD as BASE};
+use datafusion::arrow::array::{
+    Array, BinaryArray, BooleanArray, RecordBatch, TimestampNanosecondArray, UInt64Array,
+};
+use parking_lot::Mutex;
+use parquet::{
+    arrow::{
+        ProjectionMask,
+        arrow_reader::{
+            ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader, RowSelection,
+        },
+    },
+    file::metadata::{KeyValue, PageIndexPolicy},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+};
+
+const SUMMARY: &str = "monsterdb.slice";
+const MINUTE: i64 = 60_000_000_000;
+/// The summary has the time of every row at a multiple of this position.
+const STEP: usize = if cfg!(test) { 8 } else { 1024 };
+/// A lookup decodes at least one page of each column.
+const PAGE_ROWS: usize = 2048;
+const GROUP_ROWS: usize = 128 * 1024;
+/// Large documents reach this size first. A transfer repeats at most one file.
+const FILE_BYTES: usize = 256 << 20;
+/// Rows in one file of a slice. More would cost more memory for its footer.
+const FILE_ROWS: usize = if cfg!(test) { 64 } else { 1 << 21 };
+
+#[cfg(test)]
+mod tests;
+
+/// One file of a slice in the manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    pub segment: Segment,
+    /// The first key, so that a lookup opens only the file it needs.
+    first: Vec<u8>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Meta {
+    /// Inclusive nanosecond bounds within one UTC day.
+    pub start: i64,
+    pub end: i64,
+    /// The slice contains every change of its range up to this log index.
+    pub height: u64,
+    /// Rows including tombstones, and those that are not deleted.
+    pub rows: u64,
+    pub live: u64,
+    pub files: Vec<File>,
+}
+/// The cold part of one day in the manifest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Day {
+    /// Rows of the whole day that are not deleted, including indexed ones.
+    pub live: u64,
+    pub slices: Vec<Meta>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Summary {
+    series: Vec<Series>,
+    /// Minute, rows and live rows of the whole slice. Only in its last file.
+    minutes: Vec<(i64, u32, u32)>,
+    /// Log index of the slice. It also keeps the hashes of two attempts apart.
+    height: u64,
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct Series {
+    /// The key without its time.
+    prefix: Vec<u8>,
+    rows: u32,
+    deleted: u32,
+    /// Times of the rows 0, STEP, 2 * STEP and so on, then of the last row.
+    times: Vec<i64>,
+}
+impl Series {
+    /// Positions that include all rows within the bounds, and up to one step
+    /// more at either end.
+    fn span(&self, start: i64, end: i64) -> Range<usize> {
+        let rows = self.rows as usize;
+        let Some((last, marks)) = self.times.split_last() else {
+            return 0..0;
+        };
+        if *last < start || self.times[0] > end {
+            return 0..0;
+        }
+        let p = marks.partition_point(|t| *t < start);
+        let low = if marks.get(p) == Some(&start) {
+            p
+        } else {
+            p.saturating_sub(1)
+        };
+        let high = marks.partition_point(|t| *t <= end);
+        low * STEP..(high * STEP).min(rows)
+    }
+}
+
+/// Decoded footer of one file.
+pub(crate) struct Footer {
+    pub arrow: ArrowReaderMetadata,
+    summary: Summary,
+    /// Position of the first row of each series in the file.
+    offsets: Vec<usize>,
+}
+struct Cached {
+    footer: Arc<Footer>,
+    bytes: usize,
+    used: u64,
+}
+struct Cache {
+    files: HashMap<String, Cached>,
+    bytes: usize,
+    clock: u64,
+    capacity: usize,
+}
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
+    Mutex::new(Cache {
+        files: HashMap::new(),
+        bytes: 0,
+        clock: 0,
+        capacity: 64 << 20,
+    })
+});
+/// Bound the memory for footers and summaries of cold files of this process.
+pub(crate) fn set_cache(bytes: usize) {
+    CACHE.lock().capacity = bytes;
+}
+#[cfg(test)]
+pub(crate) fn clear_cache() {
+    let mut c = CACHE.lock();
+    c.files.clear();
+    c.bytes = 0;
+}
+pub(crate) fn footer(block: &Block, file: &ParquetSource) -> Result<Arc<Footer>> {
+    {
+        let mut c = CACHE.lock();
+        c.clock += 1;
+        let now = c.clock;
+        if let Some(hit) = c.files.get_mut(&block.meta.hash) {
+            hit.used = now;
+            return Ok(hit.footer.clone());
+        }
+    }
+    let options = || ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+    let raw = ArrowReaderMetadata::load(file, options()).map_err(Error::internal)?;
+    let mut entries = raw
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .cloned()
+        .unwrap_or_default();
+    let at = entries
+        .iter()
+        .position(|e| e.key == SUMMARY)
+        .ok_or_else(|| Error::internal("time slice without a summary"))?;
+    let text = entries.swap_remove(at).value.unwrap_or_default();
+    let data = BASE.decode(&text).map_err(Error::internal)?;
+    let summary: Summary = rmp_serde::from_slice(&data).map_err(Error::internal)?;
+    let mut offsets = Vec::with_capacity(summary.series.len());
+    let mut rows = 0;
+    let mut bytes = 0;
+    for s in &summary.series {
+        if s.times.len() != (s.rows as usize).div_ceil(STEP) + 1
+            || !s.times.is_sorted()
+            || s.deleted > s.rows
+        {
+            return Err(Error::internal("invalid time slice summary"));
+        }
+        offsets.push(rows);
+        rows += s.rows as usize;
+        bytes += s.prefix.len() + s.times.len() * 8 + 80;
+    }
+    if rows != block.meta.rows || !summary.series.is_sorted_by(|a, b| a.prefix < b.prefix) {
+        return Err(Error::internal("time slice summary does not match"));
+    }
+    // Keep the decoded form only. The text can be as large as everything else.
+    let slim = Arc::unwrap_or_clone(raw.metadata().clone())
+        .into_builder()
+        .set_key_value_metadata(Some(entries))
+        .build();
+    bytes += slim.memory_size() + summary.minutes.len() * 16;
+    let arrow = ArrowReaderMetadata::try_new(Arc::new(slim), options()).map_err(Error::internal)?;
+    let footer = Arc::new(Footer {
+        arrow,
+        summary,
+        offsets,
+    });
+    let mut c = CACHE.lock();
+    if bytes <= c.capacity && !c.files.contains_key(&block.meta.hash) {
+        while c.bytes + bytes > c.capacity {
+            let oldest = c.files.iter().min_by_key(|(_, f)| f.used);
+            let Some(key) = oldest.map(|(k, _)| k.clone()) else {
+                break;
+            };
+            c.bytes -= c.files.remove(&key).map_or(0, |f| f.bytes);
+        }
+        c.bytes += bytes;
+        let used = c.clock;
+        c.files.insert(
+            block.meta.hash.clone(),
+            Cached {
+                footer: footer.clone(),
+                bytes,
+                used,
+            },
+        );
+    }
+    Ok(footer)
+}
+
+/// One stored row, or a tombstone with an empty row.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    pub key: Vec<u8>,
+    pub version: u64,
+    pub deleted: bool,
+    pub row: Row,
+}
+/// Where a key is stored, by file and position.
+pub(crate) struct Found {
+    pub block: Arc<Block>,
+    pub offset: usize,
+    pub version: u64,
+    pub deleted: bool,
+}
+
+/// Selected rows of one file with their system columns.
+struct Reader<'a> {
+    footer: Arc<Footer>,
+    schema: &'a Schema,
+    cols: &'a [usize],
+    project: Vec<usize>,
+    /// Ascending positions and their series, without overlaps.
+    spans: Vec<(Range<usize>, usize)>,
+    inner: ParquetRecordBatchReader,
+    span: usize,
+    used: usize,
+}
+#[derive(Default)]
+struct Batch {
+    series: Vec<usize>,
+    offsets: Vec<usize>,
+    times: Vec<i64>,
+    versions: Vec<u64>,
+    deleted: Vec<bool>,
+    rows: Vec<Row>,
+}
+impl<'a> Reader<'a> {
+    fn open(
+        block: &Block,
+        schema: &'a Schema,
+        footer: Arc<Footer>,
+        spans: Vec<(Range<usize>, usize)>,
+        cols: &'a [usize],
+        batch: usize,
+    ) -> Result<Self> {
+        let time = schema
+            .time()
+            .ok_or_else(|| Error::internal("missing time"))?;
+        let mut project = cols
+            .iter()
+            .copied()
+            .chain([time])
+            .filter(|&i| i < block.meta.columns)
+            .collect::<Vec<_>>();
+        project.sort_unstable();
+        project.dedup();
+        let b = block.reader(schema)?;
+        let mask = ProjectionMask::roots(
+            b.parquet_schema(),
+            (0..SYSTEM).chain(project.iter().map(|i| i + SYSTEM)),
+        );
+        #[cfg(feature = "test-controls")]
+        if crate::scan_stats::recording(true) {
+            let offsets = spans
+                .iter()
+                .flat_map(|(r, _)| r.clone())
+                .collect::<Vec<_>>();
+            crate::scan_stats::project(
+                block,
+                &offsets,
+                project.iter().map(|&i| schema.columns[i].name.clone()),
+                b.metadata()
+                    .row_groups()
+                    .iter()
+                    .map(|g| g.num_rows() as usize),
+            );
+        }
+        let mut b = b.with_projection(mask).with_batch_size(batch.max(1));
+        let wanted = spans.iter().map(|(r, _)| r.len()).sum::<usize>();
+        if wanted < block.meta.rows {
+            b = b.with_row_selection(RowSelection::from_consecutive_ranges(
+                spans.iter().map(|(r, _)| r.clone()),
+                block.meta.rows,
+            ));
+        }
+        Ok(Self {
+            footer,
+            schema,
+            cols,
+            project,
+            spans,
+            inner: b.build().map_err(Error::internal)?,
+            span: 0,
+            used: 0,
+        })
+    }
+    /// The next rows that pass, given their series, time and deletion. A batch
+    /// can be empty before the end.
+    fn next(&mut self, mut keep: impl FnMut(usize, i64, bool) -> bool) -> Result<Option<Batch>> {
+        let Some(batch) = self.inner.next() else {
+            if self.span != self.spans.len() {
+                return Err(Error::internal("incomplete time slice"));
+            }
+            return Ok(None);
+        };
+        let batch: RecordBatch = batch.map_err(Error::internal)?;
+        let invalid = || Error::internal("invalid time slice columns");
+        let column = |i: usize| batch.column(i).as_any();
+        let keys = column(0).downcast_ref::<BinaryArray>();
+        let versions = column(1).downcast_ref::<UInt64Array>();
+        let deleted = column(2).downcast_ref::<BooleanArray>();
+        let (Some(keys), Some(versions), Some(deleted)) = (keys, versions, deleted) else {
+            return Err(invalid());
+        };
+        let time = self.schema.time().ok_or_else(invalid)?;
+        let at = self.project.binary_search(&time).map_err(|_| invalid())?;
+        let times = column(SYSTEM + at)
+            .downcast_ref::<TimestampNanosecondArray>()
+            .ok_or_else(invalid)?;
+        let mut out = Batch::default();
+        let mut picked = vec![];
+        for i in 0..batch.num_rows() {
+            let (span, series) = self.spans.get(self.span).ok_or_else(invalid)?;
+            let offset = span.start + self.used;
+            self.used += 1;
+            if self.used == span.len() {
+                self.span += 1;
+                self.used = 0;
+            }
+            let gone = deleted.value(i);
+            let ts = if gone {
+                unsigned_time(keys.value(i)).ok_or_else(invalid)?
+            } else if times.is_null(i) {
+                return Err(invalid());
+            } else {
+                times.value(i)
+            };
+            if keep(*series, ts, gone) {
+                picked.push(i);
+                out.series.push(*series);
+                out.offsets.push(offset);
+                out.times.push(ts);
+                out.versions.push(versions.value(i));
+                out.deleted.push(gone);
+            }
+        }
+        if picked.is_empty() || self.cols.is_empty() {
+            out.rows = vec![vec![]; picked.len()];
+            return Ok(Some(out));
+        }
+        let mut values = self
+            .cols
+            .iter()
+            .map(|c| {
+                let Ok(at) = self.project.binary_search(c) else {
+                    return Ok(None);
+                };
+                decode(self.schema.columns[*c].kind, batch.column(SYSTEM + at)).map(Some)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.rows = picked
+            .iter()
+            .zip(&out.deleted)
+            .map(|(&i, &gone)| {
+                if gone {
+                    return vec![];
+                }
+                values
+                    .iter_mut()
+                    .map(|v| {
+                        v.as_mut()
+                            .map_or(Value::Null, |v| std::mem::take(&mut v[i]))
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Some(out))
+    }
+}
+
+/// Times of a series that have changed since the slice was written.
+pub(crate) type Hidden<'a> = dyn Fn(&[u8]) -> Vec<i64> + 'a;
+/// First time, last time and number of consecutive rows of one series.
+pub(crate) type Step = (i64, i64, usize);
+
+#[derive(Debug)]
+pub(crate) struct Slice {
+    pub meta: Meta,
+    pub blocks: Vec<Arc<Block>>,
+}
+impl Slice {
+    pub fn load(
+        meta: &Meta,
+        day: i64,
+        height: u64,
+        verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
+    ) -> Result<Self> {
+        let rows: usize = meta.files.iter().map(|f| f.segment.rows).sum();
+        if meta.start > meta.end
+            || meta.start.div_euclid(DAY) != day
+            || meta.end.div_euclid(DAY) != day
+            || meta.height > height
+            || meta.rows != rows as u64
+            || meta.live > meta.rows
+            || meta.files.is_empty()
+            || !meta.files.is_sorted_by(|a, b| a.first < b.first)
+        {
+            return Err(Error::internal("invalid time slice in manifest"));
+        }
+        let blocks = meta
+            .files
+            .iter()
+            .map(|f| Block::cold_block(verify(&f.segment)?, f.segment.clone()))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            meta: meta.clone(),
+            blocks,
+        })
+    }
+    pub fn covers(&self, ts: i64) -> bool {
+        (self.meta.start..=self.meta.end).contains(&ts)
+    }
+    fn footer(&self, block: usize, schema: &Schema) -> Result<Arc<Footer>> {
+        let block = &self.blocks[block];
+        let file = block.checked_file(false)?;
+        #[cfg(feature = "test-controls")]
+        let file = crate::scan_stats::Source(file, schema.series);
+        #[cfg(not(feature = "test-controls"))]
+        let _ = schema;
+        footer(block, &file)
+    }
+    /// Files that can contain keys within the inclusive bounds.
+    fn files(&self, low: &[u8], high: &[u8]) -> Range<usize> {
+        let files = &self.meta.files;
+        let end = files.partition_point(|f| f.first.as_slice() <= high);
+        let start = files.partition_point(|f| f.first.as_slice() <= low);
+        start.saturating_sub(1).min(end)..end
+    }
+    /// Current rows that pass the filter, except those `hidden` returns as
+    /// changed since for a series, in ascending order. False if stopped.
+    pub fn visit(
+        &self,
+        schema: &Schema,
+        f: &Filter,
+        cols: &[usize],
+        batch: usize,
+        hidden: Option<&Hidden<'_>>,
+        emit: &mut dyn FnMut(Vec<Row>) -> Result<bool>,
+    ) -> Result<bool> {
+        if f.start > self.meta.end || f.end < self.meta.start {
+            return Ok(true);
+        }
+        let exact = f.series_range(schema);
+        let files = match &exact {
+            Some((low, high)) => self.files(low, high),
+            None => 0..self.blocks.len(),
+        };
+        let mut out = vec![];
+        for i in files {
+            let footer = self.footer(i, schema)?;
+            let spans = spans(&footer, f.start, f.end, |prefix| match &exact {
+                Some((low, _)) => prefix == &low[..low.len() - 8],
+                None => f.matches_series(prefix),
+            });
+            if spans.is_empty() {
+                continue;
+            }
+            let mut reader =
+                Reader::open(&self.blocks[i], schema, footer.clone(), spans, cols, batch)?;
+            let mut changed = (usize::MAX, vec![]);
+            while let Some(b) = reader.next(|series, ts, gone| {
+                if gone || ts < f.start || ts > f.end {
+                    return false;
+                }
+                let Some(hidden) = hidden else { return true };
+                if changed.0 != series {
+                    changed = (series, hidden(&footer.summary.series[series].prefix));
+                }
+                changed.1.binary_search(&ts).is_err()
+            })? {
+                #[cfg(feature = "test-controls")]
+                crate::scan_stats::tally(true, b.rows.len(), b.rows.len());
+                out.extend(b.rows);
+                if out.len() * 2 >= batch && !emit(std::mem::take(&mut out))? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(out.is_empty() || emit(out)?)
+    }
+    /// Look up sorted keys within this slice. Nearby keys share their pages.
+    pub fn find(&self, schema: &Schema, keys: &[&[u8]]) -> Result<Vec<Option<Found>>> {
+        let mut out = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
+        let mut at = 0;
+        while at < keys.len() {
+            let files = self.files(keys[at], keys[at]);
+            // Limit the rows that one pass decodes.
+            let limit = self
+                .meta
+                .files
+                .get(files.end)
+                .map_or(keys.len(), |next| {
+                    keys.partition_point(|k| *k < next.first.as_slice())
+                })
+                .min(at + 512);
+            if files.is_empty() {
+                at = limit.max(at + 1);
+                continue;
+            }
+            let file = files.end - 1;
+            let footer = self.footer(file, schema)?;
+            let mut wanted = HashMap::new();
+            let mut spans: Vec<(Range<usize>, usize)> = vec![];
+            for (i, key) in keys.iter().enumerate().take(limit).skip(at) {
+                let Some((prefix, ts)) = unsigned_time(key).map(|t| (&key[..key.len() - 8], t))
+                else {
+                    continue;
+                };
+                let all = &footer.summary.series;
+                let Ok(s) = all.binary_search_by(|s| s.prefix.as_slice().cmp(prefix)) else {
+                    continue;
+                };
+                let span = all[s].span(ts, ts);
+                if span.is_empty() {
+                    continue;
+                }
+                wanted.insert((s, ts), i);
+                let first = footer.offsets[s];
+                let span = first + span.start..first + span.end;
+                match spans.last_mut() {
+                    Some((last, _)) if last.end >= span.end => {}
+                    Some((last, same)) if *same == s && last.end > span.start => {
+                        last.end = span.end
+                    }
+                    _ => spans.push((span, s)),
+                }
+            }
+            if !spans.is_empty() {
+                let block = &self.blocks[file];
+                let mut reader = Reader::open(block, schema, footer, spans, &[], 8192)?;
+                while let Some(b) =
+                    reader.next(|series, ts, _| wanted.contains_key(&(series, ts)))?
+                {
+                    for i in 0..b.series.len() {
+                        out[wanted[&(b.series[i], b.times[i])]] = Some(Found {
+                            block: block.clone(),
+                            offset: b.offsets[i],
+                            version: b.versions[i],
+                            deleted: b.deleted[i],
+                        });
+                    }
+                }
+            }
+            at = limit.max(at + 1);
+        }
+        Ok(out)
+    }
+    /// Rows and live rows per minute.
+    pub fn minutes(&self, schema: &Schema) -> Result<Vec<(i64, u32, u32)>> {
+        let last = self.blocks.len() - 1;
+        Ok(self.footer(last, schema)?.summary.minutes.clone())
+    }
+    /// Whether any key lies within the bounds, including deleted ones.
+    pub fn occupied(&self, schema: &Schema, start: i64, end: i64) -> Result<bool> {
+        if start > self.meta.end || end < self.meta.start {
+            return Ok(false);
+        }
+        let mut edge = false;
+        for (minute, _, _) in self.minutes(schema)? {
+            let first = minute * MINUTE;
+            let last = first + (MINUTE - 1);
+            if first >= start && last <= end {
+                return Ok(true);
+            }
+            edge |= first <= end && last >= start;
+        }
+        for (i, block) in self.blocks.iter().enumerate().filter(|_| edge) {
+            let footer = self.footer(i, schema)?;
+            let spans = spans(&footer, start, end, |_| true);
+            if spans.is_empty() {
+                continue;
+            }
+            let mut reader = Reader::open(block, schema, footer, spans, &[], 8192)?;
+            while let Some(b) = reader.next(|_, ts, _| (start..=end).contains(&ts))? {
+                if !b.times.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// Groups of consecutive rows of matching series that lie completely within
+    /// the bounds, as first time, last time and rows. Also the number of
+    /// tombstones they may contain. `series` sees each matching prefix.
+    pub fn steps(
+        &self,
+        schema: &Schema,
+        f: &Filter,
+        mut series: impl FnMut(&[u8]),
+    ) -> Result<(Vec<Step>, usize)> {
+        let mut out = vec![];
+        let mut deleted = 0;
+        if f.start > self.meta.end || f.end < self.meta.start {
+            return Ok((out, 0));
+        }
+        let mut previous = vec![];
+        let files = match f.series_range(schema) {
+            Some((low, high)) => self.files(&low, &high),
+            None => 0..self.blocks.len(),
+        };
+        for i in files {
+            let footer = self.footer(i, schema)?;
+            for s in &footer.summary.series {
+                if !f.matches_series(&s.prefix) {
+                    continue;
+                }
+                // A series can continue in the next file.
+                if previous != s.prefix {
+                    series(&s.prefix);
+                    previous.clone_from(&s.prefix);
+                }
+                deleted += s.deleted as usize;
+                let groups = s.times.len() - 1;
+                for g in 0..groups {
+                    let first = s.times[g];
+                    let last = s.times[g + 1] - i64::from(g + 1 < groups);
+                    if first >= f.start && last <= f.end {
+                        out.push((first, last, (s.rows as usize - g * STEP).min(STEP)));
+                    }
+                }
+            }
+        }
+        Ok((out, deleted))
+    }
+}
+fn spans(
+    footer: &Footer,
+    start: i64,
+    end: i64,
+    matches: impl Fn(&[u8]) -> bool,
+) -> Vec<(Range<usize>, usize)> {
+    let series = footer.summary.series.iter().zip(&footer.offsets);
+    series
+        .enumerate()
+        .filter_map(|(i, (s, &first))| {
+            let span = s.span(start, end);
+            (!span.is_empty() && matches(&s.prefix))
+                .then(|| (first + span.start..first + span.end, i))
+        })
+        .collect()
+}
+
+/// All rows of a time range of one slice in key order, including tombstones.
+pub(crate) struct Cursor<'a> {
+    slice: &'a Slice,
+    schema: &'a Schema,
+    cols: &'a [usize],
+    batch: usize,
+    start: i64,
+    end: i64,
+    file: usize,
+    reader: Option<Reader<'a>>,
+    queue: VecDeque<Stored>,
+}
+impl<'a> Cursor<'a> {
+    pub fn new(
+        slice: &'a Slice,
+        schema: &'a Schema,
+        cols: &'a [usize],
+        batch: usize,
+        (start, end): (i64, i64),
+    ) -> Result<Self> {
+        let mut c = Self {
+            slice,
+            schema,
+            cols,
+            batch,
+            start,
+            end,
+            file: 0,
+            reader: None,
+            queue: VecDeque::new(),
+        };
+        c.fill()?;
+        Ok(c)
+    }
+    pub fn head(&self) -> Option<&Stored> {
+        self.queue.front()
+    }
+    pub fn pop(&mut self) -> Result<Option<Stored>> {
+        let row = self.queue.pop_front();
+        self.fill()?;
+        Ok(row)
+    }
+    fn fill(&mut self) -> Result<()> {
+        while self.queue.is_empty() {
+            let Some(reader) = &mut self.reader else {
+                let Some(block) = self.slice.blocks.get(self.file) else {
+                    return Ok(());
+                };
+                let footer = self.slice.footer(self.file, self.schema)?;
+                let spans = spans(&footer, self.start, self.end, |_| true);
+                self.file += 1;
+                if !spans.is_empty() {
+                    self.reader = Some(Reader::open(
+                        block,
+                        self.schema,
+                        footer,
+                        spans,
+                        self.cols,
+                        self.batch,
+                    )?);
+                }
+                continue;
+            };
+            let (start, end) = (self.start, self.end);
+            let Some(b) = reader.next(|_, ts, _| (start..=end).contains(&ts))? else {
+                self.reader = None;
+                continue;
+            };
+            let series = &reader.footer.summary.series;
+            self.queue
+                .extend(b.rows.into_iter().enumerate().map(|(i, row)| {
+                    let prefix = &series[b.series[i]].prefix;
+                    let mut key = Vec::with_capacity(prefix.len() + 8);
+                    key.extend(prefix);
+                    key.extend(signed(b.times[i]));
+                    Stored {
+                        key,
+                        version: b.versions[i],
+                        deleted: b.deleted[i],
+                        row,
+                    }
+                }));
+        }
+        Ok(())
+    }
+}
+
+/// Writes one slice from rows in strictly ascending key order.
+pub(crate) struct Builder<'a> {
+    dir: &'a Path,
+    schema: &'a Schema,
+    meta: Meta,
+    blocks: Vec<Arc<Block>>,
+    writer: Option<SegmentWriter>,
+    first: Vec<u8>,
+    summary: Summary,
+    minutes: BTreeMap<i64, (u32, u32)>,
+    last: Vec<u8>,
+}
+impl<'a> Builder<'a> {
+    pub fn new(dir: &'a Path, schema: &'a Schema, range: (i64, i64), height: u64) -> Self {
+        Self {
+            dir,
+            schema,
+            meta: Meta {
+                start: range.0,
+                end: range.1,
+                height,
+                rows: 0,
+                live: 0,
+                files: vec![],
+            },
+            blocks: vec![],
+            writer: None,
+            first: vec![],
+            summary: Summary::default(),
+            minutes: BTreeMap::new(),
+            last: vec![],
+        }
+    }
+    pub fn append(&mut self, mut items: &[DiskRow<'_>]) -> Result<()> {
+        while !items.is_empty() {
+            // Only close a full file once more rows follow. The last file has
+            // to describe the whole slice.
+            let full = |w: &SegmentWriter| w.rows >= FILE_ROWS || w.size() >= FILE_BYTES;
+            if self.writer.as_ref().is_some_and(full) {
+                self.close(vec![])?;
+            }
+            let room = FILE_ROWS - self.writer.as_ref().map_or(0, |w| w.rows);
+            let (now, rest) = items.split_at(room.min(items.len()));
+            for item in now {
+                self.describe(item)?;
+            }
+            if self.writer.is_none() {
+                self.first = now[0].key.to_vec();
+                self.writer = Some(SegmentWriter::new(
+                    self.dir,
+                    self.schema,
+                    &Options {
+                        rows: GROUP_ROWS,
+                        page: Some(PAGE_ROWS),
+                        ..Options::default()
+                    },
+                )?);
+            }
+            let writer = self.writer.as_mut().expect("open slice file");
+            writer.append(self.schema, now)?;
+            items = rest;
+        }
+        Ok(())
+    }
+    fn describe(&mut self, item: &DiskRow<'_>) -> Result<()> {
+        let ts = unsigned_time(item.key)
+            .filter(|t| (self.meta.start..=self.meta.end).contains(t))
+            .ok_or_else(|| Error::internal("row outside of its time slice"))?;
+        if self.meta.rows > 0 && self.last.as_slice() >= item.key {
+            return Err(Error::internal("time slice rows are not in key order"));
+        }
+        let prefix = &item.key[..item.key.len() - 8];
+        if self
+            .summary
+            .series
+            .last()
+            .is_none_or(|s| s.prefix != prefix)
+        {
+            self.end_series();
+            self.summary.series.push(Series {
+                prefix: prefix.to_vec(),
+                rows: 0,
+                deleted: 0,
+                times: vec![],
+            });
+        }
+        let s = self.summary.series.last_mut().expect("current series");
+        if (s.rows as usize).is_multiple_of(STEP) {
+            s.times.push(ts);
+        }
+        s.rows += 1;
+        let gone = item.row.is_none();
+        s.deleted += u32::from(gone);
+        let minute = self.minutes.entry(ts.div_euclid(MINUTE)).or_default();
+        minute.0 += 1;
+        minute.1 += u32::from(!gone);
+        self.meta.rows += 1;
+        self.meta.live += u64::from(!gone);
+        self.last.clear();
+        self.last.extend(item.key);
+        Ok(())
+    }
+    fn end_series(&mut self) {
+        if let (Some(s), Some(ts)) = (self.summary.series.last_mut(), unsigned_time(&self.last)) {
+            s.times.push(ts);
+        }
+    }
+    fn close(&mut self, minutes: Vec<(i64, u32, u32)>) -> Result<()> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(());
+        };
+        self.end_series();
+        let mut summary = std::mem::take(&mut self.summary);
+        summary.minutes = minutes;
+        summary.height = self.meta.height;
+        let data = rmp_serde::to_vec(&summary).map_err(Error::internal)?;
+        let entry = KeyValue::new(SUMMARY.into(), BASE.encode(data));
+        let block = writer.finish(self.dir, self.schema, Some(entry))?;
+        self.meta.files.push(File {
+            segment: block.meta.clone(),
+            first: std::mem::take(&mut self.first),
+        });
+        self.blocks.push(block);
+        Ok(())
+    }
+    /// The finished slice, or none without any row.
+    pub fn finish(mut self) -> Result<Option<Slice>> {
+        let minutes = std::mem::take(&mut self.minutes);
+        self.close(minutes.into_iter().map(|(m, n)| (m, n.0, n.1)).collect())?;
+        Ok((!self.blocks.is_empty()).then_some(Slice {
+            meta: self.meta,
+            blocks: self.blocks,
+        }))
+    }
+}

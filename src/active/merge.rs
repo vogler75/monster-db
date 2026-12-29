@@ -5,7 +5,7 @@ use crate::{
     engine::{Change, MAX_COMMAND},
     error::{Error, Result},
     schema::{Key, Role, Schema},
-    table::Table,
+    table::{Prior, Table},
     value::{Row, Value},
 };
 use serde::{Deserialize, Serialize};
@@ -153,20 +153,26 @@ impl Journal {
     ) -> Result<()> {
         let s = t.schema.clone();
         let mut keys = Vec::new();
+        let mut all = Vec::with_capacity(points.len());
         for point in points {
             if point.row.len() != s.columns.len() || point.fields.is_empty() {
                 return Err(Error::invalid("incomplete active-active observation"));
             }
-            let key = s.key(&point.row)?;
+            all.push(s.key(&point.row)?);
+        }
+        let prior = t.prior(&all)?;
+        for key in all {
             if t.sealed(&key) {
                 return Err(Error::unsupported("overlapping write to sealed history"));
             }
-            if range.previous.as_ref().is_some_and(|k| k >= &key) || t.version(&key) == index {
+            if range.previous.as_ref().is_some_and(|k| k >= &key)
+                || t.version_with(&prior, &key) == index
+            {
                 return Err(Error::invalid("unsorted or duplicate observation"));
             }
             range.previous = Some(key.clone());
             range.days.insert(key.partition);
-            if t.exists(&key) {
+            if t.exists_with(&prior, &key) {
                 keys.push(key);
             }
         }
@@ -176,7 +182,15 @@ impl Journal {
             Ok(())
         })?;
         for point in points {
-            self.keep_newest(t, &s, point, &mut existing, incoming, index, range.database)?;
+            self.keep_newest(
+                (t, &prior),
+                &s,
+                point,
+                &mut existing,
+                incoming,
+                index,
+                range.database,
+            )?;
         }
         Ok(())
     }
@@ -184,7 +198,7 @@ impl Journal {
     #[allow(clippy::too_many_arguments)]
     fn keep_newest(
         &mut self,
-        t: &mut Table,
+        (t, prior): (&mut Table, &Prior),
         s: &Schema,
         point: &Point,
         existing: &mut BTreeMap<Key, Row>,
@@ -205,7 +219,9 @@ impl Journal {
         let winners = self.meta.sql.observe(
             s,
             (database.to_owned(), s.name.clone(), key.clone()),
-            previous.as_deref().map(|row| (t.version(&key), row)),
+            previous
+                .as_deref()
+                .map(|row| (t.version_with(prior, &key), row)),
             &point.fields,
             &point.row,
             incoming,
@@ -218,7 +234,7 @@ impl Journal {
             row[i] = point.row[i].clone();
         }
         s.complete(&mut row)?;
-        t.put_observation(&key, row.into(), index, &winners);
+        t.put_with(prior, &key, Some(row.into()), index, Some(&winners));
         Ok(())
     }
 }

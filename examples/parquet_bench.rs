@@ -236,6 +236,7 @@ fn main() -> Result<()> {
                     ("snappy", Compression::SNAPPY),
                 ] {
                     let options = Options {
+                        page: None,
                         rows: group,
                         compression,
                     };

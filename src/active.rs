@@ -260,9 +260,14 @@ impl Journal {
     }
     pub fn validate_catalog(&self, state: &State) -> Result<()> {
         self.sql.validate(&self.heads, state.index)?;
+        let mut keys = std::collections::BTreeMap::<_, Vec<_>>::new();
         for (database, table, key) in self.sql.mixed() {
+            keys.entry((database, table)).or_default().push(key);
+        }
+        for ((database, table), keys) in keys {
             let t = state.table(database, table)?;
-            if !t.schema.series || !t.exists(key) {
+            let prior = t.prior(keys.iter().copied())?;
+            if !t.schema.series || keys.iter().any(|k| !t.exists_with(&prior, k)) {
                 return Err(Error::invalid("orphaned active-active field history"));
             }
         }

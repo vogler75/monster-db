@@ -850,6 +850,14 @@
             "null"
           ]
         },
+        "index_memory_bytes": {
+          "description": "Memory in bytes for the key index of time series on this node, 1 GiB by default. Before the index reaches it, the oldest rows move to files that are searched without the index. Allow about 250 bytes for each recent point. Members of a cluster can use different values.",
+          "default": 1073741824,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 1099511627776.0,
+          "minimum": 1048576.0
+        },
         "retained_logs": {
           "description": "Log entries retained after a checkpoint.",
           "default": 512,

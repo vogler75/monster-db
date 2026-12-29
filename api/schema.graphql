@@ -350,6 +350,9 @@ type MetricSample {
   freeBytes: UInt64
   memoryBytes: UInt64
   activeQueries: Int
+  """Estimated memory of the key index of all time series, and its configured limit."""
+  indexBytes: UInt64
+  indexLimitBytes: UInt64
 }
 
 type PageInfo { hasNextPage: Boolean!, endCursor: String }

@@ -1,0 +1,355 @@
+//! Every logical result has to be the same whether rows are indexed or not.
+use super::*;
+use crate::{
+    engine::{Change, Command, Image, Mutation, State},
+    ingest,
+    schema::Key,
+    slices::{Finished, Limit},
+    table::Table,
+};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::AtomicBool;
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as usize % n
+    }
+}
+fn table(s: &State) -> &Table {
+    s.table("lab", "m").unwrap()
+}
+/// Prepare on the sliced state and apply the same command to both.
+fn write(states: [&mut State; 2], lines: &str) {
+    let cmd = ingest::prepare(states[1], "lab", lines, "s", 0).unwrap();
+    for s in states {
+        s.apply(&cmd, s.index + 1).unwrap();
+    }
+}
+/// Checkpoint a pinned state with the finished slices, while `active` has
+/// already applied more commands.
+fn publish(active: &mut State, dir: &Path, done: &[Finished], height: State) -> Image {
+    let mut pinned = height;
+    for f in done {
+        assert!(pinned.swap(f));
+    }
+    let (saved, image) = pinned.checkpoint(dir, false).unwrap();
+    if active.index == saved.index {
+        *active = saved;
+    } else {
+        active.adopt(&saved, 0);
+    }
+    image
+}
+fn run(jobs: Vec<crate::slices::Job>, dir: &Path) -> Vec<Finished> {
+    jobs.iter()
+        .map(|j| j.run(dir, 0, &AtomicBool::new(false)).unwrap())
+        .collect()
+}
+fn digest(s: &State) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for day in 0..3 {
+        let history = crate::active::SqlHistory::default();
+        table(s).hash_active(day, &mut hash, &history).unwrap();
+    }
+    hash.finalize().into()
+}
+fn scan(t: &Table, f: &Filter, cols: &[usize]) -> Vec<String> {
+    let mut rows = t
+        .scan(f, cols)
+        .unwrap()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+fn filters(t: &Table, r: &mut Random) -> Vec<Filter> {
+    let tag = |name: &str| t.schema.idx(name).unwrap();
+    let mut out = vec![Filter::default()];
+    let pattern = regex::Regex::new("^b[12]?$").unwrap();
+    for _ in 0..6 {
+        let start = r.next(2 * 86_400) as i64 * 1_000_000_000;
+        let length = [60, 3_600, 90_000][r.next(3)];
+        let mut f = Filter {
+            start,
+            end: start + length * 1_000_000_000,
+            ..Filter::default()
+        };
+        match r.next(4) {
+            0 => {
+                f.tags.insert(tag("a"), format!("a{}", r.next(3)));
+                f.tags.insert(tag("b"), format!("b{}", r.next(3)));
+            }
+            1 => {
+                f.tags.insert(tag("a"), format!("a{}", r.next(3)));
+            }
+            2 => f.patterns.push((tag("b"), pattern.clone(), true)),
+            _ => {}
+        }
+        out.push(f);
+    }
+    out
+}
+fn compare(indexed: &State, sliced: &State, r: &mut Random) {
+    let (a, b) = (table(indexed), table(sliced));
+    assert_eq!(a.rows, b.rows);
+    assert_eq!(
+        a.part_rows(0..=3).collect::<Vec<_>>(),
+        b.part_rows(0..=3).collect::<Vec<_>>()
+    );
+    for (left, right) in a.dump().iter().zip(&b.dump()) {
+        assert_eq!(left, right);
+    }
+    assert_eq!(
+        indexed.fingerprint().unwrap(),
+        sliced.fingerprint().unwrap()
+    );
+    assert_eq!(digest(indexed), digest(sliced));
+    let time = a.schema.time().unwrap();
+    for f in filters(a, r) {
+        for cols in [a.columns(), vec![time], vec![4, 1]] {
+            assert_eq!(scan(a, &f, &cols), scan(b, &f, &cols), "{f:?} {cols:?}");
+        }
+        let mut times = a
+            .scan(&f, &[time])
+            .unwrap()
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Time(t) => t,
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        times.sort_unstable();
+        // A bound may be too wide, never too narrow.
+        for need in [1, 5, 40] {
+            for asc in [true, false] {
+                let mut bounds = vec![b.tagged_bound(&f, need, asc, || false)];
+                if !f.by_tag() {
+                    bounds.push(b.regular_bound(f.start, f.end, need, asc));
+                }
+                for at in bounds.into_iter().flatten() {
+                    let n = times
+                        .iter()
+                        .filter(|t| if asc { **t <= at } else { **t >= at })
+                        .count();
+                    assert!(n >= need, "{need} {asc} {at} {n} {f:?}");
+                }
+            }
+        }
+        let (start, end) = (
+            f.start,
+            f.start + [0, 1_000_000_000, 59_000_000_000][r.next(3)],
+        );
+        assert_eq!(
+            a.occupied(start, end).unwrap(),
+            b.occupied(start, end).unwrap()
+        );
+    }
+}
+fn line(r: &mut Random) -> String {
+    let b = match r.next(4) {
+        3 => String::new(),
+        n => format!(",b=b{n}"),
+    };
+    let fields = ["x=1.5", "y=\"text\"", "x=2,y=\"both\""][r.next(3)];
+    // Few distinct times, so that points are often replaced.
+    let time = r.next(2) * 86_400 + r.next(300) * 97;
+    format!("m,a=a{}{b} {fields} {time}\n", r.next(3))
+}
+fn delete(states: [&mut State; 2], r: &mut Random) {
+    let all = table(states[0]).scan(&Filter::default(), &[0, 1, 2, 3, 4]);
+    let rows = all.unwrap();
+    let keys = (0..3)
+        .filter(|_| !rows.is_empty())
+        .map(|_| {
+            table(states[0])
+                .schema
+                .key(&rows[r.next(rows.len())])
+                .unwrap()
+        })
+        .collect::<std::collections::BTreeSet<Key>>();
+    if keys.is_empty() {
+        return;
+    }
+    let changes = keys
+        .into_iter()
+        .map(|key| Mutation { key, row: None })
+        .collect();
+    let change = Change::write(&table(states[0]).schema, changes);
+    let cmd = Command::new("lab", states[0].index, vec![change]);
+    for s in states {
+        s.apply(&cmd, s.index + 1).unwrap();
+    }
+}
+
+#[test]
+fn indexed_and_sliced_rows_are_equivalent() {
+    std::thread::scope(|threads| {
+        for seed in 1..=4 {
+            threads.spawn(move || history(seed));
+        }
+    });
+}
+fn history(seed: u64) {
+    let mut r = Random(u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15));
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = State::initial("lab");
+    let mut b = State::initial("lab");
+    write([&mut a, &mut b], "m,a=a0,b=b0 x=0,y=\"first\" 0");
+    let mut image = None;
+    let mut sliced = false;
+    for step in 0..60 {
+        for _ in 0..1 + r.next(3) {
+            let lines = (0..1 + r.next(30))
+                .map(|_| line(&mut r))
+                .collect::<String>();
+            write([&mut a, &mut b], &lines);
+        }
+        if r.next(3) == 0 {
+            delete([&mut a, &mut b], &mut r);
+        }
+        let pinned = b.clone();
+        let size = pinned.index_size();
+        let jobs = match r.next(5) {
+            // Move a part, or everything, out of the index.
+            0 => pinned.plan_moves(Limit(size * 4 / 3), &[]).0,
+            1 => pinned.plan_moves(Limit(size / 2 + 8), &[]).0,
+            2 => {
+                let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9999);
+                pinned.plan_merge(later, 5, &[]).into_iter().collect()
+            }
+            _ => vec![],
+        };
+        let done = run(jobs, dir.path());
+        // Commands that arrive while the slices are written.
+        if r.next(2) == 0 {
+            write([&mut a, &mut b], &line(&mut r));
+            delete([&mut a, &mut b], &mut r);
+        }
+        if r.next(3) > 0 || !done.is_empty() {
+            let height = b.clone();
+            if r.next(2) == 0 {
+                write([&mut a, &mut b], &line(&mut r));
+                delete([&mut a, &mut b], &mut r);
+            }
+            image = Some(publish(&mut b, dir.path(), &done, height));
+        }
+        sliced |= b.has_slices();
+        if r.next(4) == 0 {
+            clear_cache();
+        }
+        if step % 6 == 0 {
+            compare(&a, &b, &mut r);
+        }
+        if r.next(6) == 0
+            && let Some(image) = image.as_ref().filter(|i| i.index == b.index)
+        {
+            let data = rmp_serde::to_vec(image).unwrap();
+            let image: Image = rmp_serde::from_slice(&data).unwrap();
+            let limit = [usize::MAX, size / 2 + 1][r.next(2)];
+            let verify = |s: &Segment| s.verify(dir.path());
+            b = image.load_with(dir.path(), limit, &verify).unwrap();
+            // Files of the image stay referenced until the next one.
+            let live = b.files().map(|f| f.meta.hash.clone());
+            let live = live.collect::<std::collections::HashSet<_>>();
+            assert!(image.table_files().all(|f| live.contains(&f.hash)));
+            compare(&a, &b, &mut r);
+        }
+    }
+    assert!(sliced);
+    compare(&a, &b, &mut r);
+    let whole = b.checkpoint(dir.path(), true).unwrap().0;
+    compare(&a, &whole, &mut r);
+}
+
+/// The index shrinks, late points only cost their own keys, and merges end with
+/// one slice for a finished day.
+#[test]
+fn a_backfill_stays_within_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Limit(200_000);
+    let mut s = State::initial("lab");
+    let mut most = 0;
+    for hour in 0..24 {
+        let mut lines = String::new();
+        for i in 0..200 {
+            lines += &format!("m,a=a{} x={i} {}\n", i % 5, hour * 3600 + i * 18);
+        }
+        let cmd = ingest::prepare(&s, "lab", &lines, "s", 0).unwrap();
+        s.apply(&cmd, s.index + 1).unwrap();
+        most = most.max(s.index_size());
+        let done = run(s.plan_moves(limit, &[]).0, dir.path());
+        let height = s.clone();
+        publish(&mut s, dir.path(), &done, height);
+        assert!(s.index_size() <= limit.high(), "{}", s.index_size());
+    }
+    assert!(most < limit.0, "{most}");
+    assert_eq!(table(&s).rows, 24 * 200);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9999);
+    while let Some(job) = s.plan_merge(later, 5, &[]) {
+        let done = run(vec![job], dir.path());
+        let height = s.clone();
+        publish(&mut s, dir.path(), &done, height);
+    }
+    assert_eq!(s.slice_totals().0, 1);
+
+    let before = s.index_size();
+    let cmd = ingest::prepare(&s, "lab", "m,a=a1 x=5 18\nm,a=late x=5 19", "s", 0).unwrap();
+    s.apply(&cmd, s.index + 1).unwrap();
+    assert_eq!(table(&s).rows, 24 * 200 + 1);
+    assert!(s.index_size() - before < 1000);
+}
+
+/// A replica must stop on a damaged slice, not skip the row or reject it.
+#[test]
+fn an_unreadable_slice_is_no_outcome_of_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = State::initial("lab");
+    let cmd = ingest::prepare(&s, "lab", "m,a=a x=1 60", "s", 0).unwrap();
+    s.apply(&cmd, 1).unwrap();
+    let done = run(s.plan_moves(Limit(1), &[]).0, dir.path());
+    let height = s.clone();
+    publish(&mut s, dir.path(), &done, height);
+    assert_eq!(s.index_size(), 0);
+    let cmd = ingest::prepare(&s, "lab", "m,a=a x=2 60", "s", 0).unwrap();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        std::fs::write(file.unwrap().path(), b"damaged").unwrap();
+    }
+    assert_eq!(s.apply(&cmd, 2).unwrap_err().code, "58030");
+}
+
+/// Several pages and groups of one series, read through exact positions.
+#[test]
+fn lookups_find_rows_in_any_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = State::initial("lab");
+    let lines = (0..20_000)
+        .map(|i| format!("m,a=a{} x={i} {i}\n", i % 2))
+        .collect::<String>();
+    let cmd = ingest::prepare(&s, "lab", &lines, "s", 0).unwrap();
+    s.apply(&cmd, 1).unwrap();
+    let done = run(s.plan_moves(Limit(1), &[]).0, dir.path());
+    let height = s.clone();
+    publish(&mut s, dir.path(), &done, height);
+    let t = table(&s);
+    assert_eq!(s.index_size(), 0);
+    let (tag, time, x) = (
+        t.schema.idx("a").unwrap(),
+        t.schema.time().unwrap(),
+        t.schema.idx("x").unwrap(),
+    );
+    for i in [0, 1, 2047, 2048, 9_999, 19_999] {
+        let mut row = vec![Value::Null; t.schema.columns.len()];
+        row[tag] = Value::Text(format!("a{}", i % 2));
+        row[time] = Value::Time(i * 1_000_000_000);
+        let key = t.schema.key(&row).unwrap();
+        assert_eq!(t.version(&key).unwrap(), 1);
+        assert_eq!(t.get(&key).unwrap().unwrap()[x], Value::Float(i as f64));
+        row[tag] = Value::Text(format!("a{}", (i + 1) % 2));
+        assert!(!t.exists(&t.schema.key(&row).unwrap()).unwrap());
+    }
+}

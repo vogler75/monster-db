@@ -108,6 +108,24 @@ The [bulk import test](../scripts/test_bulk_server.py) sent the same three 50,00
 
 These are single runs. Rates include HTTP, validation and commit, excluding client encoding. Peak memory is the server process peak working set through the final receipt. The original SCADA fixture was about 8% slower in this sample. Repeat on the deployment hardware before tuning. Server batch and duplicate detection limits remain unchanged. See [reproduction instructions](bulk-import.md#verification).
 
+## Memory limit for time series
+
+Single runs of release builds before and after `index_memory_bytes` was added, on one Windows laptop with one local node. 1,000 series with one point per second each, one field and repeating values, 5,000 points per request, a checkpoint every five seconds. The first pair wrote at 10,000 points/s, the second as fast as possible. Memory is private memory of the process.
+
+| | 1M points, before | 1M, 64 MiB limit | 3M points, before | 3M, 128 MiB limit |
+|---|---:|---:|---:|---:|
+| Accepted points/s | 10,043 | 10,043 | 64,183 | 66,976 |
+| Write request p50 / p99, ms | 72 / 145 | 73 / 177 | 68 / 144 | 62 / 174 |
+| Memory after the last write, MB | 291 | 109 | 797 | 281 |
+| Written to disk per input byte | 2.1 | 2.2 | 2.1 | 2.2 |
+| Parquet files, MB | 0.8 | 1.7 | 2.1 | 5.5 |
+| Restart, s | 3.1 | 1.7 | 8.1 | 3.8 |
+| 100 late points in one request, p50 ms | 6.5 | 20.2 | 8.1 | 35.7 |
+| One series, five old minutes, p50 ms | 4.2 | 4.2 | 4.2 | 3.9 |
+| All series, one old minute, p50 ms | 40 | 44 | 42 | 92 |
+
+With the limit, memory stays level while the old version grows with every point. The first start of the new version on the directory with 1M points and a 64 MiB limit took 7.2 s and moved the old rows, the next one 1.5 s. Late points and short windows across all series cost more in slices. The file sizes come from highly compressible values, so real data grows less in proportion.
+
 ## Three-node synthetic tests
 
 Measured on 2026-12-24 with MonsterDB 0.1.1, win32 10.0.26300 x64, 12th Gen Intel(R) Core(TM) i5-1240P, 16 logical CPUs, 63.6 GiB RAM and Node v24.21.0. All server workloads used three independent processes on one host and the optimized build with test instrumentation. The [series report](../tests/evidence/bench-series.json) includes the exact executable hash and query text.

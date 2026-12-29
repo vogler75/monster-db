@@ -396,6 +396,16 @@ impl Replica {
                     .map_err(|_| Error::new("53300", "write queue is full"))?,
             )
         };
+        let grows = match action {
+            Some(action) => !matches!(action, crate::active::Action::Acknowledge(_)),
+            None => command
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::Write { .. })),
+        };
+        if grows {
+            crate::slices::admit(&self.store, !reserved).await?;
+        }
         let size = if let Some(action) = action {
             match action {
                 crate::active::Action::Publish { payload, .. } => payload.len(),

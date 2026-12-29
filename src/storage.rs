@@ -18,7 +18,7 @@ use parquet::{
         },
     },
     basic::{Compression, Encoding, ZstdLevel},
-    file::metadata::PageIndexPolicy,
+    file::metadata::{KeyValue, PageIndexPolicy},
     file::properties::{EnabledStatistics, WriterProperties},
 };
 use serde::{Deserialize, Serialize};
@@ -34,11 +34,11 @@ use std::{
     time::SystemTime,
 };
 
-const SYSTEM: usize = 3;
+pub(crate) const SYSTEM: usize = 3;
 #[cfg(feature = "test-controls")]
-type ParquetSource = crate::scan_stats::Source;
+pub(crate) type ParquetSource = crate::scan_stats::Source;
 #[cfg(not(feature = "test-controls"))]
-type ParquetSource = File;
+pub(crate) type ParquetSource = File;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub hash: String,
@@ -51,6 +51,9 @@ pub struct Block {
     pub meta: Segment,
     pub path: PathBuf,
     metadata: OnceLock<ArrowReaderMetadata>,
+    /// Part of a time slice outside the key index. Its footer is only held by
+    /// the size-limited cache in [`crate::cold`].
+    cold: bool,
     verified: parking_lot::Mutex<Option<SystemTime>>,
     /// Opened by size only. Its checksum has not been verified yet.
     deferred: AtomicBool,
@@ -63,12 +66,15 @@ pub struct DiskRow<'a> {
 }
 pub struct Options {
     pub rows: usize,
+    /// Rows in one data page, or the default of the Parquet writer.
+    pub page: Option<usize>,
     pub compression: Compression,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             rows: 16384,
+            page: None,
             compression: Compression::ZSTD(ZstdLevel::default()),
         }
     }
@@ -224,27 +230,16 @@ impl Checked {
     }
 }
 
-impl Block {
-    pub fn write(
-        dir: &Path,
-        schema: &Schema,
-        items: &[DiskRow<'_>],
-        params: &Options,
-    ) -> Result<Arc<Self>> {
-        Self::write_streamed(dir, schema, items.len(), params, |append| append(items))
-    }
-
-    /// Keep a single Parquet writer open while the caller merges bounded
-    /// batches. In particular a large JSON column never has to be decoded
-    /// into a whole segment's worth of owned rows at once.
-    pub fn write_streamed(
-        dir: &Path,
-        schema: &Schema,
-        row_count: usize,
-        params: &Options,
-        produce: impl FnOnce(&mut dyn FnMut(&[DiskRow<'_>]) -> Result<()>) -> Result<()>,
-    ) -> Result<Arc<Self>> {
-        if row_count == 0 || params.rows == 0 {
+/// Writes one segment. The number of rows does not have to be known up front.
+pub(crate) struct SegmentWriter {
+    tmp: tempfile::NamedTempFile,
+    arrow: Arc<ArrowSchema>,
+    writer: ArrowWriter<File>,
+    pub rows: usize,
+}
+impl SegmentWriter {
+    pub fn new(dir: &Path, schema: &Schema, params: &Options) -> Result<Self> {
+        if params.rows == 0 {
             return Err(Error::internal("attempted to write empty segment"));
         }
         // A live time-series row already carries every part of its key.
@@ -286,56 +281,120 @@ impl Block {
         for column in schema.columns.iter().filter(|c| c.kind.document()) {
             props = props.set_column_dictionary_enabled(column.name.as_str().into(), false);
         }
-        let props = props.build();
-        let mut tmp = stage(dir).map_err(Error::internal)?;
-        let mut writer = ArrowWriter::try_new(tmp.as_file_mut(), arrow.clone(), Some(props))
+        if let Some(rows) = params.page {
+            props = props.set_data_page_row_count_limit(rows);
+        }
+        let tmp = stage(dir).map_err(Error::internal)?;
+        let file = tmp.as_file().try_clone().map_err(Error::internal)?;
+        let writer = ArrowWriter::try_new(file, arrow.clone(), Some(props.build()))
             .map_err(Error::internal)?;
-        produce(&mut |items| {
-            for chunk in items.chunks(1024) {
-                let mut arrays: Vec<ArrayRef> = vec![
-                    Arc::new(BinaryArray::from_iter_values(chunk.iter().map(|r| {
-                        if schema.series && r.row.is_some() {
-                            &[][..]
-                        } else {
-                            r.key
-                        }
-                    }))),
-                    Arc::new(UInt64Array::from_iter_values(
-                        chunk.iter().map(|r| r.version),
-                    )),
-                    Arc::new(BooleanArray::from_iter(
-                        chunk.iter().map(|r| Some(r.row.is_none())),
-                    )),
-                ];
-                for (i, col) in schema.columns.iter().enumerate() {
-                    arrays.push(array(
-                        col.kind,
-                        chunk
-                            .iter()
-                            .map(|r| r.row.and_then(|v| v.get(i)).unwrap_or(&Value::Null)),
-                    )?);
-                }
-                let batch = RecordBatch::try_new(arrow.clone(), arrays).map_err(Error::internal)?;
-                writer.write(&batch).map_err(Error::internal)?;
+        Ok(Self {
+            tmp,
+            arrow,
+            writer,
+            rows: 0,
+        })
+    }
+    pub fn append(&mut self, schema: &Schema, items: &[DiskRow<'_>]) -> Result<()> {
+        for chunk in items.chunks(1024) {
+            let mut arrays: Vec<ArrayRef> = vec![
+                Arc::new(BinaryArray::from_iter_values(chunk.iter().map(|r| {
+                    if schema.series && r.row.is_some() {
+                        &[][..]
+                    } else {
+                        r.key
+                    }
+                }))),
+                Arc::new(UInt64Array::from_iter_values(
+                    chunk.iter().map(|r| r.version),
+                )),
+                Arc::new(BooleanArray::from_iter(
+                    chunk.iter().map(|r| Some(r.row.is_none())),
+                )),
+            ];
+            for (i, col) in schema.columns.iter().enumerate() {
+                arrays.push(array(
+                    col.kind,
+                    chunk
+                        .iter()
+                        .map(|r| r.row.and_then(|v| v.get(i)).unwrap_or(&Value::Null)),
+                )?);
             }
-            Ok(())
-        })?;
+            let batch =
+                RecordBatch::try_new(self.arrow.clone(), arrays).map_err(Error::internal)?;
+            self.writer.write(&batch).map_err(Error::internal)?;
+        }
+        self.rows += items.len();
+        Ok(())
+    }
+    /// Bytes in the file so far, without rows that are still buffered.
+    pub fn size(&self) -> usize {
+        self.writer.bytes_written()
+    }
+    /// Publish the segment, with an optional extra entry in its footer. Such a
+    /// segment belongs to a time slice.
+    pub fn finish(
+        mut self,
+        dir: &Path,
+        schema: &Schema,
+        extra: Option<KeyValue>,
+    ) -> Result<Arc<Block>> {
+        if self.rows == 0 {
+            return Err(Error::internal("attempted to write empty segment"));
+        }
+        let cold = extra.is_some();
+        if let Some(entry) = extra {
+            self.writer.append_key_value_metadata(entry);
+        }
         #[cfg(feature = "test-controls")]
         crate::faults::crash(crate::faults::FOOTER);
-        let info = writer.close().map_err(Error::internal)?;
-        if info.file_metadata().num_rows() != row_count as i64 {
+        let info = self.writer.close().map_err(Error::internal)?;
+        if info.file_metadata().num_rows() != self.rows as i64 {
             return Err(Error::internal("Parquet row count mismatch"));
         }
+        let tmp = self.tmp;
         let meta = Segment {
             hash: digest(tmp.path())?,
             size: tmp.as_file().metadata().map_err(Error::internal)?.len(),
-            rows: row_count,
+            rows: self.rows,
             columns: schema.columns.len(),
         };
         let path = meta.publish(tmp, dir)?;
         #[cfg(feature = "test-controls")]
         crate::scan_stats::written(meta.size);
-        let block = Self::verified_block(path, meta)?;
+        Block::with_kind(path, meta, cold)
+    }
+}
+
+impl Block {
+    pub fn write(
+        dir: &Path,
+        schema: &Schema,
+        items: &[DiskRow<'_>],
+        params: &Options,
+    ) -> Result<Arc<Self>> {
+        Self::write_streamed(dir, schema, items.len(), params, |append| append(items))
+    }
+
+    /// Keep a single Parquet writer open while the caller merges bounded
+    /// batches. In particular a large JSON column never has to be decoded
+    /// into a whole segment's worth of owned rows at once.
+    pub fn write_streamed(
+        dir: &Path,
+        schema: &Schema,
+        row_count: usize,
+        params: &Options,
+        produce: impl FnOnce(&mut dyn FnMut(&[DiskRow<'_>]) -> Result<()>) -> Result<()>,
+    ) -> Result<Arc<Self>> {
+        if row_count == 0 {
+            return Err(Error::internal("attempted to write empty segment"));
+        }
+        let mut writer = SegmentWriter::new(dir, schema, params)?;
+        produce(&mut |items| writer.append(schema, items))?;
+        if writer.rows != row_count {
+            return Err(Error::internal("Parquet row count mismatch"));
+        }
+        let block = writer.finish(dir, schema, None)?;
         block.reader(schema)?;
         Ok(block)
     }
@@ -344,6 +403,13 @@ impl Block {
         Self::verified_block(path, meta)
     }
     pub(crate) fn verified_block(path: PathBuf, meta: Segment) -> Result<Arc<Self>> {
+        Self::with_kind(path, meta, false)
+    }
+    /// A verified file of a time slice that is not in the key index.
+    pub(crate) fn cold_block(path: PathBuf, meta: Segment) -> Result<Arc<Self>> {
+        Self::with_kind(path, meta, true)
+    }
+    fn with_kind(path: PathBuf, meta: Segment, cold: bool) -> Result<Arc<Self>> {
         let stamp = std::fs::metadata(&path)
             .map_err(Error::internal)?
             .modified()
@@ -352,6 +418,7 @@ impl Block {
             meta,
             path,
             metadata: OnceLock::new(),
+            cold,
             verified: parking_lot::Mutex::new(stamp),
             deferred: AtomicBool::new(false),
             fault: OnceLock::new(),
@@ -437,10 +504,17 @@ impl Block {
             .get()
             .map_or(0, |m| m.metadata().num_row_groups())
     }
-    fn reader(&self, schema: &Schema) -> Result<ParquetRecordBatchReaderBuilder<ParquetSource>> {
+    pub(crate) fn reader(
+        &self,
+        schema: &Schema,
+    ) -> Result<ParquetRecordBatchReaderBuilder<ParquetSource>> {
         let file = self.checked_file(false)?;
         #[cfg(feature = "test-controls")]
         let file = crate::scan_stats::Source(file, schema.series);
+        if self.cold {
+            let footer = crate::cold::footer(self, &file)?;
+            return self.checked_reader(schema, file, footer.arrow.clone());
+        }
         // A segment is immutable, including its footer. Cache validated Arrow
         // metadata and page offsets while readers keep their own handles.
         if self.metadata.get().is_none() {
@@ -449,10 +523,16 @@ impl Block {
             let meta = ArrowReaderMetadata::load(&file, options).map_err(Error::internal)?;
             let _ = self.metadata.set(meta);
         }
-        let b = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            file,
-            self.metadata.get().expect("metadata initialized").clone(),
-        );
+        let metadata = self.metadata.get().expect("metadata initialized").clone();
+        self.checked_reader(schema, file, metadata)
+    }
+    fn checked_reader(
+        &self,
+        schema: &Schema,
+        file: ParquetSource,
+        metadata: ArrowReaderMetadata,
+    ) -> Result<ParquetRecordBatchReaderBuilder<ParquetSource>> {
+        let b = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata);
         if b.metadata().file_metadata().num_rows() != self.meta.rows as i64
             || self.meta.rows == 0
             || self.meta.columns > schema.columns.len()

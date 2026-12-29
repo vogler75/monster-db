@@ -566,7 +566,7 @@ fn verification_reuses_only_unchanged_hours_and_preserves_a_racing_late_write() 
         .unwrap();
     let mut row = t.get(&k).unwrap().unwrap();
     row[4] = Value::Int(90);
-    t.put(&k, Some(row.into()), a.index);
+    t.put(&k, Some(row.into()), a.index).unwrap();
     assert_ne!(a.active_digest().unwrap(), digest);
 }
 
@@ -870,4 +870,48 @@ fn graph_drop_racing_a_peer_edit_preserves_shared_signals() -> Result<()> {
     }
     assert_eq!(owner.active_digest()?, peer.active_digest()?);
     Ok(())
+}
+
+/// One writer has moved its history out of the index. Both still agree on the
+/// winning fields, on late points and on the digest.
+#[test]
+fn writers_agree_when_only_one_keeps_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = pair();
+    let long = "x".repeat(2000);
+    for t in 0..200 {
+        put(
+            &mut a,
+            &format!("sensor,tag=x value={t}.0,raw=\"\\\"{long}\\\"\" {t}"),
+        );
+    }
+    exchange(&mut a, &mut b);
+    let move_all = |s: &mut State| {
+        let jobs = s.plan_moves(crate::slices::Limit(1), &[]).0;
+        assert!(!jobs.is_empty());
+        let mut pinned = s.clone();
+        for job in jobs {
+            let done = job.run(dir.path(), 0, &Default::default()).unwrap();
+            assert!(pinned.swap(&done));
+        }
+        *s = pinned.checkpoint(dir.path(), false).unwrap().0;
+        assert_eq!(s.index_size(), 0);
+    };
+    move_all(&mut b);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    // Other fields of stored points, a correction and a new point.
+    put(&mut b, "sensor,tag=x other=7i 5");
+    put(
+        &mut a,
+        "sensor,tag=x value=-1.0 5\nsensor,tag=x value=3.5 100000",
+    );
+    exchange(&mut a, &mut b);
+    exchange(&mut b, &mut a);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    move_all(&mut b);
+    put(&mut a, "sensor,tag=x value=8.0 6");
+    exchange(&mut a, &mut b);
+    assert_eq!(a.active_digest().unwrap(), b.active_digest().unwrap());
+    let rows = |s: &State| s.table("plant", "sensor").unwrap().rows;
+    assert_eq!((rows(&a), rows(&b)), (201, 201));
 }

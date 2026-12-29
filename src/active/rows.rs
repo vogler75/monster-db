@@ -142,7 +142,7 @@ impl SqlHistory {
             // The producer has already evaluated predicates and expressions.
             // Never run UPDATE or DELETE predicates on the receiver's data.
             for row in rows.iter() {
-                let prior = t.version(&row.key);
+                let prior = t.version(&row.key)?;
                 let Some(v) = self.versions.get(&prior) else {
                     keys += 1;
                     continue;
@@ -158,8 +158,9 @@ impl SqlHistory {
                 self.release(prior)?;
             }
             if !local {
+                let prior = t.prior(rows.iter().map(|r| &r.key))?;
                 rows.retain(|row| {
-                    self.stamp(t.version(&row.key))
+                    self.stamp(t.version_with(&prior, &row.key))
                         .is_none_or(|old| old < stamp)
                 });
             }

@@ -1,6 +1,7 @@
 //! Persistent primary / series indexes. Every read view pins exactly the
 //! immutable files and pending row versions that were live at its log index.
 use crate::{
+    cold::{self, Builder, Cursor, Slice, Stored},
     error::{Error, Result},
     schema::{DAY, Key, Role, Schema, unsigned_time},
     storage::{Block, DiskRow, Options, Segment},
@@ -49,6 +50,16 @@ impl MergeBudget {
             })
             .is_ok()
     }
+}
+/// Memory of one indexed key besides its bytes: its entries in the ordered
+/// maps and the allocator. Measured with 100 and 10,000 series.
+const KEY_BYTES: usize = 200;
+fn weight(key: &[u8]) -> usize {
+    key.len() + KEY_BYTES
+}
+/// Estimated index memory of stored rows, before their keys are known.
+pub(crate) fn estimate(rows: usize) -> usize {
+    rows.saturating_mul(KEY_BYTES + 60)
 }
 type SharedKey = Arc<[u8]>;
 use imbl::{OrdMap, OrdSet};
@@ -131,6 +142,15 @@ struct Partition {
     // sortable time. Late arrivals only add a prefix if it is new.
     series: OrdSet<SharedKey>,
     blocks: Vec<Arc<Block>>,
+    /// Time ranges by their start whose older rows are only in files. An
+    /// indexed key within such a range has changed since and takes precedence.
+    cold: OrdMap<i64, Arc<Slice>>,
+    /// Files of the current manifest that loading has already replaced.
+    superseded: Vec<Arc<Block>>,
+    /// Rows that are not deleted, in the index and in the slices.
+    live: u64,
+    /// Estimated memory of the key index.
+    bytes: usize,
     // Each immutable snapshot can reuse unaffected UTC hours through writes
     // and local compaction. Active-active digests omit local row versions,
     // replicas of one log include them.
@@ -163,6 +183,42 @@ impl Partition {
         if !self.series.contains(prefix) {
             self.series.insert(SharedKey::from(prefix));
         }
+    }
+    fn slice(&self, ts: i64) -> Option<&Arc<Slice>> {
+        let (_, slice) = self.cold.range(..=ts).next_back()?;
+        slice.covers(ts).then_some(slice)
+    }
+    fn slices(&self, start: i64, end: i64) -> impl Iterator<Item = &Arc<Slice>> {
+        self.cold
+            .values()
+            .filter(move |s| s.meta.start <= end && s.meta.end >= start)
+    }
+    /// Whether a range has keys in the index. The range has whole minutes.
+    fn changed(&self, slice: &Slice) -> bool {
+        let range = slice.meta.start.div_euclid(MINUTE)..=slice.meta.end.div_euclid(MINUTE);
+        self.minutes.range(range).next().is_some()
+    }
+    /// Indexed keys of one series within inclusive bounds.
+    fn times(
+        &self,
+        prefix: &[u8],
+        start: i64,
+        end: i64,
+    ) -> impl DoubleEndedIterator<Item = (&SharedKey, &Entry)> {
+        use std::ops::Bound::Included;
+        let bound = |t| {
+            let mut bytes = prefix.to_vec();
+            bytes.extend(crate::schema::signed(t));
+            bytes
+        };
+        self.index.range::<_, [u8]>((
+            Included(bound(start).as_slice()),
+            Included(bound(end).as_slice()),
+        ))
+    }
+    /// Average index memory of one key.
+    fn average(&self) -> usize {
+        self.bytes / self.index.len().max(1)
     }
     /// Whether testing a tag predicate once per series and seeking the matching
     /// ones beats testing each key, of the given minutes or of the whole day.
@@ -203,6 +259,13 @@ pub struct Table {
     /// Tags and fields that each measurement of a shared table has ever used.
     pub(crate) measurements: Measurements,
 }
+/// One loaded day that is not part of its table yet.
+pub(crate) struct LoadedPart(Partition);
+impl LoadedPart {
+    pub fn index_size(&self) -> usize {
+        self.0.bytes
+    }
+}
 pub(crate) type Measurements = OrdMap<String, Arc<BTreeSet<u16>>>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableImage {
@@ -215,7 +278,13 @@ pub struct TableImage {
     pub runs: Vec<crate::bulk::Meta>,
     #[serde(default)]
     measurements: Measurements,
+    /// Slices by day. Must stay the last field: an older version then rejects a
+    /// manifest with slices instead of missing their rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cold: BTreeMap<i64, cold::Day>,
 }
+/// Stored versions of keys that are not in the index.
+pub(crate) struct Prior(BTreeMap<Key, Entry>);
 #[derive(Clone, Debug)]
 pub struct Filter {
     /// Inclusive nanosecond bounds. Unconstrained for ordinary tables.
@@ -279,7 +348,7 @@ impl Filter {
         }
         self.matches_series(&key[..key.len() - 8])
     }
-    fn matches_series(&self, prefix: &[u8]) -> bool {
+    pub(crate) fn matches_series(&self, prefix: &[u8]) -> bool {
         fn tag(mut bytes: &[u8], index: usize) -> Option<&str> {
             while bytes.len() > 2 {
                 let i = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
@@ -306,7 +375,7 @@ impl Filter {
                 .iter()
                 .all(|(i, set)| tag(prefix, *i).is_some_and(|v| set.contains(v)))
     }
-    fn series_range(&self, s: &Schema) -> Option<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn series_range(&self, s: &Schema) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.tags.len() != s.indices(Role::Tag).count() {
             return None;
         }
@@ -399,61 +468,33 @@ impl Table {
             }
         }
         let hours = p.verified.get_or_init(Box::default);
-        for (h, slot) in hours
-            .iter()
-            .enumerate()
-            .take(if self.schema.series { 24 } else { 1 })
-        {
-            if slot.get().is_none() {
-                let digest = if self.schema.series {
-                    // Minute index includes tombstones. Minute, then key is a
-                    // stable order independent of physical segment boundaries.
-                    let start = day * 1440 + h as i64 * 60;
-                    let keys = p
-                        .minutes
-                        .range(start..start + 60)
-                        .flat_map(|(_, m)| m.iter());
-                    self.hash_range(keys.map(|k| (k, &p.index[k])))?
-                } else {
-                    self.hash_range(p.index.iter())?
-                };
+        let used = if self.schema.series { 24 } else { 1 };
+        let wanted = std::array::from_fn(|h| h < used && hours[h].get().is_none());
+        if wanted.contains(&true) {
+            let fresh = self.hash_hours(day, p, wanted, false, &Scan::default())?;
+            for (slot, digest) in hours.iter().zip(fresh).take(used) {
                 let _ = slot.set(digest);
             }
+        }
+        for slot in hours.iter().take(used) {
             hash.update(slot.get().unwrap());
         }
         Ok(())
     }
-    fn hash_range<'a>(
-        &self,
-        mut iter: impl Iterator<Item = (&'a SharedKey, &'a Entry)>,
-    ) -> Result<[u8; 32]> {
-        use sha2::Digest;
-        let mut hash = sha2::Sha256::new();
-        let cols = self.columns();
-        loop {
-            let chunk = iter
-                .by_ref()
-                .take(self.batch_size(&cols))
-                .collect::<Vec<_>>();
-            if chunk.is_empty() {
-                break;
-            }
-            let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
-            for ((key, e), row) in chunk.into_iter().zip(rows) {
-                hash.update(
-                    rmp_serde::to_vec(&(key, matches!(e.location, Location::Deleted), row))
-                        .map_err(Error::internal)?,
-                );
-            }
-        }
-        Ok(hash.finalize().into())
-    }
 
-    /// Digest the given UTC hours in one pass over the key index. Segments are
-    /// ordered by key, so one pass per hour would decode every page 24 times.
-    fn hash_hours(&self, p: &Partition, wanted: [bool; 24], scan: &Scan) -> Result<HourDigests> {
+    /// Digest the given UTC hours in one pass in key order. Files are ordered
+    /// by key, so one pass per hour would decode every page 24 times. The order
+    /// does not depend on which rows are indexed and which are in slices.
+    fn hash_hours(
+        &self,
+        day: i64,
+        p: &Partition,
+        wanted: [bool; 24],
+        versions: bool,
+        scan: &Scan,
+    ) -> Result<HourDigests> {
         use sha2::Digest;
-        let slot = |key: &SharedKey| {
+        let slot = |key: &[u8]| {
             if self.schema.series {
                 hour(unsigned_time(key).unwrap_or(0))
             } else {
@@ -461,30 +502,145 @@ impl Table {
             }
         };
         let mut hashes = std::array::from_fn::<_, 24, _>(|_| sha2::Sha256::new());
+        let first = wanted.iter().position(|w| *w).unwrap_or(0) as i64;
+        let last = wanted.iter().rposition(|w| *w).unwrap_or(0) as i64;
+        let start = day.saturating_mul(DAY);
+        let range = (
+            start.saturating_add(first * 60 * MINUTE),
+            start.saturating_add((last + 1) * 60 * MINUTE - 1),
+        );
+        let hot = p.index.iter().filter(|(key, _)| wanted[slot(key)]);
+        self.merged(p, range, hot, &mut |rows| {
+            let count = rows.len();
+            for r in rows.into_iter().filter(|r| wanted[slot(&r.key)]) {
+                let bytes = if versions {
+                    rmp_serde::to_vec(&(&r.key, r.version, r.deleted, r.row))
+                } else {
+                    rmp_serde::to_vec(&(&r.key, r.deleted, r.row))
+                };
+                hashes[slot(&r.key)].update(bytes.map_err(Error::internal)?);
+            }
+            scan.step(count)
+        })?;
+        Ok(hashes.map(|h| h.finalize().into()))
+    }
+
+    /// Every stored version for comparisons in tests.
+    #[cfg(test)]
+    pub(crate) fn dump(&self) -> Vec<String> {
+        let mut out = vec![];
+        for p in self.parts.values() {
+            self.merged(p, (i64::MIN, i64::MAX), p.index.iter(), &mut |rows| {
+                out.extend(rows.iter().map(|r| format!("{r:?}")));
+                Ok(())
+            })
+            .unwrap();
+        }
+        out
+    }
+
+    /// The current rows of the given indexed keys and of all slices within a
+    /// time range in key order, including tombstones. An indexed key wins.
+    fn merged<'a>(
+        &self,
+        p: &'a Partition,
+        range: (i64, i64),
+        hot: impl Iterator<Item = (&'a SharedKey, &'a Entry)>,
+        emit: &mut dyn FnMut(Vec<Stored>) -> Result<()>,
+    ) -> Result<()> {
+        enum Item<'a> {
+            Hot(&'a SharedKey, &'a Entry),
+            Cold(Stored),
+        }
         let cols = self.columns();
         let batch = self.batch_size(&cols);
-        let mut iter = p.index.iter().filter(|(key, _)| wanted[slot(key)]);
+        let flush = |items: &mut Vec<Item<'a>>, emit: &mut dyn FnMut(Vec<Stored>) -> Result<()>| {
+            let entries = items.iter().filter_map(|i| match i {
+                Item::Hot(_, e) => Some(*e),
+                Item::Cold(_) => None,
+            });
+            let mut rows = materialize(&self.schema, entries, &cols)?.into_iter();
+            let rows = items
+                .drain(..)
+                .map(|item| match item {
+                    Item::Cold(row) => row,
+                    Item::Hot(key, e) => Stored {
+                        key: key.to_vec(),
+                        version: e.version,
+                        deleted: matches!(e.location, Location::Deleted),
+                        row: rows.next().unwrap_or_default(),
+                    },
+                })
+                .collect();
+            emit(rows)
+        };
+        let slices = if self.schema.series {
+            p.slices(range.0, range.1).collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        // Open cursors share the memory of one batch.
+        let share = (batch / slices.len().max(1)).clamp(1, 4096);
+        let mut cursors = slices
+            .into_iter()
+            .map(|s| Cursor::new(s, &self.schema, &cols, share, range))
+            .collect::<Result<Vec<_>>>()?;
+        let mut hot = hot.peekable();
+        let mut items = Vec::new();
         loop {
-            let chunk = iter.by_ref().take(batch).collect::<Vec<_>>();
-            if chunk.is_empty() {
+            cursors.retain(|c| c.head().is_some());
+            // Slices do not overlap in time, so one of them usually continues
+            // with many rows of a series before another one is next.
+            let mut next: Option<usize> = None;
+            let mut limit: Option<Vec<u8>> = None;
+            for (i, c) in cursors.iter().enumerate() {
+                let key = &c.head().expect("open cursor").key;
+                match next {
+                    Some(n) if &cursors[n].head().expect("open cursor").key <= key => {
+                        if limit.as_ref().is_none_or(|l| key < l) {
+                            limit = Some(key.clone());
+                        }
+                    }
+                    _ => {
+                        limit = next.map(|n| cursors[n].head().expect("open cursor").key.clone());
+                        next = Some(i);
+                    }
+                }
+            }
+            let Some(next) = next else {
+                for (key, e) in hot.by_ref() {
+                    items.push(Item::Hot(key, e));
+                    if items.len() == batch {
+                        flush(&mut items, emit)?;
+                    }
+                }
                 break;
+            };
+            let cursor = &mut cursors[next];
+            while let Some(row) = cursor.head() {
+                if limit.as_ref().is_some_and(|l| &row.key > l) {
+                    break;
+                }
+                match hot.peek() {
+                    Some((key, _)) if key[..] <= row.key[..] => {
+                        let same = key[..] == row.key[..];
+                        let (key, e) = hot.next().expect("peeked key");
+                        items.push(Item::Hot(key, e));
+                        if same {
+                            cursor.pop()?;
+                        }
+                    }
+                    _ => items.extend(cursor.pop()?.map(Item::Cold)),
+                }
+                if items.len() == batch {
+                    flush(&mut items, emit)?;
+                }
             }
-            let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
-            let count = chunk.len();
-            for ((key, e), row) in chunk.into_iter().zip(rows) {
-                hashes[slot(key)].update(
-                    rmp_serde::to_vec(&(
-                        key,
-                        e.version,
-                        matches!(e.location, Location::Deleted),
-                        row,
-                    ))
-                    .map_err(Error::internal)?,
-                );
-            }
-            scan.step(count)?;
         }
-        Ok(hashes.map(|h| h.finalize().into()))
+        if !items.is_empty() {
+            flush(&mut items, emit)?;
+        }
+        Ok(())
     }
 
     pub fn hash_into(&self, hash: &mut sha2::Sha256, scan: &Scan) -> Result<()> {
@@ -498,7 +654,7 @@ impl Table {
                 let hours = p.replicated.get_or_init(Box::default);
                 let wanted = std::array::from_fn(|h| hours[h].get().is_none());
                 if wanted.contains(&true) {
-                    let fresh = self.hash_hours(p, wanted, scan)?;
+                    let fresh = self.hash_hours(part, p, wanted, true, scan)?;
                     for (slot, digest) in hours.iter().zip(fresh) {
                         // Concurrent comparisons of one snapshot agree.
                         let _ = slot.set(digest);
@@ -506,7 +662,7 @@ impl Table {
                 }
                 std::array::from_fn(|h| *hours[h].get().unwrap())
             } else {
-                self.hash_hours(p, [true; 24], scan)?
+                self.hash_hours(part, p, [true; 24], true, scan)?
             };
             hash.update(rmp_serde::to_vec(&(part, digests)).map_err(Error::internal)?);
         }
@@ -530,14 +686,23 @@ impl Table {
     pub fn files(&self) -> impl Iterator<Item = &Arc<Block>> {
         self.parts
             .values()
-            .flat_map(|p| &p.blocks)
+            .flat_map(|p| {
+                let cold = p.cold.values().flat_map(|s| &s.blocks);
+                p.blocks.iter().chain(cold).chain(&p.superseded)
+            })
             .chain(self.runs.values().map(|r| &r.block))
     }
     pub(crate) fn segments(&self) -> impl Iterator<Item = SegmentInfo> {
         let blocks = self.parts.values().flat_map(|p| &p.blocks).map(|block| {
             SegmentInfo::native(&block.meta, "checkpoint", block.time_bounds(&self.schema))
         });
-        blocks.chain(self.runs.values().map(|run| {
+        let cold = self.parts.values().flat_map(|p| p.cold.values());
+        let cold = cold.flat_map(|s| {
+            let bounds = Some((s.meta.start, s.meta.end));
+            let files = s.meta.files.iter();
+            files.map(move |f| SegmentInfo::native(&f.segment, "checkpoint", bounds))
+        });
+        blocks.chain(cold).chain(self.runs.values().map(|run| {
             SegmentInfo::native(
                 &run.meta.segment,
                 "bulk",
@@ -553,16 +718,11 @@ impl Table {
         &self,
         days: std::ops::RangeInclusive<i64>,
     ) -> impl Iterator<Item = (i64, u64)> {
-        self.parts.range(days).map(|(&day, part)| {
-            let live = part
-                .index
-                .values()
-                .filter(|e| !matches!(e.location, Location::Deleted));
-            (day, live.count() as u64)
-        })
+        self.parts.range(days).map(|(&day, part)| (day, part.live))
     }
     /// A time with at least `need` live regular rows between it and the newest
-    /// or oldest end of the range, from the minute index alone.
+    /// or oldest end of the range, from the minute index and the summaries of
+    /// slices alone. Slices can make it wider than necessary.
     pub(crate) fn regular_bound(
         &self,
         start: i64,
@@ -573,8 +733,30 @@ impl Table {
         let days = start.div_euclid(DAY)..=end.div_euclid(DAY);
         let mut parts = self.parts.range(days);
         while let Some((_, part)) = if asc { parts.next() } else { parts.next_back() } {
-            let mut minutes = part.minutes.iter();
-            while let Some((&minute, keys)) = if asc {
+            let indexed = part.minutes.iter().map(|(&minute, keys)| {
+                let live = keys
+                    .iter()
+                    .filter(|k| !matches!(part.index[*k].location, Location::Deleted))
+                    .count();
+                (minute, live, keys.len())
+            });
+            let mut minutes: Box<dyn DoubleEndedIterator<Item = (i64, usize)>> =
+                if part.cold.is_empty() {
+                    Box::new(indexed.map(|(minute, live, _)| (minute, live)))
+                } else {
+                    let mut all = BTreeMap::new();
+                    for slice in part.slices(start, end) {
+                        let stored = slice.minutes(&self.schema).ok()?;
+                        all.extend(stored.into_iter().map(|(m, _, live)| (m, live as usize)));
+                    }
+                    for (minute, live, keys) in indexed {
+                        // Each indexed key may replace a stored row.
+                        let n = all.entry(minute).or_insert(0);
+                        *n = n.saturating_sub(keys) + live;
+                    }
+                    Box::new(all.into_iter())
+                };
+            while let Some((minute, live)) = if asc {
                 minutes.next()
             } else {
                 minutes.next_back()
@@ -585,10 +767,6 @@ impl Table {
                 if first < start || last > end {
                     continue;
                 }
-                let live = keys
-                    .iter()
-                    .filter(|k| !matches!(part.index[*k].location, Location::Deleted))
-                    .count();
                 if live >= need {
                     return Some(if asc { last } else { first });
                 }
@@ -598,7 +776,8 @@ impl Table {
         None
     }
     /// The same for the rows that pass the tag predicates, from the key index
-    /// alone. Days without such a series cost one test per series.
+    /// and the summaries of slices alone. Days without such a series cost one
+    /// test per series. Slices can make it wider than necessary.
     pub(crate) fn tagged_bound(
         &self,
         f: &Filter,
@@ -606,7 +785,6 @@ impl Table {
         asc: bool,
         cancel: impl Fn() -> bool,
     ) -> Option<i64> {
-        use std::ops::Bound::Included;
         if f.start > f.end {
             return None;
         }
@@ -617,19 +795,29 @@ impl Table {
             if cancel() {
                 return None;
             }
+            // Groups of stored rows count with the end of theirs that is
+            // farther away. Some of their rows may be deleted or replaced.
+            let mut groups = vec![];
+            let mut doubtful = 0;
+            for slice in part.slices(f.start, f.end) {
+                let (steps, deleted) = slice
+                    .steps(&self.schema, f, |prefix| {
+                        doubtful += part.times(prefix, slice.meta.start, slice.meta.end).count();
+                    })
+                    .ok()?;
+                doubtful += deleted;
+                groups.extend(
+                    steps
+                        .into_iter()
+                        .map(|(first, last, rows)| (if asc { last } else { first }, rows)),
+                );
+            }
+            let enough = need.saturating_add(doubtful);
             let mut times = vec![];
             for prefix in part.series.iter().filter(|p| f.matches_series(p)) {
-                let key = |t| {
-                    let mut bytes = prefix.to_vec();
-                    bytes.extend(crate::schema::signed(t));
-                    bytes
-                };
-                let (first, last) = (key(f.start), key(f.end));
-                let mut keys = part
-                    .index
-                    .range::<_, [u8]>((Included(first.as_slice()), Included(last.as_slice())));
-                // No series contributes more than `need` rows to the result.
-                let mut left = need;
+                let mut keys = part.times(prefix, f.start, f.end);
+                // No series contributes more rows than this to the result.
+                let mut left = enough;
                 while left > 0
                     && let Some((key, entry)) = if asc { keys.next() } else { keys.next_back() }
                 {
@@ -638,6 +826,22 @@ impl Table {
                         left -= 1;
                     }
                 }
+            }
+            if !groups.is_empty() {
+                groups.extend(times.into_iter().map(|t| (t, 1)));
+                groups.sort_unstable_by_key(|(t, _)| *t);
+                if !asc {
+                    groups.reverse();
+                }
+                let mut found = 0;
+                for (at, rows) in groups {
+                    found += rows;
+                    if found >= enough {
+                        return Some(at);
+                    }
+                }
+                need -= found.saturating_sub(doubtful);
+                continue;
             }
             if times.len() >= need {
                 let at = if asc { need - 1 } else { times.len() - need };
@@ -656,15 +860,74 @@ impl Table {
     fn entry(&self, k: &Key) -> Option<&Entry> {
         self.parts.get(&k.partition)?.index.get(k.bytes.as_slice())
     }
-    pub fn version(&self, k: &Key) -> u64 {
-        self.entry(k).map_or(0, |e| e.version)
+    /// Look up the given keys in slices, except those with a newer entry in the
+    /// index. One call for all keys of a change shares the decoded pages.
+    pub(crate) fn prior<'a>(&self, keys: impl IntoIterator<Item = &'a Key>) -> Result<Prior> {
+        let mut found = BTreeMap::new();
+        if !self.schema.series {
+            return Ok(Prior(found));
+        }
+        let mut wanted = BTreeMap::<(i64, i64), BTreeMap<&[u8], &Key>>::new();
+        for k in keys {
+            if let Some(part) = self.parts.get(&k.partition)
+                && !part.cold.is_empty()
+                && let Some(slice) = unsigned_time(&k.bytes).and_then(|t| part.slice(t))
+                && !part.index.contains_key(k.bytes.as_slice())
+            {
+                wanted
+                    .entry((k.partition, slice.meta.start))
+                    .or_default()
+                    .insert(&k.bytes, k);
+            }
+        }
+        for ((day, start), keys) in wanted {
+            let slice = &self.parts[&day].cold[&start];
+            let bytes = keys.keys().copied().collect::<Vec<_>>();
+            let rows = slice.find(&self.schema, &bytes).map_err(Error::storage)?;
+            for (key, row) in keys.into_values().zip(rows) {
+                let Some(row) = row else { continue };
+                let location = if row.deleted {
+                    Location::Deleted
+                } else {
+                    Location::Disk(row.block, row.offset)
+                };
+                let version = row.version;
+                found.insert(key.clone(), Entry { version, location });
+            }
+        }
+        Ok(Prior(found))
     }
-    pub fn exists(&self, k: &Key) -> bool {
-        self.entry(k)
+    fn known<'a>(&'a self, prior: &'a Prior, k: &Key) -> Option<&'a Entry> {
+        self.entry(k).or_else(|| prior.0.get(k))
+    }
+    /// The version of a key that `prior` was asked for.
+    pub(crate) fn version_with(&self, prior: &Prior, k: &Key) -> u64 {
+        self.known(prior, k).map_or(0, |e| e.version)
+    }
+    pub(crate) fn exists_with(&self, prior: &Prior, k: &Key) -> bool {
+        self.known(prior, k)
             .is_some_and(|e| !matches!(e.location, Location::Deleted))
     }
+    /// Whether a key exists, unless only the files of a slice can tell.
+    pub(crate) fn indexed(&self, k: &Key) -> Option<bool> {
+        if let Some(e) = self.entry(k) {
+            return Some(!matches!(e.location, Location::Deleted));
+        }
+        let part = self.parts.get(&k.partition);
+        let stored = part
+            .filter(|p| !p.cold.is_empty())
+            .and_then(|p| p.slice(unsigned_time(&k.bytes)?));
+        stored.is_none().then_some(false)
+    }
+    pub fn version(&self, k: &Key) -> Result<u64> {
+        Ok(self.version_with(&self.prior([k])?, k))
+    }
+    pub fn exists(&self, k: &Key) -> Result<bool> {
+        Ok(self.exists_with(&self.prior([k])?, k))
+    }
     pub fn get(&self, k: &Key) -> Result<Option<Row>> {
-        let Some(e) = self.entry(k) else {
+        let prior = self.prior([k])?;
+        let Some(e) = self.known(&prior, k) else {
             return Ok(None);
         };
         if matches!(e.location, Location::Deleted) {
@@ -682,10 +945,11 @@ impl Table {
         mut emit: impl FnMut(&Key, Row) -> Result<()>,
     ) -> Result<()> {
         for batch in keys.chunks(self.batch_size(cols)) {
+            let prior = self.prior(batch)?;
             let entries = batch
                 .iter()
                 .map(|k| {
-                    self.entry(k)
+                    self.known(&prior, k)
                         .ok_or_else(|| Error::internal("indexed row missing"))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -699,20 +963,16 @@ impl Table {
         }
         Ok(())
     }
-    pub fn put(&mut self, k: &Key, row: Option<Arc<Row>>, version: u64) {
-        self.put_inner(k, row, version, None)
+    pub fn put(&mut self, k: &Key, row: Option<Arc<Row>>, version: u64) -> Result<()> {
+        let prior = self.prior([k])?;
+        self.put_with(&prior, k, row, version, None);
+        Ok(())
     }
-    pub(crate) fn put_observation(
+    /// Store a version of a key that `prior` was asked for. An observation
+    /// names the fields it changes.
+    pub(crate) fn put_with(
         &mut self,
-        k: &Key,
-        row: Arc<Row>,
-        version: u64,
-        fields: &[usize],
-    ) {
-        self.put_inner(k, Some(row), version, Some(fields))
-    }
-    fn put_inner(
-        &mut self,
+        prior: &Prior,
         k: &Key,
         row: Option<Arc<Row>>,
         version: u64,
@@ -734,13 +994,14 @@ impl Table {
             self.learn_row(row);
         }
         let p = Arc::make_mut(self.parts.entry(k.partition).or_default());
-        let existing = p.index.get_key_value(k.bytes.as_slice());
-        let present = existing.is_some_and(|(_, e)| !matches!(e.location, Location::Deleted));
-        let key = existing
+        let indexed = p.index.get_key_value(k.bytes.as_slice());
+        let key = indexed
             .map(|(key, _)| key.clone())
             .unwrap_or_else(|| SharedKey::from(k.bytes.as_slice()));
-        let new_key = existing.is_none();
-        let patch = if let (Some(fields), Some(row), Some((_, prior))) = (fields, &row, existing) {
+        let new_key = indexed.is_none();
+        let existing = indexed.map(|(_, e)| e).or_else(|| prior.0.get(k));
+        let present = existing.is_some_and(|e| !matches!(e.location, Location::Deleted));
+        let patch = if let (Some(fields), Some(row), Some(prior)) = (fields, &row, existing) {
             let base = match &prior.location {
                 Location::Disk(file, offset)
                     if row.iter().enumerate().any(|(i, v)| {
@@ -779,10 +1040,15 @@ impl Table {
             None
         };
         p.invalidate_proof(time);
-        if new_key && let Some(ts) = time {
-            p.record_time(&key, ts);
+        if new_key {
+            p.bytes += weight(&key);
+            if let Some(ts) = time {
+                p.record_time(&key, ts);
+            }
         }
-        self.rows = self.rows + u64::from(row.is_some()) - u64::from(present);
+        let live = u64::from(row.is_some());
+        self.rows = self.rows + live - u64::from(present);
+        p.live = p.live + live - u64::from(present);
         p.index.insert(
             key.clone(),
             Entry {
@@ -841,7 +1107,8 @@ impl Table {
             filter
         };
         if let Some(key) = &filter.key {
-            let e = self.entry(key).filter(|e| {
+            let prior = self.prior([key])?;
+            let e = self.known(&prior, key).filter(|e| {
                 !matches!(e.location, Location::Deleted)
                     && (!self.schema.series || filter.matches(&key.bytes))
             });
@@ -868,6 +1135,17 @@ impl Table {
         // row group in small slices. Document projections have a lower cap.
         let batch = self.batch_size(cols);
         for (&day, part) in self.parts.range(min..=max) {
+            for slice in part.slices(filter.start, filter.end) {
+                let hidden = |prefix: &[u8]| {
+                    part.times(prefix, slice.meta.start, slice.meta.end)
+                        .filter_map(|(k, _)| unsigned_time(k))
+                        .collect::<Vec<_>>()
+                };
+                let hidden = part.changed(slice).then_some(&hidden as &cold::Hidden<'_>);
+                if !slice.visit(&self.schema, filter, cols, batch, hidden, &mut emit)? {
+                    return Ok(());
+                }
+            }
             let low = filter.start.div_euclid(MINUTE).max(day * 1440);
             let high = filter.end.div_euclid(MINUTE).min(day * 1440 + 1439);
             let narrow = self.schema.series && (high - low + 1) * 2 < part.minutes.len() as i64;
@@ -897,18 +1175,7 @@ impl Table {
                         part.series
                             .iter()
                             .filter(|prefix| filter.matches_series(prefix))
-                            .flat_map(|prefix| {
-                                use std::ops::Bound::Included;
-                                let bound = |t| {
-                                    let mut bytes = prefix.to_vec();
-                                    bytes.extend(crate::schema::signed(t));
-                                    bytes
-                                };
-                                part.index.range::<_, [u8]>((
-                                    Included(bound(filter.start).as_slice()),
-                                    Included(bound(filter.end).as_slice()),
-                                ))
-                            }),
+                            .flat_map(|prefix| part.times(prefix, filter.start, filter.end)),
                     )
                 } else {
                     Box::new(part.index.iter())
@@ -1013,6 +1280,16 @@ impl Table {
                 .iter()
                 .map(|(k, p)| (*k, p.blocks.iter().map(|b| b.meta.clone()).collect()))
                 .collect(),
+            cold: self
+                .parts
+                .iter()
+                .filter(|(_, p)| !p.cold.is_empty())
+                .map(|(&day, p)| {
+                    let slices = p.cold.values().map(|s| s.meta.clone()).collect();
+                    let live = p.live;
+                    (day, cold::Day { live, slices })
+                })
+                .collect(),
         }
     }
     pub fn load(
@@ -1021,6 +1298,22 @@ impl Table {
         verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
     ) -> Result<Self> {
         use rayon::prelude::*;
+        let mut table = Self::shell(image)?;
+        let parts = image
+            .parts
+            .keys()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|&day| Ok((day, table.load_part(image, day, height, verify)?)))
+            .collect::<Result<Vec<_>>>()?;
+        for (day, part) in parts {
+            table.add_part(day, part);
+        }
+        table.load_runs(image, height, verify)?;
+        Ok(table)
+    }
+    /// The table of an image without any rows.
+    pub(crate) fn shell(image: &TableImage) -> Result<Self> {
         let mut s = (*image.schema).clone();
         s.validate()?;
         let mut table = Self::new(s);
@@ -1047,60 +1340,92 @@ impl Table {
                     .collect(),
             );
         }
-        // Partitions are independent. Within one, later segments supersede
-        // earlier ones, so index its segments in order.
-        let load_part = |part: i64, segments: &[Segment]| -> Result<(Partition, u64)> {
-            let mut p = Partition::default();
-            for meta in segments {
-                let b = Block::verified_block(verify(meta)?, meta.clone())?;
-                b.index(&table.schema, |key, version, deleted, offset| {
-                    if version == 0
-                        || version > height
-                        || p.index
-                            .get(key.as_slice())
-                            .is_some_and(|v| v.version >= version)
-                    {
-                        return Err(Error::internal("out of order or invalid key revision"));
-                    }
-                    if table.schema.series
-                        && unsigned_time(&key).is_none_or(|v| v.div_euclid(DAY) != part)
-                    {
-                        return Err(Error::internal("bad time partition"));
-                    }
-                    let location = if deleted {
-                        Location::Deleted
-                    } else {
-                        Location::Disk(b.clone(), offset)
-                    };
-                    let key = SharedKey::from(key);
-                    if table.schema.series
-                        && let Some(ts) = unsigned_time(&key)
-                    {
+        if image.cold.keys().any(|day| !image.parts.contains_key(day))
+            || (!image.cold.is_empty() && !table.schema.series)
+        {
+            return Err(Error::internal("invalid time slices in manifest"));
+        }
+        Ok(table)
+    }
+    pub(crate) fn add_part(&mut self, day: i64, part: LoadedPart) {
+        self.rows += part.0.live;
+        self.parts.insert(day, Arc::new(part.0));
+    }
+    pub(crate) fn load_part(
+        &self,
+        image: &TableImage,
+        day: i64,
+        height: u64,
+        verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
+    ) -> Result<LoadedPart> {
+        let mut p = Partition::default();
+        let stored = image.cold.get(&day);
+        for meta in stored.iter().flat_map(|d| &d.slices) {
+            if p.cold.values().any(|s| s.meta.end >= meta.start) {
+                return Err(Error::internal("overlapping time slices"));
+            }
+            let slice = Slice::load(meta, day, height, verify)?;
+            p.cold.insert(meta.start, Arc::new(slice));
+        }
+        // Later segments supersede earlier ones, so index them in order.
+        for meta in image.parts.get(&day).into_iter().flatten() {
+            let b = Block::verified_block(verify(meta)?, meta.clone())?;
+            b.index(&self.schema, |key, version, deleted, offset| {
+                let ts = unsigned_time(&key).filter(|_| self.schema.series);
+                if self.schema.series && ts.is_none_or(|v| v.div_euclid(DAY) != day) {
+                    return Err(Error::internal("bad time partition"));
+                }
+                // A file can keep rows that have since moved to a slice.
+                if version > 0
+                    && let Some(slice) = ts.and_then(|t| p.slice(t))
+                    && version <= slice.meta.height
+                {
+                    return Ok(());
+                }
+                let known = p.index.get(key.as_slice()).map(|v| v.version);
+                // Tombstones are written again when their file goes away.
+                if version == 0
+                    || version > height
+                    || known.is_some_and(|v| {
+                        v > version || (v == version && (p.cold.is_empty() || !deleted))
+                    })
+                {
+                    return Err(Error::internal("out of order or invalid key revision"));
+                }
+                let location = if deleted {
+                    Location::Deleted
+                } else {
+                    Location::Disk(b.clone(), offset)
+                };
+                let key = SharedKey::from(key);
+                if known.is_none() {
+                    p.bytes += weight(&key);
+                    if let Some(ts) = ts {
                         p.record_time(&key, ts);
                     }
-                    p.index.insert(key, Entry { version, location });
-                    Ok(())
-                })?;
-                p.blocks.push(b);
-            }
-            let rows = p
+                }
+                p.index.insert(key, Entry { version, location });
+                Ok(())
+            })?;
+            p.blocks.push(b);
+        }
+        p.live = match stored {
+            Some(day) => day.live,
+            None => p
                 .index
                 .values()
                 .filter(|v| !matches!(v.location, Location::Deleted))
-                .count() as u64;
-            Ok((p, rows))
+                .count() as u64,
         };
-        let parts = image
-            .parts
-            .iter()
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|(&part, segments)| Ok((part, load_part(part, segments)?)))
-            .collect::<Result<Vec<_>>>()?;
-        for (part, (p, rows)) in parts {
-            table.rows += rows;
-            table.parts.insert(part, Arc::new(p));
-        }
+        Ok(LoadedPart(p))
+    }
+    pub(crate) fn load_runs(
+        &mut self,
+        image: &TableImage,
+        height: u64,
+        verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
+    ) -> Result<()> {
+        use rayon::prelude::*;
         let blocks = image
             .runs
             .par_iter()
@@ -1112,19 +1437,277 @@ impl Table {
             })
             .collect::<Result<Vec<_>>>()?;
         for (r, block) in image.runs.iter().zip(blocks) {
-            table.attach(r.clone(), block)?;
+            self.attach(r.clone(), block)?;
         }
-        table.last_write = image.last_write;
-        Ok(table)
+        self.last_write = image.last_write;
+        Ok(())
     }
-    pub(crate) fn occupied(&self, start: i64, end: i64) -> bool {
-        self.parts
+    pub(crate) fn occupied(&self, start: i64, end: i64) -> Result<bool> {
+        for p in self
+            .parts
             .range(start.div_euclid(DAY)..=end.div_euclid(DAY))
-            .any(|(_, p)| {
-                p.index
-                    .keys()
-                    .any(|k| unsigned_time(k).is_some_and(|t| (start..=end).contains(&t)))
+            .map(|(_, p)| p)
+        {
+            let within =
+                |k: &SharedKey| unsigned_time(k).is_some_and(|t| (start..=end).contains(&t));
+            if p.index.keys().any(within) {
+                return Ok(true);
+            }
+            for slice in p.slices(start, end) {
+                if slice
+                    .occupied(&self.schema, start, end)
+                    .map_err(Error::storage)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// Estimated memory of the key index, for time series only. The rows of
+    /// ordinary tables always stay indexed.
+    pub(crate) fn index_size(&self) -> usize {
+        if !self.schema.series {
+            return 0;
+        }
+        self.parts.values().map(|p| p.bytes).sum()
+    }
+    pub(crate) fn has_slices(&self) -> bool {
+        self.schema.series && self.parts.values().any(|p| !p.cold.is_empty())
+    }
+    /// Whether loading has replaced files that the manifest still names.
+    pub(crate) fn converted(&self) -> bool {
+        self.parts.values().any(|p| !p.superseded.is_empty())
+    }
+    /// Files and rows of all slices, and their number.
+    pub(crate) fn slice_totals(&self) -> (u64, u64) {
+        let slices = self.parts.values().flat_map(|p| p.cold.values());
+        slices.fold((0, 0), |(n, rows), s| (n + 1, rows + s.meta.rows))
+    }
+    pub(crate) fn days(&self) -> impl Iterator<Item = i64> {
+        self.parts.keys().copied()
+    }
+    /// The oldest indexed ranges of a day outside of its slices, each of about
+    /// `target` bytes of index memory, until they add up to `need`.
+    pub(crate) fn hot_ranges(
+        &self,
+        day: i64,
+        need: usize,
+        target: usize,
+    ) -> Vec<((i64, i64), usize)> {
+        let mut out = vec![];
+        let Some(p) = self.parts.get(&day).filter(|p| !p.minutes.is_empty()) else {
+            return out;
+        };
+        let average = p.average();
+        let mut open: Option<(i64, i64, usize)> = None;
+        let mut total = 0;
+        let close = |open: &mut Option<(i64, i64, usize)>, out: &mut Vec<_>| {
+            if let Some((first, last, bytes)) = open.take() {
+                let end = last.saturating_mul(MINUTE).saturating_add(MINUTE - 1);
+                out.push(((first.saturating_mul(MINUTE), end), bytes));
+            }
+        };
+        let mut cold = p.cold.values().peekable();
+        for (&minute, keys) in &p.minutes {
+            let start = minute.saturating_mul(MINUTE);
+            // A range must not reach across an existing slice.
+            while cold.next_if(|s| s.meta.end < start).is_some() {
+                close(&mut open, &mut out);
+            }
+            if cold.peek().is_some_and(|s| s.covers(start)) {
+                close(&mut open, &mut out);
+                continue;
+            }
+            if total >= need {
+                break;
+            }
+            let bytes = keys.len() * average;
+            total += bytes;
+            let current = open.get_or_insert((minute, minute, 0));
+            current.1 = minute;
+            current.2 += bytes;
+            if current.2 >= target {
+                close(&mut open, &mut out);
+            }
+        }
+        close(&mut open, &mut out);
+        out
+    }
+    /// Slices with rows that have changed since, and the index memory of those.
+    pub(crate) fn changed_ranges(&self, day: i64) -> Vec<((i64, i64), usize)> {
+        let Some(p) = self.parts.get(&day) else {
+            return vec![];
+        };
+        let average = p.average();
+        p.cold
+            .values()
+            .filter_map(|s| {
+                let (start, end) = (s.meta.start, s.meta.end);
+                let range = start.div_euclid(MINUTE)..=end.div_euclid(MINUTE);
+                let keys: usize = p.minutes.range(range).map(|(_, m)| m.len()).sum();
+                (keys > 0).then_some(((start, end), keys * average))
             })
+            .collect()
+    }
+    /// A range of neighbouring slices worth combining. A row takes part in few
+    /// merges because no slice may dominate the others. A finished day ends up
+    /// in one slice.
+    pub(crate) fn merge_range(&self, day: i64, today: i64, now: SystemTime) -> Option<(i64, i64)> {
+        const FAN: usize = 8;
+        let slices = self.parts.get(&day)?.cold.values().collect::<Vec<_>>();
+        let range = |s: &[&Arc<Slice>]| (s[0].meta.start, s[s.len() - 1].meta.end);
+        let size = |s: &[&Arc<Slice>]| {
+            let rows = s.iter().map(|s| s.meta.rows);
+            (rows.clone().max().unwrap_or(0), rows.sum::<u64>())
+        };
+        if let Some(group) = slices.windows(FAN).find(|w| {
+            let (largest, total) = size(w);
+            largest * 2 <= total
+        }) {
+            return Some(range(group));
+        }
+        let settled = || {
+            slices.iter().flat_map(|s| &s.blocks).all(|b| {
+                b.modified()
+                    .and_then(|time| now.duration_since(time).ok())
+                    .is_some_and(|age| age >= SETTLE)
+            })
+        };
+        let (largest, total) = size(&slices);
+        (day < today && slices.len() > 1 && largest <= total / 10 * 9 && settled())
+            .then(|| range(&slices))
+    }
+    /// Pin everything needed to write a range as one slice at the log index of
+    /// this table. A range has whole minutes and contains any slice it touches.
+    pub(crate) fn rewrite(&self, day: i64, range: (i64, i64), height: u64) -> Option<Rewrite> {
+        let part = self.parts.get(&day)?;
+        let mut table = Self::new((*self.schema).clone());
+        table.schema = self.schema.clone();
+        table.widths = self.widths.clone();
+        table.parts.insert(day, part.clone());
+        Some(Rewrite {
+            table,
+            day,
+            range,
+            height,
+        })
+    }
+    /// Replace a range by its slice, unless it no longer has the same slices.
+    /// Rows that were written in the meantime stay in the index.
+    pub(crate) fn swap(&mut self, done: &Rewritten) -> bool {
+        let (start, end) = done.range;
+        let Some(part) = self.parts.get(&done.day) else {
+            return false;
+        };
+        if self.schema.id != done.id
+            || !part
+                .slices(start, end)
+                .map(Arc::as_ptr)
+                .eq(done.inputs.iter().map(Arc::as_ptr))
+        {
+            return false;
+        }
+        let p = Arc::make_mut(self.parts.get_mut(&done.day).expect("checked day"));
+        for s in &done.inputs {
+            p.cold.remove(&s.meta.start);
+        }
+        p.cold.insert(start, done.slice.clone());
+        let height = done.slice.meta.height;
+        let minutes = start.div_euclid(MINUTE)..=end.div_euclid(MINUTE);
+        let mut gone = vec![];
+        for (&minute, keys) in p.minutes.range(minutes) {
+            let old = keys
+                .iter()
+                .filter(|k| p.index[*k].version <= height)
+                .cloned()
+                .collect::<Vec<_>>();
+            gone.push((minute, old.len() == keys.len(), old));
+        }
+        let count: usize = gone.iter().map(|(_, _, keys)| keys.len()).sum();
+        if count == 0 {
+            return true;
+        }
+        for (minute, all, keys) in &gone {
+            if *all {
+                p.minutes.remove(minute);
+            } else if let Some(left) = p.minutes.get_mut(minute) {
+                for k in keys {
+                    left.remove(k);
+                }
+            }
+        }
+        for k in gone.iter().flat_map(|(_, _, keys)| keys) {
+            p.bytes -= weight(k);
+            p.dirty.remove(k);
+        }
+        if count * 2 > p.index.len() {
+            let left = p.index.iter().filter(|(k, e)| {
+                e.version > height || unsigned_time(k).is_none_or(|t| !(start..=end).contains(&t))
+            });
+            p.index = left.map(|(k, e)| (k.clone(), e.clone())).collect();
+        } else {
+            for k in gone.iter().flat_map(|(_, _, keys)| keys) {
+                p.index.remove(k);
+            }
+        }
+        let mut series = OrdSet::new();
+        let mut previous: &[u8] = &[];
+        for k in p.index.keys() {
+            let prefix = &k[..k.len() - 8];
+            if prefix != previous {
+                let shared = p.series.get(prefix).cloned();
+                series.insert(shared.unwrap_or_else(|| SharedKey::from(prefix)));
+                previous = prefix;
+            }
+        }
+        p.series = series;
+        // Drop files without a current row. A tombstone does not know its file,
+        // so write those that remain once more.
+        let used = p
+            .index
+            .values()
+            .filter_map(|e| e.file())
+            .map(|b| b.meta.hash.clone())
+            .collect::<datafusion::common::HashSet<_>>();
+        let files = p.blocks.len();
+        p.blocks.retain(|b| used.contains(&b.meta.hash));
+        if p.blocks.len() < files {
+            let deleted = p
+                .index
+                .iter()
+                .filter(|(_, e)| matches!(e.location, Location::Deleted));
+            p.dirty.extend(deleted.map(|(k, _)| k.clone()));
+        }
+        true
+    }
+    /// Move the oldest indexed rows of a day that was just loaded into slices.
+    pub(crate) fn shed(
+        &mut self,
+        dir: &Path,
+        day: i64,
+        height: u64,
+        need: usize,
+        target: usize,
+    ) -> Result<()> {
+        let before = self.parts[&day].blocks.clone();
+        for (range, _) in self.hot_ranges(day, need, target) {
+            let job = self
+                .rewrite(day, range, height)
+                .ok_or_else(|| Error::internal("missing day"))?;
+            let done = job.run(dir, &AtomicBool::new(false))?;
+            if !self.swap(&done) {
+                return Err(Error::internal("conflicting time slice"));
+            }
+        }
+        let p = Arc::make_mut(self.parts.get_mut(&day).expect("loaded day"));
+        let left = p.blocks.clone();
+        p.superseded.extend(
+            before
+                .into_iter()
+                .filter(|b| !left.iter().any(|l| Arc::ptr_eq(l, b))),
+        );
+        Ok(())
     }
     /// Persist pending rows and merge small files. The choice of files is local
     /// to this node. Keys, versions and tombstones stay the same, so replicas
@@ -1147,6 +1730,11 @@ impl Table {
                 && day < today
                 && part.settled(now)
                 && budget.take(part.index.len());
+            if !part.superseded.is_empty() {
+                let mut part = (**part).clone();
+                part.superseded.clear();
+                out.parts.insert(day, Arc::new(part));
+            }
             if part.dirty.is_empty() && !compact && !finished {
                 continue;
             }
@@ -1212,6 +1800,7 @@ impl Table {
                 updated.blocks.push(file);
             }
             updated.dirty.clear();
+            updated.superseded.clear();
             out.parts.insert(day, Arc::new(updated));
         }
         Ok(out)
@@ -1228,22 +1817,106 @@ impl Table {
                     continue;
                 }
                 let mut next = persisted.clone();
+                // Rows that the checkpoint moved to a slice stay there. Then
+                // the other maps have to follow the reduced index.
+                let same = current.cold.len() == persisted.cold.len()
+                    && current
+                        .cold
+                        .values()
+                        .zip(persisted.cold.values())
+                        .all(|(a, b)| Arc::ptr_eq(a, b));
                 for k in &current.dirty {
                     let e = &current.index[k];
                     if e.version > height {
                         let p = Arc::make_mut(&mut next);
-                        p.invalidate_proof(self.schema.series.then(|| unsigned_time(k)).flatten());
-                        p.index.insert(k.clone(), e.clone());
+                        let ts = self.schema.series.then(|| unsigned_time(k)).flatten();
+                        p.invalidate_proof(ts);
+                        if p.index.insert(k.clone(), e.clone()).is_none() {
+                            p.bytes += weight(k);
+                            if !same && let Some(ts) = ts {
+                                p.record_time(k, ts);
+                            }
+                        }
                         p.dirty.insert(k.clone());
                     }
                 }
-                if self.schema.series {
-                    Arc::make_mut(&mut next).minutes = current.minutes.clone();
-                    Arc::make_mut(&mut next).series = current.series.clone();
+                let p = Arc::make_mut(&mut next);
+                p.live = current.live;
+                if self.schema.series && same {
+                    p.minutes = current.minutes.clone();
+                    p.series = current.series.clone();
                 }
                 self.parts.insert(day, next);
             }
         }
+    }
+}
+
+/// A pinned day of one table to write a range of it as a slice.
+pub(crate) struct Rewrite {
+    table: Table,
+    day: i64,
+    range: (i64, i64),
+    height: u64,
+}
+/// A finished slice that is not part of its table yet.
+pub(crate) struct Rewritten {
+    id: String,
+    day: i64,
+    range: (i64, i64),
+    inputs: Vec<Arc<Slice>>,
+    pub slice: Arc<Slice>,
+}
+impl Rewrite {
+    pub fn run(&self, dir: &Path, cancel: &AtomicBool) -> Result<Rewritten> {
+        let part = &self.table.parts[&self.day];
+        let (start, end) = self.range;
+        let inputs = part.slices(start, end).cloned().collect::<Vec<_>>();
+        if inputs
+            .iter()
+            .any(|s| s.meta.start < start || s.meta.end > end)
+        {
+            return Err(Error::internal("time slice across a range"));
+        }
+        for block in inputs.iter().flat_map(|s| &s.blocks) {
+            block.confirm()?;
+        }
+        let minutes = start.div_euclid(MINUTE)..=end.div_euclid(MINUTE);
+        let mut keys = part
+            .minutes
+            .range(minutes)
+            .flat_map(|(_, m)| m.iter())
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        let hot = keys.into_iter().map(|k| (k, &part.index[k]));
+        let mut out = Builder::new(dir, &self.table.schema, self.range, self.height);
+        for source in hot.clone().filter_map(|(_, e)| e.file()) {
+            source.confirm()?;
+        }
+        self.table.merged(part, self.range, hot, &mut |rows| {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::unavailable("time slice cancelled"));
+            }
+            let items = rows
+                .iter()
+                .map(|r| DiskRow {
+                    key: &r.key,
+                    version: r.version,
+                    row: (!r.deleted).then_some(r.row.as_slice()),
+                })
+                .collect::<Vec<_>>();
+            out.append(&items)
+        })?;
+        let slice = out
+            .finish()?
+            .ok_or_else(|| Error::internal("empty time slice"))?;
+        Ok(Rewritten {
+            id: self.table.schema.id.clone(),
+            day: self.day,
+            range: self.range,
+            inputs,
+            slice: Arc::new(slice),
+        })
     }
 }
 

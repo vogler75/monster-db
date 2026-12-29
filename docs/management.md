@@ -116,7 +116,7 @@ Secure nodes need the `Authorization` header. A download requires `DATA_EXPORT`,
 
 A time series shows its live rows per UTC year, month or day, including writes that are still pending. Select a year or month to open it. **Automatic** picks the interval from the covered time. `rowHistogram` returns the same counts and omits empty periods. A result has at most 1,000 periods.
 
-Counts come from the key index and the bulk manifest. The time column is read only for bulk files that cross a period boundary, and those counts are kept in memory. The first daily view of a large bulk history can therefore take longer.
+Counts come from the state of each day and the bulk manifest. The time column is read only for bulk files that cross a period boundary, and those counts are kept in memory. The first daily view of a large bulk history can therefore take longer.
 
 ## Export a time range
 

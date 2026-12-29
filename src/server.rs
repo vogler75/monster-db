@@ -969,11 +969,14 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     services.spawn(maintenance(app));
     services.spawn(integrity(node.clone()));
     services.spawn(tag_indexes(node.clone()));
+    services.spawn(crate::slices::keep_limit(node.clone()));
+    services.spawn(crate::slices::merge(node.clone()));
     services.spawn(crate::management::monitor(node.clone()));
     let result = tokio::select! {
         result=services.join_next()=>result.expect("server task")?,
         result=stop_signal()=>result,
     };
+    node.store.slices.close();
     services.shutdown().await;
     node.raft.shutdown().await?;
     result?;

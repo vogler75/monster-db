@@ -22,6 +22,8 @@ storage:
   scrub_seconds: 86400
   # quick checks only file sizes at startup and verifies checksums in the background.
   startup_verification: full
+  # Memory for the key index of time series. Older rows stay in files beyond it.
+  index_memory_bytes: 1073741824
   snapshot_bytes_per_second: 33554432
 # The last SQL, InfluxQL and PromQL statements, shown by monsterdb.query_log. 0 turns the log off.
 query_log:

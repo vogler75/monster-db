@@ -53,6 +53,10 @@ async fn same(nodes: &[Replica]) -> Arc<State> {
 }
 /// Three nodes with their own directories below `dir`.
 async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
+    limited(dir, [1 << 30; 3]).await
+}
+/// The same with the memory for the key index of each node.
+async fn limited(dir: &Path, limits: [u64; 3]) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
     let mut listeners = vec![];
     let mut peers = BTreeMap::new();
     for id in 1..=3 {
@@ -108,6 +112,7 @@ async fn cluster(dir: &Path) -> (Vec<Replica>, Vec<JoinHandle<()>>) {
             snapshot_bytes_per_second: 32 << 20,
             scrub_seconds: 86_400,
             startup_verification: Default::default(),
+            index_memory_bytes: limits[pos],
             test_controls: false,
         };
         let client = monsterdb::tls::Channels::new(&cfg).unwrap().client;
@@ -302,5 +307,77 @@ async fn quorum_snapshot_catchup_and_recovery() {
     nodes[l].net.isolated.store(false, Ordering::Release);
     sleep(Duration::from_secs(1)).await;
     same(&nodes).await;
+    stop(nodes, tasks).await;
+}
+
+/// Nodes with different limits keep different rows in memory. They must agree
+/// on every commit, comparison and snapshot anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn replicas_with_different_index_limits_stay_equal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nodes, tasks) = limited(dir.path(), [2 << 20, 1 << 20, 1 << 30]).await;
+    let jobs = nodes
+        .iter()
+        .flat_map(|n| {
+            [
+                tokio::spawn(monsterdb::slices::keep_limit(n.clone())),
+                tokio::spawn(monsterdb::slices::merge(n.clone())),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let l = leader(&nodes).await;
+    let lagging = (l + 1) % 3;
+    let batch = |round: i64| {
+        let mut lines = String::new();
+        for i in 0..200 {
+            lines += &format!("m,k=k{} v={i}i {}\n", i % 7, round * 400 + i);
+        }
+        // A correction and a new late point far behind.
+        lines += &format!("m,k=k1 v=-1i {}\nm,k=late v=1i {round}\n", round * 200 + 1);
+        lines
+    };
+    for round in 0..60 {
+        write(&nodes[l], &batch(round)).await;
+    }
+    same(&nodes).await;
+    nodes[lagging].net.isolated.store(true, Ordering::Release);
+    for round in 60..90 {
+        write(&nodes[l], &batch(round)).await;
+    }
+    nodes[l].checkpoint(false).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        let height = nodes[lagging].store.state.load().index;
+        while nodes[l]
+            .metrics()
+            .purged
+            .is_none_or(|id| id.index <= height)
+        {
+            sleep(Duration::from_millis(40)).await
+        }
+    })
+    .await
+    .unwrap();
+    nodes[lagging].net.isolated.store(false, Ordering::Release);
+    caught_up(&nodes[lagging], &nodes[l]).await;
+    assert!(nodes[lagging].store.installed.load(Ordering::Acquire) > 0);
+    write(&nodes[l], &batch(90)).await;
+    same(&nodes).await;
+    // The limit holds soon after the last write.
+    timeout(Duration::from_secs(20), async {
+        for (node, limit) in nodes.iter().zip([2 << 20, 1 << 20]) {
+            while node.store.state.load().index_size() > limit / 4 * 3 {
+                sleep(Duration::from_millis(50)).await
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let slices = |i: usize| nodes[i].store.state.load().slice_totals().0;
+    assert!(slices(0) > 0 && slices(1) > 0);
+    same(&nodes).await;
+    for job in jobs {
+        assert!(!job.is_finished());
+        job.abort();
+    }
     stop(nodes, tasks).await;
 }

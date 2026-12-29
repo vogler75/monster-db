@@ -72,6 +72,7 @@ const metrics = {
   queryP95Ms: ["Query p95", " ms", number],
   activeQueries: ["Active queries", "", number],
   memoryBytes: ["Process memory", "", bytes],
+  indexBytes: ["Time series index", "", bytes],
 }
 function login(message) {
   // Stops the periodic refresh from drawing over the form.

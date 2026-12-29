@@ -77,7 +77,8 @@ pub fn merge_batch(
                 old[i] = std::mem::take(&mut row[i]);
             }
         } else {
-            if table.is_some_and(|t| t.exists(&key)) {
+            // Points in a time slice are looked up together below.
+            if table.is_some_and(|t| t.indexed(&key) != Some(false)) {
                 let cols = source_fields
                     .iter()
                     .copied()
@@ -95,6 +96,8 @@ pub fn merge_batch(
         }
     }
     if let Some(t) = table {
+        let prior = t.prior(missing.keys())?;
+        missing.retain(|k, _| t.exists_with(&prior, k));
         let mut projections = BTreeMap::<Vec<usize>, Vec<Key>>::new();
         for (k, cols) in missing {
             if !cols.is_empty() {

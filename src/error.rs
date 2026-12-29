@@ -38,6 +38,11 @@ impl Error {
     pub fn internal(e: impl std::fmt::Display) -> Self {
         Self::new("XX000", e.to_string())
     }
+    /// Stored rows could not be read. A replica must not treat this as the
+    /// outcome of a committed command.
+    pub fn storage(e: impl std::fmt::Display) -> Self {
+        Self::new("58030", e.to_string())
+    }
     pub fn missing(table: &str) -> Self {
         Self::new("42P01", format!("unknown table or measurement {table}"))
     }
@@ -67,7 +72,7 @@ impl Error {
             "28000" => 401,
             "READ_ONLY" | "40001" | "23505" | "42P07" => 409,
             "54000" => 413,
-            "XX000" => 500,
+            "XX000" | "58030" => 500,
             _ => 400,
         }
     }

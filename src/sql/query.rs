@@ -1043,7 +1043,7 @@ mod tests {
             })
             .unwrap();
         let key = table.schema.key(&newest).unwrap();
-        table.put(&key, None, 2);
+        table.put(&key, None, 2).unwrap();
         let times = |name: &str| {
             let mut times = table
                 .scan(&Filter::default(), &[tag, time])

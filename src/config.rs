@@ -274,6 +274,8 @@ pub struct Config {
     pub snapshot_bytes_per_second: u64,
     pub scrub_seconds: u64,
     pub startup_verification: StartupVerification,
+    /// Memory for the key index of time series.
+    pub index_memory_bytes: u64,
     pub test_controls: bool,
 }
 /// Failure detection between the voters of a majority cluster. Use the same
@@ -326,6 +328,9 @@ fn checkpoint_interval() -> u64 {
 }
 fn retention() -> u64 {
     512
+}
+fn index_memory() -> u64 {
+    1 << 30
 }
 fn checkpoint_seconds() -> u64 {
     30
@@ -614,6 +619,11 @@ impl Config {
         if !(1..=604_800).contains(&self.scrub_seconds) {
             return Err(Error::invalid(
                 "scrub_seconds must be between 1 second and 7 days",
+            ));
+        }
+        if !(1 << 20..=1 << 40).contains(&self.index_memory_bytes) {
+            return Err(Error::invalid(
+                "index_memory_bytes must be between 1 MiB and 1 TiB",
             ));
         }
         if self.checkpoint_interval == 0

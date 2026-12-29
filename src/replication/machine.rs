@@ -127,7 +127,10 @@ impl Manifest {
         verify: &(dyn Fn(&crate::storage::Segment) -> crate::error::Result<PathBuf> + Sync),
     ) -> io::Result<Package> {
         self.check(disk)?;
-        let state = self.image.load_with(&disk.tables(), verify).map_err(err)?;
+        let state = self
+            .image
+            .load_with(&disk.tables(), disk.index_limit, verify)
+            .map_err(err)?;
         Ok(Package {
             manifest: Arc::new(self),
             state: Arc::new(state),
@@ -155,6 +158,7 @@ struct Header {
 }
 pub struct Store {
     pub(crate) work: crate::activity::Background,
+    pub(crate) slices: crate::slices::Slices,
     pub disk: Arc<Disk>,
     pub state: ArcSwap<State>,
     header: Mutex<Header>,
@@ -248,6 +252,7 @@ impl Store {
         }
         Ok(Arc::new(Self {
             work: Default::default(),
+            slices: Default::default(),
             disk,
             state: ArcSwap::new(state),
             header: Mutex::new(Header {
@@ -314,9 +319,12 @@ impl Store {
             self.state.store(active);
         }
         self.checkpoint.store(height, Ordering::Release);
+        // Also keep slices that only the next checkpoint will take.
+        let waiting = self.slices.finished.lock().clone();
         let live = p
             .state
             .files()
+            .chain(waiting.iter().flat_map(|f| &f.done.slice.blocks))
             .map(|b| b.path.clone())
             .collect::<HashSet<_>>();
         if let Some(old) = h.current.replace(p) {
@@ -364,7 +372,24 @@ impl Store {
         };
         let flushed = pinned.pending_bytes;
         let cluster = self.disk.cluster.clone();
+        // Background work has written these slices. Those that no longer fit
+        // are left to the next clean-up of retired files.
+        let finished = self.slices.finished.lock().clone();
+        let taken = finished.clone();
+        let store = self.clone();
         let p = tokio::task::spawn_blocking(move || -> io::Result<Package> {
+            let mut pinned = pinned;
+            for f in &finished {
+                let state = Arc::make_mut(&mut pinned);
+                if !f.valid(&store) || !state.swap(f) {
+                    // Remove its files with the next checkpoint.
+                    store.slices.finished.lock().retain(|o| !Arc::ptr_eq(o, f));
+                    let mut header = store.header.lock();
+                    for block in &f.done.slice.blocks {
+                        header.retired.entry(block.path.clone()).or_default();
+                    }
+                }
+            }
             let (persisted, image) = pinned
                 .checkpoint_with_workers(&dir, compact, workers)
                 .map_err(err)?;
@@ -387,6 +412,10 @@ impl Store {
         tokio::task::spawn_blocking(move || store.publish(snapshot, false, flushed))
             .await
             .map_err(err)??;
+        self.slices
+            .finished
+            .lock()
+            .retain(|f| !taken.iter().any(|t| Arc::ptr_eq(f, t)));
         self.compaction_published.store(request, Ordering::Release);
         drop(guard);
         Ok(p)
@@ -445,6 +474,7 @@ impl RaftStateMachine<Types> for Machine {
             let id = entry.log_id;
             let store = self.0.clone();
             let journal = store.disk.active.is_some();
+            let sliced = store.state.load().has_slices();
             let apply = move || {
                 let mut h = store.header.lock();
                 if let Some(last) = h.meta.last_log_id
@@ -465,13 +495,15 @@ impl RaftStateMachine<Types> for Machine {
                         next.index = id.index
                     }
                     EntryPayload::Normal(cmd) => {
+                        let rejected =
+                            matches!(cmd.changes.as_slice(), [crate::engine::Change::Reject(_)]);
                         result = next.apply(&cmd, id.index);
                         // A read failure while merging a persisted point or
                         // verifying an ACK must never become a skipped batch.
                         // Keep the WAL and stop before advancing the checkpoint.
-                        if journal
-                            && let Err(e) = &result
-                            && e.code == "XX000"
+                        if let Err(e) = &result
+                            && !rejected
+                            && (e.code == "58030" || journal && e.code == "XX000")
                         {
                             store.disk.fault.get_or_init(|| e.to_string());
                             return Err(err(e));
@@ -487,8 +519,9 @@ impl RaftStateMachine<Types> for Machine {
                 store.state.store(state);
                 Ok(result)
             };
-            let response = if journal {
-                // Active-active merges may read existing Parquet pages. The
+            let response = if journal || sliced {
+                // Active-active merges and changes of rows outside the memory
+                // index may read existing Parquet pages. The
                 // state-machine sequencer still publishes exactly one frame.
                 tokio::task::spawn_blocking(apply).await.map_err(err)??
             } else {
