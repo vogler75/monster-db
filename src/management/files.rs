@@ -1,6 +1,9 @@
 //! Storage details of one table: row counts over time, file layout and download.
-use super::{Error, Identity, J, Result, State, catalog, json, str_field};
-use crate::{auth, schema::DAY, server::App, sql::session::Backend};
+use super::{Error, Identity, J, Result, State, catalog, json, pagination, str_field};
+use crate::{
+    auth, engine::Database, schema::DAY, server::App, sql::session::Backend, table::SegmentInfo,
+    table::Table, value,
+};
 use axum::{
     body::Body,
     extract::{Path, State as AxumState},
@@ -9,7 +12,7 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, NaiveDate};
 use futures::TryStreamExt;
-use std::{fs::File, ops::RangeInclusive, sync::Arc};
+use std::{cmp::Reverse, fs::File, ops::RangeInclusive, sync::Arc};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 const MAX_BUCKETS: usize = 1000;
@@ -68,6 +71,113 @@ pub(crate) fn days(within: &str) -> Result<RangeInclusive<i64>> {
     };
     let day = |d: NaiveDate| i64::from(d.num_days_from_ce()) - 719_163;
     Ok(day(start)..=day(end) - 1)
+}
+
+/// Files whose time bounds touch the period `within`, or all files.
+fn select(db: &Database, table: &Table, args: &J) -> Result<Vec<SegmentInfo>> {
+    let range = args["within"].as_str().map(days).transpose()?;
+    Ok(db
+        .segments(table)
+        .filter(|file| {
+            range.as_ref().is_none_or(|days| {
+                file.bounds.is_some_and(|(start, end)| {
+                    start.div_euclid(DAY) <= *days.end() && end.div_euclid(DAY) >= *days.start()
+                })
+            })
+        })
+        .collect())
+}
+fn times(bounds: Option<(i64, i64)>) -> (Option<String>, Option<String>) {
+    bounds
+        .map(|(start, end)| (value::timestamp(start), value::timestamp(end)))
+        .unzip()
+}
+fn entry(db: &Database, table: &Table, file: &SegmentInfo) -> J {
+    let (min, max) = times(file.bounds);
+    json!({
+        "databaseName": db.name, "tableName": table.schema.name,
+        "fileName": file.file_name, "source": file.source,
+        "rowCount": file.rows.to_string(), "sizeBytes": file.bytes.to_string(),
+        "minTime": min, "maxTime": max,
+    })
+}
+/// One page plus totals of all listed files.
+fn listing(files: &[SegmentInfo], items: Vec<J>, info: J) -> J {
+    let bounds = files
+        .iter()
+        .filter_map(|f| f.bounds)
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    let (min, max) = times(bounds);
+    json!({
+        "items": items, "pageInfo": info, "totalCount": files.len().to_string(),
+        "totalBytes": files.iter().map(|f| f.bytes).sum::<u64>().to_string(),
+        "totalRows": files.iter().map(|f| f.rows as u64).sum::<u64>().to_string(),
+        "minTime": min, "maxTime": max,
+    })
+}
+/// Files by start time. Files without time bounds come last.
+pub(super) fn list(s: &State, id: &Identity, args: &J) -> Result<J> {
+    let (db, table) = catalog::find_table(s, id, str_field(args, "tableId")?)?;
+    let mut files = select(db, table, args)?;
+    let exact = match (args["minTime"].as_str(), args["maxTime"].as_str()) {
+        (None, None) => None,
+        (Some(min), Some(max)) => Some((value::parse_time(min)?, value::parse_time(max)?)),
+        _ => return Err(Error::invalid("pass both minTime and maxTime")),
+    };
+    if exact.is_some() {
+        files.retain(|file| file.bounds == exact);
+    }
+    let key = |f: &SegmentInfo| (f.bounds.is_none(), f.bounds, f.file_name.clone());
+    files.sort_by_cached_key(key);
+    let scope = format!(
+        "segments/{}/{}/{exact:?}",
+        table.schema.id,
+        args["within"].as_str().unwrap_or_default()
+    );
+    let (range, info) = pagination::seek(id, &scope, &files, args, key)?;
+    let items = files[range].iter().map(|f| entry(db, table, f)).collect();
+    Ok(listing(&files, items, info))
+}
+
+/// Groups by descending end time. Undated files follow, one per group.
+type GroupKey = (bool, Reverse<Option<(i64, i64)>>, String);
+fn group_key(file: &SegmentInfo) -> GroupKey {
+    let name = match file.bounds {
+        Some(_) => String::new(),
+        None => file.file_name.clone(),
+    };
+    let newest = file.bounds.map(|(start, end)| (end, start));
+    (file.bounds.is_none(), Reverse(newest), name)
+}
+/// Rows are sorted by series before time, so all files of one checkpoint or
+/// slice usually cover the same period. Page over groups of such files.
+pub(super) fn groups(s: &State, id: &Identity, args: &J) -> Result<J> {
+    let (db, table) = catalog::find_table(s, id, str_field(args, "tableId")?)?;
+    let mut files = select(db, table, args)?;
+    files.sort_by_cached_key(group_key);
+    let groups = files
+        .chunk_by(|a, b| group_key(a) == group_key(b))
+        .collect::<Vec<_>>();
+    let scope = format!(
+        "segmentGroups/{}/{}",
+        table.schema.id,
+        args["within"].as_str().unwrap_or_default()
+    );
+    let (range, info) = pagination::seek(id, &scope, &groups, args, |g| group_key(&g[0]))?;
+    let items = groups[range]
+        .iter()
+        .map(|group| {
+            let (min, max) = times(group[0].bounds);
+            let single = (group.len() == 1).then(|| entry(db, table, &group[0]));
+            json!({
+                "fileCount": group.len().to_string(),
+                "rowCount": group.iter().map(|f| f.rows as u64).sum::<u64>().to_string(),
+                "sizeBytes": group.iter().map(|f| f.bytes).sum::<u64>().to_string(),
+                "minTime": min, "maxTime": max, "file": single,
+            })
+        })
+        .collect();
+    Ok(listing(&files, items, info))
 }
 
 /// Files per year, or per month or day inside `within`. A file crossing a
@@ -404,6 +514,103 @@ mod tests {
         }
         let expected = [0, 3600, 7200, 90000].map(|s| crate::value::timestamp(s * 1_000_000_000));
         assert_eq!(starts, expected);
+        Ok(())
+    }
+    #[test]
+    fn pages_continue_while_files_change() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let id = Identity {
+            id: "reader".into(),
+            role: Access::Reader,
+            databases: vec!["lab".into()],
+        };
+        let mut index = 0;
+        let mut write = |state: &mut State, lines: &str| -> Result<()> {
+            index += 1;
+            let cmd = crate::ingest::prepare(state, "lab", lines, "s", 0)?;
+            state.apply(&cmd, index)?;
+            *state = state.checkpoint(dir.path(), false)?.0;
+            Ok(())
+        };
+        // One file per day.
+        for day in [1, 2, 3, 4] {
+            write(&mut state, &format!("s v=1 {}", day * 86_400))?;
+        }
+        let table = state.table("lab", "s")?.schema.id.clone();
+        let day = |n: i64| value::timestamp(n * DAY);
+        let starts = |page: &J| {
+            let items = page["items"].as_array().unwrap();
+            items
+                .iter()
+                .map(|f| f["minTime"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let args = json!({"tableId": table, "first": 2});
+        let files = catalog::query(&state, &id, "segments", &args)?;
+        let groups = catalog::query(&state, &id, "segmentGroups", &args)?;
+        assert_eq!(starts(&files), [day(1), day(2)]);
+        assert_eq!(starts(&groups), [day(4), day(3)]);
+        // Files appear on both ends of the list between two pages.
+        write(&mut state, "s v=1 0\ns v=1 432000")?;
+        for (op, first, expected) in [
+            ("segments", files, [day(3), day(4)]),
+            ("segmentGroups", groups, [day(2), day(1)]),
+        ] {
+            let mut next = args.clone();
+            next["after"] = first["pageInfo"]["endCursor"].clone();
+            let page = catalog::query(&state, &id, op, &next)?;
+            assert_eq!(starts(&page), expected, "{op}");
+            assert_eq!(page["pageInfo"]["hasNextPage"], true);
+            assert_eq!(page["totalCount"], "6");
+            next["after"] = json!("e30.AAAA");
+            let error = catalog::query(&state, &id, op, &next).unwrap_err();
+            assert_eq!(error.code, "STALE_CURSOR");
+        }
+        Ok(())
+    }
+    #[test]
+    fn files_with_the_same_range_form_one_group() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let id = Identity {
+            id: "reader".into(),
+            role: Access::Reader,
+            databases: vec!["lab".into()],
+        };
+        // More series than rows per file, all at the same time.
+        let lines = (0..70_000)
+            .map(|i| format!("s,n={i} v=1 86400"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (index, lines) in [(1, "s,n=0 v=1 0"), (2, &lines)] {
+            let cmd = crate::ingest::prepare(&state, "lab", lines, "s", 0)?;
+            state.apply(&cmd, index)?;
+            state = state.checkpoint(dir.path(), false)?.0;
+        }
+        let table = state.table("lab", "s")?.schema.id.clone();
+        let args = json!({"tableId": table, "first": 2});
+        let page = catalog::query(&state, &id, "segmentGroups", &args)?;
+        assert_eq!(page["pageInfo"]["hasNextPage"], false);
+        assert_eq!(page["totalCount"], "4");
+        let (group, single) = (&page["items"][0], &page["items"][1]);
+        assert_eq!(group["fileCount"], "3");
+        assert_eq!(group["rowCount"], "70000");
+        assert_eq!(group["file"], J::Null);
+        assert_eq!(single["fileCount"], "1");
+        assert_eq!(single["file"]["rowCount"], "1");
+        // The bounds of the group select its files, page by page.
+        let mut args = args;
+        args["minTime"] = group["minTime"].clone();
+        assert!(catalog::query(&state, &id, "segments", &args).is_err());
+        args["maxTime"] = group["maxTime"].clone();
+        let first = catalog::query(&state, &id, "segments", &args)?;
+        assert_eq!(first["totalCount"], "3");
+        assert_eq!(first["totalBytes"], group["sizeBytes"]);
+        args["after"] = first["pageInfo"]["endCursor"].clone();
+        let last = catalog::query(&state, &id, "segments", &args)?;
+        assert_eq!(last["items"].as_array().unwrap().len(), 1);
+        assert_eq!(last["pageInfo"]["hasNextPage"], false);
         Ok(())
     }
     fn state_file(s: &State) -> Result<String> {

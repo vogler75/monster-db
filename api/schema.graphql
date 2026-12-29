@@ -46,9 +46,23 @@ type Query {
   """
   Parquet files referenced by this table on the responding node.
   A year YYYY, month YYYY-MM or day YYYY-MM-DD selects files whose time bounds touch it.
-  Files are sorted by minTime. Files without time bounds come last.
+  minTime and maxTime together select files with exactly these bounds, for example those of one group.
+  Files are sorted by minTime, maxTime and name. Files without time bounds come last.
+  A cursor stays valid while files are added, merged or removed. The next page continues after its position.
   """
-  segments(tableId: ID!, first: Int! = 50, after: String, within: String): SegmentPage!
+  segments(
+    tableId: ID!
+    first: Int! = 50
+    after: String
+    within: String
+    minTime: Instant
+    maxTime: Instant
+  ): SegmentPage!
+  """
+  The files of segments with the same time bounds combined, newest maxTime first.
+  Files without time bounds come last, each in its own group. Cursors behave as in segments.
+  """
+  segmentGroups(tableId: ID!, first: Int! = 50, after: String, within: String): SegmentGroupPage!
   "File totals per year, or per month or day inside a year or month. A file crossing a boundary counts in each period."
   segmentPeriods(tableId: ID!, within: String): SegmentPeriods!
   "Row groups and column sizes of one file listed by segments."
@@ -411,6 +425,27 @@ type SegmentPage {
   totalRows: UInt64!
   minTime: Instant
   maxTime: Instant
+}
+
+type SegmentGroupPage {
+  items: [SegmentGroup!]!
+  pageInfo: PageInfo!
+  "Files in all groups, not the number of groups."
+  totalCount: UInt64!
+  totalBytes: UInt64!
+  totalRows: UInt64!
+  minTime: Instant
+  maxTime: Instant
+}
+
+type SegmentGroup {
+  fileCount: UInt64!
+  rowCount: UInt64!
+  sizeBytes: UInt64!
+  minTime: Instant
+  maxTime: Instant
+  "The file of a group with only one. Otherwise null, use segments with minTime and maxTime."
+  file: Segment
 }
 
 type SegmentPeriods {

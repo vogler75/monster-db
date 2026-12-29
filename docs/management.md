@@ -70,9 +70,16 @@ A resolved SQL template covers all qualifying signals. Keep its parameters separ
 
 ## Parquet files per table
 
-Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. **Influx databases** lists the names created with `CREATE INFLUX DATABASE`. Select one to see its table or query. A table shows the names that use it, which must be dropped before the table. The table list shows compressed Parquet bytes. The **Parquet files** section is collapsed and shows the number of files and their size. Open it to browse them.
+Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. **Influx databases** lists the names created with `CREATE INFLUX DATABASE`. Select one to see its table or query. A table shows the names that use it, which must be dropped before the table. The table list shows compressed Parquet bytes. The **Parquet files** section at the bottom is collapsed and shows the number of files and their size. Open it to browse them.
 
-With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them by start time with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
+With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them, newest first, with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
+
+Files with the same time range share one row with their number, total rows and total size. Select it to see the files. Such files are normal and hold different data:
+
+- Rows are sorted by series first and then by time, and are split into files by row count. The files of one checkpoint therefore cover the same period with different series.
+- Checkpoints merge older data into slices of a day. Each file of a slice shows the time range of the whole slice, not its own first and last point.
+
+You can page through the list while data is written. Files that are merged in the meantime can move or disappear. If a page cannot be loaded, the current one stays visible and **Reload files** starts again at the first page.
 
 Run this SQL in the database that owns the table.
 
@@ -84,7 +91,7 @@ WHERE table_name = 'readings'
 ORDER BY min_time, file_name;
 ```
 
-For GraphQL use the table ID from `ExploreDatabase`. The [TableSegments example](../api/examples/dashboard.graphql) requests 25 files per page.
+For GraphQL use the table ID from `ExploreDatabase`. The [TableSegments example](../api/examples/dashboard.graphql) requests 25 files per page, sorted by start time.
 
 ```graphql
 query Storage($id: ID!, $after: String) {
@@ -96,7 +103,9 @@ query Storage($id: ID!, $after: String) {
 }
 ```
 
-Pass `endCursor` as `after` while `hasNextPage` is true. Restart from the first page on `STALE_CURSOR`. Totals cover all pages.
+Pass `endCursor` as `after` while `hasNextPage` is true. A cursor holds the position of the last file, so it stays valid while checkpoints and merges change the list. It belongs to one user, table and filter. Any other use returns `STALE_CURSOR`. Totals cover all pages.
+
+`segmentGroups` returns the rows of the console, with files of the same time range combined and the newest first. A group with a single file includes it as `file`. For the files of a larger group, pass its `minTime` and `maxTime` to `segments`. In both queries `totalCount` counts files.
 
 Pass `within` as `YYYY`, `YYYY-MM` or `YYYY-MM-DD` to select files whose time bounds touch that UTC period. `segmentPeriods` returns the totals per year, or per month or day inside `within`. A file that crosses a boundary counts in each period it touches. `undatedCount` counts files without time bounds.
 

@@ -71,8 +71,19 @@ query SegmentPeriods($id: ID!, $within: String) {
   }
 }
 
-query TableSegments($id: ID!, $after: String, $within: String) {
-  segments(tableId: $id, first: 25, after: $after, within: $within) {
+query TableSegmentGroups($id: ID!, $after: String, $within: String) {
+  segmentGroups(tableId: $id, first: 25, after: $after, within: $within) {
+    totalCount totalBytes totalRows minTime maxTime
+    items {
+      fileCount rowCount sizeBytes minTime maxTime
+      file { fileName source rowCount sizeBytes minTime maxTime }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+
+query TableSegments($id: ID!, $after: String, $within: String, $minTime: Instant, $maxTime: Instant) {
+  segments(tableId: $id, first: 25, after: $after, within: $within, minTime: $minTime, maxTime: $maxTime) {
     totalCount totalBytes totalRows minTime maxTime
     items { fileName source rowCount sizeBytes minTime maxTime }
     pageInfo { hasNextPage endCursor }

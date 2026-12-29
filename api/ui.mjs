@@ -503,11 +503,84 @@ try {
       await click("All files", folder)
       await click("List files", folder)
       await folder.getByText("Page 1").waitFor()
+      // A checkpoint between two pages changes the list, not the position.
+      const firstFile = at(".parquet-files .file").first()
+      assert.equal(await firstFile.innerText(), "2025-04-30 00:00:00")
+      const day = (i) => 1735689600 + i * 86400
+      await follower.lp("daily,machine=M7 value=1 " + day(120), "s", "console_lab")
+      await follower.persist()
+      await click("Next", folder)
+      await folder.getByText("Page 2").waitFor()
+      await folder.getByText("121 files · 121 stored rows").waitFor()
+      assert.equal(await firstFile.innerText(), "2025-04-05 00:00:00")
+      // A rejected cursor keeps the page, and reloading stays in the list.
+      const reject = (route) => {
+        const body = route.request().postDataJSON()
+        if (body.operationName !== "TableSegmentGroups" || !body.variables.after) return route.continue()
+        body.variables.after = "e30.AAAA"
+        return route.continue({ postData: JSON.stringify(body) })
+      }
+      await page.route("**/graphql", reject)
+      await click("Next", folder)
+      await folder.getByRole("alert").getByText("invalid or expired cursor").waitFor()
+      await folder.getByText("Page 2").waitFor()
+      assert.equal(await firstFile.innerText(), "2025-04-05 00:00:00")
+      await page.unroute("**/graphql", reject)
+      await click("Next", folder)
+      await folder.getByText("Page 3").waitFor()
+      assert.equal(await folder.getByRole("alert").count(), 0)
+      await page.route("**/graphql", reject)
+      await click("Next", folder)
+      await folder.getByRole("alert").waitFor()
+      await page.unroute("**/graphql", reject)
+      await click("Reload files", folder)
+      await folder.getByText("Page 1").waitFor()
+      assert.equal(await firstFile.innerText(), "2025-05-01 00:00:00")
+      console.info("PASS Parquet file pages across a checkpoint and a rejected cursor")
       await label("Count rows").selectOption("MONTH")
-      await shown("2025-04 UTC")
+      await shown("2025-05 UTC")
       await at(".bars svg").press("Enter")
-      await folder.getByText("30 files · 30 stored rows").waitFor()
+      await folder.getByText("1 file · 1 stored rows").waitFor()
       await snap("files")
+      // Four series fill two files. Each file holds two complete series.
+      const wide = Array.from(
+        { length: 65536 },
+        (_, i) => `grouped,machine=M${i >> 14} value=1 ${1735689600 + (i & 16383)}`
+      )
+      for (let i = 0; i < wide.length; i += 8192)
+        await follower.lp(wide.slice(i, i + 8192).join("\n"), "s", "console_lab")
+      await follower.persist()
+      await nav("Overview")
+      await nav("Databases")
+      await label("Database").selectOption({ label: "console_lab" })
+      await click("grouped")
+      await folder.getByText("2 files ·").first().waitFor()
+      await folder.locator("summary").click()
+      const group = folder.locator(".button.group")
+      await group.waitFor()
+      assert.equal(await at(".parquet-files tbody tr").count(), 1)
+      assert.match(await at(".parquet-files tbody tr").innerText(), /\s2\s+65,536\s/)
+      await group.click()
+      await at(".parquet-files .member .file").nth(1).waitFor()
+      assert.equal(await group.getAttribute("aria-expanded"), "true")
+      assert.equal(await button("Download file", folder).count(), 2)
+      await snap("file-group")
+      assert.match(await at(".table-detail .card h2").last().innerText(), /^Parquet files$/)
+      // A long table list grows with the details instead of ending at the window.
+      const heights = await page.evaluate(() => {
+        const list = document.querySelector(".table-list")
+        const added = Array.from({ length: 80 }, () => list.lastElementChild.cloneNode(true))
+        list.append(...added)
+        const height = (s) => document.querySelector(s).getBoundingClientRect().height
+        const result = [height(".explorer"), height(".table-detail"), window.innerHeight - 200]
+        added.forEach((item) => item.remove())
+        return result
+      })
+      assert(heights[1] > heights[2], "details are taller than the window")
+      assert(Math.abs(heights[0] - heights[1]) <= 1, "table list height " + heights)
+      await group.click()
+      assert.equal(await at(".parquet-files .member:visible").count(), 0)
+      console.info("PASS Parquet files with the same time range as one group")
       await nav("Settings")
       await label("Configuration scope").selectOption(String(follower.id))
       await label("Compaction workers").fill("0")
@@ -537,6 +610,7 @@ try {
         "ExploreDatabase",
         "InspectTable",
         "TableSegments",
+        "TableSegmentGroups",
         "SegmentPeriods",
         "SegmentLayout",
         "RowsOverTime",

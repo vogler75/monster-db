@@ -137,61 +137,8 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
             pagination::list(id, &format!("databases/{}", list.len()), args, list)
         }
         "segmentPeriods" => super::files::periods(s, id, args),
-        "segments" => {
-            use sha2::{Digest, Sha256};
-            let (db, table) = find_table(s, id, str_field(args, "tableId")?)?;
-            let within = args["within"].as_str();
-            let range = within.map(super::files::days).transpose()?;
-            let day = |time: i64| time.div_euclid(86_400_000_000_000);
-            let mut files = db
-                .segments(table)
-                .filter(|file| {
-                    range.as_ref().is_none_or(|days| {
-                        file.bounds.is_some_and(|(start, end)| {
-                            day(start) <= *days.end() && day(end) >= *days.start()
-                        })
-                    })
-                })
-                .collect::<Vec<_>>();
-            // Sort before paging. Files without time bounds come last.
-            files.sort_by_key(|file| (file.bounds.is_none(), file.bounds));
-            // Compaction can change the inventory without changing the table revision.
-            let mut digest = Sha256::new();
-            for file in &files {
-                digest.update(file.file_name.as_bytes());
-                digest.update([0]);
-            }
-            let scope = format!(
-                "segments/{}/{}/{}",
-                table.schema.id,
-                within.unwrap_or_default(),
-                crate::storage::hex(&digest.finalize())
-            );
-            let (range, info) = pagination::page(id, &scope, files.len(), args, None)?;
-            let rows = files[range]
-                .iter()
-                .map(|file| {
-                    json!({
-                        "databaseName": db.name, "tableName": table.schema.name,
-                        "fileName": file.file_name, "source": file.source,
-                        "rowCount": file.rows.to_string(), "sizeBytes": file.bytes.to_string(),
-                        "minTime": file.bounds.map(|(start, _)| crate::value::timestamp(start)),
-                        "maxTime": file.bounds.map(|(_, end)| crate::value::timestamp(end)),
-                    })
-                })
-                .collect::<Vec<_>>();
-            let bounds = files
-                .iter()
-                .filter_map(|f| f.bounds)
-                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-            Ok(
-                json!({"items": rows, "pageInfo": info, "totalCount": files.len().to_string(),
-                "totalBytes": files.iter().map(|file|file.bytes).sum::<u64>().to_string(),
-                "totalRows": files.iter().map(|file|file.rows as u64).sum::<u64>().to_string(),
-                "minTime": bounds.map(|b| crate::value::timestamp(b.0)),
-                "maxTime": bounds.map(|b| crate::value::timestamp(b.1))}),
-            )
-        }
+        "segments" => super::files::list(s, id, args),
+        "segmentGroups" => super::files::groups(s, id, args),
         "table" => Ok(find_table(s, id, str_field(args, "id")?)
             .map_or(J::Null, |(d, t)| table(d, t, s.dual.is_some()))),
         "tables" | "measurements" => {
@@ -462,10 +409,18 @@ mod tests {
             page["totalBytes"],
             snapshot.table("lab", "sensor")?.bytes().to_string()
         );
-        assert_eq!(
-            query(&state, &user, "segments", &next).unwrap_err().code,
-            "STALE_CURSOR"
-        );
+        // A cursor stays valid when the files change, but only for its own list.
+        let gone = query(&state, &user, "segments", &next)?;
+        assert_eq!(gone["items"], json!([]));
+        assert_eq!(gone["pageInfo"]["hasNextPage"], false);
+        for (op, within) in [("segments", json!("1970")), ("segmentGroups", J::Null)] {
+            let mut other = next.clone();
+            other["within"] = within;
+            assert_eq!(
+                query(&snapshot, &user, op, &other).unwrap_err().code,
+                "STALE_CURSOR"
+            );
+        }
         // Both files are from January 1970, on different days.
         let mut within = args.clone();
         for (period, files) in [("1970", "2"), ("1970-01-02", "1"), ("1970-02", "0")] {

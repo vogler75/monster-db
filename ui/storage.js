@@ -179,20 +179,16 @@ export function parquetFiles(id) {
     el("summary", { class: "section-head" }, el("h2", null, "Parquet files"), summary),
     body
   )
-  let period = null,
-    listed = false,
-    pages = [null],
+  // The requested view, and the last one that loaded.
+  let target = { period: null, listed: false, pages: [null] },
+    current = null,
     run = 0,
     ready = false
-  const segments = async (within, after) => (await api("TableSegments", { id, within, after })).segments
+  const segmentGroups = async (within, after) =>
+    (await api("TableSegmentGroups", { id, within, after })).segmentGroups
   // Years contain months, and months contain days.
-  const go = (within, all = false) => {
-    period = within
-    listed = all
-    pages = [null]
-    return load()
-  }
-  function path() {
+  const go = (period, listed = false) => load({ period, listed, pages: [null] })
+  function path(period) {
     const steps = [["All files", null]]
     if (period)
       for (const end of [4, 7, 10])
@@ -223,71 +219,140 @@ export function parquetFiles(id) {
       "file-periods"
     )
   }
-  function fileTable(items) {
-    return table(
-      ["From (UTC)", "To (UTC)", "Stored rows", "Size", "Source", ""],
-      items.map((file) => [
-        // Undated files have no better label than their name.
-        el(
-          "span",
-          { class: "file", title: file.fileName },
-          file.minTime ? clock(file.minTime) : mono(file.fileName.slice(0, 12) + "…")
-        ),
-        until(file),
-        number(file.rowCount),
-        el("span", { title: number(file.sizeBytes) + " bytes" }, bytes(file.sizeBytes)),
-        words(file.source),
-        span(
-          "",
-          tool("File details", () => fileDetails(id, file), "search", "bare"),
-          can("DATA_EXPORT") &&
-            tool(
-              "Download file",
-              () =>
-                download(
-                  "../tables/" + encodeURIComponent(id) + "/files/" + encodeURIComponent(file.fileName),
-                  file.fileName
-                ),
-              "download",
-              "bare"
-            )
-        ),
-      ]),
+  const size = (count) => el("span", { title: number(count) + " bytes" }, bytes(count))
+  // Files of a group share their times, so their names tell them apart.
+  const fileCells = (file, member) => [
+    el(
+      "span",
+      { class: "file", title: file.fileName },
+      file.minTime && !member ? clock(file.minTime) : mono(file.fileName.slice(0, 12) + "…")
+    ),
+    member ? "" : until(file),
+    member ? "" : "1",
+    number(file.rowCount),
+    size(file.sizeBytes),
+    words(file.source),
+    span(
+      "",
+      tool("File details", () => fileDetails(id, file), "search", "bare"),
+      can("DATA_EXPORT") &&
+        tool(
+          "Download file",
+          () =>
+            download(
+              "../tables/" + encodeURIComponent(id) + "/files/" + encodeURIComponent(file.fileName),
+              file.fileName
+            ),
+          "download",
+          "bare"
+        )
+    ),
+  ]
+  function groupCells(group) {
+    let members = []
+    const toggle = button(
+      clock(group.minTime),
+      () => {
+        const open = toggle.getAttribute("aria-expanded") !== "true"
+        toggle.setAttribute("aria-expanded", String(open))
+        if (open && !members.length) return more(toggle.closest("tr"), null)
+        members.forEach((row) => (row.hidden = !open))
+      },
+      "next",
+      "small period group",
+      { "aria-expanded": "false" }
+    )
+    const wide = (...content) => el("tr", { class: "member" }, el("td", { colspan: 7 }, content))
+    async function more(last, after) {
+      const status = wide(note("Loading files…"))
+      const add = (rows) => {
+        status.replaceWith(...rows)
+        members = members.filter((row) => row !== status).concat(rows)
+        rows.forEach((row) => (row.hidden = toggle.getAttribute("aria-expanded") !== "true"))
+      }
+      members.push(status)
+      last.after(status)
+      try {
+        const { minTime, maxTime } = group
+        const { items, pageInfo } = (await api("TableSegments", { id, after, minTime, maxTime })).segments
+        const rows = items.map((file) =>
+          el(
+            "tr",
+            { class: "member" },
+            fileCells(file, true).map((cell) => el("td", null, cell))
+          )
+        )
+        if (pageInfo.hasNextPage) rows.push(next("Show more files", pageInfo.endCursor))
+        if (!items.length && !after)
+          rows.push(
+            wide(note("These files were merged or removed. Reload the list to see the current files."))
+          )
+        add(rows)
+      } catch (error) {
+        add([next("Try again", after, error.message)])
+      }
+    }
+    // A row that loads the next files in its own place.
+    function next(name, after, problem) {
+      const row = wide(
+        problem && note(problem),
+        button(
+          name,
+          () => {
+            const last = row.previousElementSibling
+            members = members.filter((member) => member !== row)
+            row.remove()
+            return more(last, after)
+          },
+          null,
+          "small"
+        )
+      )
+      return row
+    }
+    return [
+      toggle,
+      until(group),
+      number(group.fileCount),
+      number(group.rowCount),
+      size(group.sizeBytes),
+      "",
+      "",
+    ]
+  }
+  const fileTable = (groups) =>
+    table(
+      ["From (UTC)", "To (UTC)", "Files", "Stored rows", "Size", "Source", ""],
+      groups.map((group) => (group.file ? fileCells(group.file) : groupCells(group))),
       "parquet-files"
     )
-  }
-  function pager(pageInfo) {
+  function pager({ period, pages }, pageInfo) {
     if (pages.length === 1 && !pageInfo.hasNextPage) return null
-    const move = (name, change, disabled) =>
-      button(
-        name,
-        () => {
-          change()
-          return load()
-        },
-        null,
-        "small",
-        { disabled }
-      )
+    // Keep paging even when the number of files passes the limit for periods.
+    const move = (name, pages, disabled) =>
+      button(name, () => load({ period, listed: true, pages }), null, "small", { disabled })
     return div(
       "segment-pages",
-      move("Previous", () => pages.pop(), pages.length === 1),
+      move("Previous", pages.slice(0, -1), pages.length === 1),
       note("Page " + pages.length),
-      move("Next", () => pages.push(pageInfo.endCursor), !pageInfo.hasNextPage)
+      move("Next", [...pages, pageInfo.endCursor], !pageInfo.hasNextPage)
     )
   }
-  async function load() {
+  async function load(view) {
     const revision = ++run
-    body.querySelectorAll("button").forEach((control) => (control.disabled = true))
+    const { period, listed, pages } = (target = view)
+    body.querySelector(".file-problem")?.remove()
+    body.inert = true
     try {
-      const page = await segments(period, pages.at(-1))
+      const page = await segmentGroups(period, pages.at(-1))
       const { items, totalCount, totalBytes, totalRows, minTime, maxTime } = page
       // Ordinary tables have no time bounds and stay a plain list.
       const grouped = !listed && Number(totalCount) > LISTED && minTime && (period || "").length < 10
-      const groups = grouped && (await api("SegmentPeriods", { id, within: period })).segmentPeriods
+      const periods = grouped && (await api("SegmentPeriods", { id, within: period })).segmentPeriods
       if (revision !== run) return
+      current = view
       if (!period) summary.textContent = files(totalCount) + " · " + bytes(totalBytes)
-      const undated = groups && !period && Number(groups.undatedCount)
+      const undated = periods && !period && Number(periods.undatedCount)
       const facts = [
         files(totalCount),
         number(totalRows) + " stored rows",
@@ -295,44 +360,49 @@ export function parquetFiles(id) {
         minTime && clock(minTime) + " to " + clock(maxTime),
         undated && files(undated) + " without time bounds",
       ]
+      const missing =
+        pages.length > 1
+          ? "No more files. They were merged or removed."
+          : period
+            ? "No Parquet files in this period."
+            : "No Parquet files yet. Pending writes appear after checkpoint."
       const parts = [
         div(
           "file-facts",
-          minTime || period ? path() : null,
+          minTime || period ? path(period) : null,
           note(facts.filter(Boolean).join(" · ")),
-          groups && button("List files", () => go(period, true), null, "small")
+          periods && button("List files", () => go(period, true), null, "small")
         ),
-        !items.length
-          ? empty(
-              period
-                ? "No Parquet files in this period."
-                : "No Parquet files yet. Pending writes appear after checkpoint."
-            )
-          : groups
-            ? periodTable(groups.periods)
-            : fileTable(items),
-        !groups && pager(page.pageInfo),
+        !items.length ? empty(missing) : periods ? periodTable(periods.periods) : fileTable(items),
+        !periods && pager(view, page.pageInfo),
       ]
       body.replaceChildren(...parts.filter(Boolean))
     } catch (error) {
       if (revision !== run) return
-      body.replaceChildren(
-        empty(
-          error.message,
-          button("Reload files", () => go(period), null, "small")
-        )
+      const problem = div(
+        "file-problem",
+        note(error.message),
+        button("Reload files", () => go(period, listed), null, "small")
       )
+      problem.setAttribute("role", "alert")
+      // Keep what is on screen. It still shows the previous view.
+      if (current) {
+        target = current
+        body.prepend(problem)
+      } else body.replaceChildren(problem)
+    } finally {
+      if (revision === run) body.inert = false
     }
   }
   // Closed, only the totals are needed.
   async function total() {
-    const page = await segments(null, null).catch(() => null)
+    const page = await segmentGroups(null, null).catch(() => null)
     if (page && !ready) summary.textContent = files(page.totalCount) + " · " + bytes(page.totalBytes)
   }
   function open() {
     if (ready) return
     ready = true
-    load()
+    load(target)
   }
   panel.addEventListener("toggle", () => {
     if (panel.open) {
@@ -345,9 +415,9 @@ export function parquetFiles(id) {
     panel,
     // Follow the period selected in the chart.
     show(within) {
-      if (within === period) return
+      if (within === target.period) return
       if (ready) go(within)
-      else period = within
+      else target = { ...target, period: within }
     },
   }
 }

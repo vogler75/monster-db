@@ -598,7 +598,6 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
         button("Add column", () => defineTable(db, t, reload), "add", "small")
     ),
     section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
-    files.panel,
     section(
       "Measurements",
       mapped.length
@@ -625,6 +624,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ])
         )
       ),
+    files.panel,
   ]
   target.replaceChildren(...sections.filter(Boolean))
 }
@@ -709,7 +709,7 @@ export async function catalog(root, reload) {
     div("find", icon("search"), find),
     tableList
   )
-  root.replaceChildren(header, div("explorer-grid", side, detail))
+  root.replaceChildren(header, div("explorer-grid", div("explorer-side", side), detail))
   async function pick(t) {
     current = t.id
     showInflux()

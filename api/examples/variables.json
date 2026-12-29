@@ -219,6 +219,9 @@
     "id": "tbl-log",
     "within": "2025"
   },
+  "TableSegmentGroups": {
+    "id": "tbl-log"
+  },
   "TableSegments": {
     "id": "tbl-log"
   },
