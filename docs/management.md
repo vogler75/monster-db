@@ -58,7 +58,19 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Query log | `SqlStatements` | [Recent and slow SQL, InfluxQL and PromQL statements](operations.md#query-log) of any node, with filters, details and errors |
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
-The embedded [console](../ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. A separate UI can serve these assets and proxy requests to the same API on its own origin. Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](operations.md) for operator tasks.
+The embedded [console](../ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. You can also [host it separately](#host-the-dashboard-separately). Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](operations.md) for operator tasks.
+
+### Host the dashboard separately
+
+With Node.js 22 or later and a checkout of this repository, serve the console from its own process. It needs no build step or npm packages. Pass the management address of a running node.
+
+```sh
+node api/dashboard.mjs http://127.0.0.1:8089 --port 8100
+```
+
+Open `http://127.0.0.1:8100/ui/`. The address and port in the example are the defaults. The process reads the console from `ui/` on each request, so changes appear after a reload of the page. It forwards GraphQL requests and file downloads to the node. Use a checkout of the same version as the server.
+
+A node without TLS treats a local connection as the administrator and grants other rights by network address. All users of the separate dashboard share the rights of the computer it runs on. It therefore accepts only local connections. To open it to others, use a node with HTTPS and accounts and add `--listen` with an IP address of this computer. The dashboard itself speaks HTTP, so place an HTTPS proxy in front of it to protect the sign-in. For a private certificate authority, set `NODE_EXTRA_CA_CERTS` to its certificate file.
 
 ### Editing and querying graphs
 
