@@ -330,7 +330,7 @@ export function graphQueries(ctx) {
     )
     const kinds = input({
       value: root.edgeKinds.join(", "),
-      placeholder: "Graph default",
+      placeholder: "All edge kinds",
       "aria-label": "Query edge kinds",
     })
     const depth = input({

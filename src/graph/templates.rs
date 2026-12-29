@@ -29,9 +29,9 @@ impl Path {
         }
         let edge = ident(&p.edge.label);
         let mut kinds = vec![];
-        for k in s.kinds(d) {
-            validate_name(&k)?;
-            kinds.push(literal(&k))
+        for k in &s.edge_kinds {
+            validate_name(k)?;
+            kinds.push(literal(k))
         }
         let condition = if kinds.is_empty() {
             String::new()

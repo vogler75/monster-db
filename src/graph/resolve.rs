@@ -129,13 +129,6 @@ impl Selector {
     pub fn depth(&self) -> usize {
         self.max_depth.unwrap_or(MAX_DEPTH)
     }
-    pub fn kinds(&self, d: &Definition) -> Vec<String> {
-        if self.edge_kinds.is_empty() && d.managed() {
-            vec![d.edge_kind.clone()]
-        } else {
-            self.edge_kinds.clone()
-        }
-    }
 }
 #[derive(Clone, Copy)]
 pub struct Time {
@@ -296,8 +289,7 @@ fn traverse(
         if inventory && root.is_none() {
             return Err(Error::invalid("unknown selector node"));
         }
-        let kinds = s.kinds(d);
-        if kinds.len() > 16 {
+        if s.edge_kinds.len() > 16 {
             return Err(Error::limit("at most 16 edge kinds"));
         }
         let start = std::time::Instant::now();
@@ -306,7 +298,7 @@ fn traverse(
         let mut paths = index.reach(
             &s.node_id,
             s.direction,
-            &kinds,
+            &s.edge_kinds,
             s.depth(),
             time.membership,
             s.max_depth.is_none(),

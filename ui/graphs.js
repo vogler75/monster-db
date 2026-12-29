@@ -265,7 +265,7 @@ export async function graphs(root, reload) {
     value: prefs.depth,
     "aria-label": "Depth",
   })
-  const kinds = input({ value: prefs.kinds, placeholder: g.edgeKind, "aria-label": "Edge kinds" })
+  const kinds = input({ value: prefs.kinds, placeholder: "All edge kinds", "aria-label": "Edge kinds" })
   filterBox.hidden = true
   filterBox.append(
     field("Direction", dir),

@@ -898,6 +898,7 @@ input NeighborhoodInput {
   graphId: ID!
   nodeId: ID!
   direction: GraphDirection
+  "Omit or pass [] to include all edge kinds. A nonempty list restricts each hop."
   edgeKinds: [String!]
   maxDepth: Int
   asOf: Instant
@@ -1039,6 +1040,7 @@ input GraphSelectorInput {
   graphId: ID!
   nodeId: ID!
   direction: GraphDirection
+  "Omit or pass [] to include all edge kinds. A nonempty list restricts each hop."
   edgeKinds: [String!]
   maxDepth: Int
 }

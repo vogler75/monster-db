@@ -60,6 +60,14 @@ Choose the correct database and **New graph**. A managed **Tree** supports one a
 - **Rebind** changes where a shared signal reads its samples. End a binding without a replacement to leave a gap. Review affected graphs and confirm. Use a new signal ID for a different scalar type. Display-name edits apply to all history and never change sample identity.
 - **Drop graph** removes the projection and its managed memberships. Other graphs, shared signals, bindings, Influx names and source tables remain. Referencing SQL views must be dropped first. Managed backing rows are protected from direct SQL changes. The generated DDL describes logical node and link projections. Use the managed wizard or batch API to recreate their policies and private registry. Only mapped DDL references directly selectable source tables.
 
+### Choosing edge kinds
+
+The dashboard, GraphQL and MCP follow **all edge kinds** by default in managed trees, managed networks and mapped graphs. Leave **Edge kinds** blank in the dashboard or omit `edgeKinds` or send `[]` on a selector. Direction, time and depth still apply. The graph's default kind fills in the kind of a new link when you omit it during creation.
+
+For example, a house network might link to a sensor by room through `PLACEMENT` and by function through `CLASSIFICATION`. An unfiltered search reaches the sensor along either path and counts the signal once. Enter `PLACEMENT` to follow only room links. Enter `PLACEMENT, CLASSIFICATION` to allow either kind at each hop and exclude other kinds. In GraphQL or MCP the corresponding filter is `"edgeKinds": ["PLACEMENT", "CLASSIFICATION"]`.
+
+Earlier builds restricted unfiltered managed queries to the graph's creation kind. To retain that behavior, specify the kind explicitly on each selector, for example `"edgeKinds": ["CONTAINS"]`. Existing graphs need no migration.
+
 ### What gets bound
 
 | Source | Binding choice |

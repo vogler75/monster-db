@@ -104,8 +104,19 @@ try {
     ["M", 20],
   ])
   assert.deepEqual(ids(diamond.result), ["M"])
-  assert.equal(diamond.result.items[0].paths[0].path.length, 3)
-  assert.equal((await select("plant", {}, { maxDepth: 1 })).totalCount, 0)
+  // MONITORS is a direct shortcut. The default creation kind SUPPLIES takes two hops.
+  for (const filter of [{}, { edgeKinds: [] }, { edgeKinds: ["SUPPLIES", "MONITORS"] }]) {
+    const direct = await select("plant", {}, { maxDepth: 1, ...filter })
+    assert.deepEqual(ids(direct), ["M"])
+    assert.deepEqual(
+      (await replay(pg, direct.templates[0])).map((r) => r[0]),
+      ["M"]
+    )
+    if (!filter.edgeKinds?.length) assert(!direct.templates[0].statement.includes("e.kind IN"))
+  }
+  const supplies = { edgeKinds: ["SUPPLIES"] }
+  assert.equal((await select("plant", {}, supplies)).items[0].paths[0].path.length, 3)
+  assert.equal((await select("plant", {}, { maxDepth: 1, ...supplies })).totalCount, 0)
   assert.equal((await select("plant", {}, { maxDepth: 32 })).totalCount, 1)
   const both = await pg.query(`SELECT DISTINCT out_id FROM GRAPH_TABLE(plant MATCH
     (v IS entity)-[l IS connection]-(u IS entity)

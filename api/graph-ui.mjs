@@ -377,6 +377,7 @@ try {
     measurements: ["counter", "price", "rate", "running", "event_name"].map((field) => ({
       parent: "p",
       id: "attach-" + field,
+      kind: field === "event_name" ? "EVENT" : "READING",
       newSignal: {
         id: field,
         name: field,
@@ -418,6 +419,17 @@ try {
   await click("Run query")
   await page.locator(".graph-plot tbody tr").first().waitFor()
   assert.equal(await page.locator(".graph-plot tbody tr").count(), 5)
+  await click("Configure Control")
+  const edgeFilter = label("Query edge kinds", modal)
+  assert.equal(await edgeFilter.getAttribute("placeholder"), "All edge kinds")
+  await edgeFilter.fill("EVENT")
+  await click("Update group", modal)
+  await click("Resolve")
+  await selection.selectOption({ label: "Inventory" })
+  await click("Run query")
+  await page.locator(".graph-plot tbody").getByText("event_name", { exact: true }).first().waitFor()
+  assert.equal(await page.locator(".graph-plot tbody tr").count(), 1)
+  console.info("PASS mixed-kind tree includes all five channels by default and only one with EVENT")
   console.info("PASS typed inventory, text and Boolean events, distinct decimals and exact integer display")
   await pg.end()
   // Reopen the same durable data on a TLS node with a real reader grant.

@@ -377,7 +377,7 @@ fn graph_resolve() -> Tool {
     );
     tool(
         "resolve_graph_measurements",
-        "Inventory SIGNALs or distinct DEVICEs. Combine paths by signal first. Choose asOf or a [start,end) interval. Run or explain the full returned SQL template and parameters to get readings.",
+        "Inventory SIGNALs or distinct DEVICEs. Omit edgeKinds or pass [] to traverse all relationship kinds. A nonempty list restricts every hop. Combine paths by signal first. Choose asOf or a [start,end) interval. Run or explain the full returned SQL template and parameters to get readings.",
         &["database", "selectors"],
         page(
             json!({"database":string("Native database"),"selectors":array(selector,16),"combine":choices(&["ANY","ALL"]),

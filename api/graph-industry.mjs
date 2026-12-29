@@ -143,8 +143,19 @@ try {
   assert.deepEqual(await means(closed, "2026-01-02T00:01:00Z"), { "pipe-1": 30, "pipe-2": 18 })
   console.info("PASS pressure comparison uses the valve state boundary and excludes upstream points")
 
-  const air = await resolve(c, { selectors: [equipment("AHU-1", "SERVES", "CO2")], asOf: midnight })
-  assert.deepEqual(air.items.map((r) => r.id).sort(), ["air-1", "air-2"])
+  const all = ["air-1", "air-2", "ventilation"]
+  for (const [selector, expected] of [
+    [{ graphId: "equipment", nodeId: "AHU-1" }, all],
+    [equipment("AHU-1"), all],
+    [equipment("AHU-1", "STATE"), ["ventilation"]],
+    [equipment("AHU-1", "SERVES", "CO2"), ["air-1", "air-2"]],
+  ]) {
+    const air = await resolve(c, { selectors: [selector], asOf: midnight })
+    assert.deepEqual(air.items.map((r) => r.id).sort(), expected)
+    const inventory = await graphQuery(c, air.templates[0])
+    assert.deepEqual(inventory.rows.map((r) => r[0]).sort(), expected)
+  }
+  console.info("PASS MCP default and filtered mixed-kind traversal agrees with inventory SQL")
   const alerts = { statement: await load("ventilation.sql"), parameters: [] }
   for (const rows of [await replay(pg, alerts), (await graphQuery(c, alerts)).rows]) {
     assert.equal(rows.length, 1)

@@ -213,6 +213,8 @@ Use the [property graph guide](graphs.md) to start the two-tree demo. `get_sql_h
 
 When no time is given, capture the discovery result's `asOf` and reuse it for resolution. Check `items[].nodeId`, graph names and paths. If rooms share a name, clarify which one. Do not infer group membership from units, table names or a guessed tag. `unmappedSignalIds` lists signals with no device. Inventory reads no samples. Ask for a bounded data window to compute latest values or aggregates. A node carries the first 16 incoming links and their total in `parentCount`. When the total is larger, inspect all incoming IDs with a bounded SQL/PGQ query or the paged Links view before editing. Omit optional strings such as a unit for a Boolean channel.
 
+Each `resolve_graph_measurements` selector follows all edge kinds when `edgeKinds` is omitted or empty. To narrow a path, supply the allowed kinds for every hop. For example, `"edgeKinds": ["SERVES", "CO2"]` can follow a ventilation unit to a room and then to a sensor. The graph's default kind applies when creating links. See [Choosing edge kinds](graphs.md#choosing-edge-kinds).
+
 For example, pass these arguments to `resolve_graph_measurements`.
 
 ```json
