@@ -78,8 +78,6 @@ Update all nodes of a cluster before the first use. Version 0.2.0 and earlier ca
 
 MonsterDB **0.6.0** limits the memory for time series and adds property graphs.
 
-**You may not be able to return to 0.5.1.** Once the [index of a node](#memory-for-time-series) approaches its limit, 1 GiB or about four million points by default, the node moves its oldest points to files that earlier versions cannot read. They refuse the data directory. A node that already holds more points does this at its first start. Take a [verified backup](#backup-and-restore) with the old version first.
-
 | Area | New in 0.6.0 |
 |---|---|
 | Memory | [A limit for the time-series index](#memory-for-time-series), `storage.index_memory_bytes`. Late points and short queries across all series are slower in moved data. See the [measurements](benchmarks.md#memory-limit-for-time-series). |
