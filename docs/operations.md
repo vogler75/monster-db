@@ -74,6 +74,22 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.6
+
+MonsterDB **0.6.0** limits the memory for time series and adds property graphs.
+
+**You may not be able to return to 0.5.1.** Once the [index of a node](#memory-for-time-series) approaches its limit, 1 GiB or about four million points by default, the node moves its oldest points to files that earlier versions cannot read. They refuse the data directory. A node that already holds more points does this at its first start. Take a [verified backup](#backup-and-restore) with the old version first.
+
+| Area | New in 0.6.0 |
+|---|---|
+| Memory | [A limit for the time-series index](#memory-for-time-series), `storage.index_memory_bytes`. Late points and short queries across all series are slower in moved data. See the [measurements](benchmarks.md#memory-limit-for-time-series). |
+| Graphs | [Temporal property graphs](graphs.md) that connect assets and signals with time series. |
+| Startup | [Optional quick verification](#startup-verification) and [progress in the dashboard](#progress-during-startup). |
+| SQL | Faster search for the newest rows of rarely written tags, and binary `COPY` results for [DuckDB](duckdb.md). |
+| Console | Names and targets of Influx databases. |
+
+From 0.5.x, keep your configuration and data directories. Stop all nodes, install [the same version on every node](#one-version-on-all-nodes) and restart without `--bootstrap`. From 0.4.x or earlier, follow the [0.5 upgrade steps](#upgrading-to-05) below, especially for active/active pairs.
+
 ## Upgrading to 0.5.1
 
 MonsterDB **0.5.1** adds a built-in [Model Context Protocol (MCP) server](mcp.md) for AI clients. It is disabled by default. Start with the [read-only example](../examples/mcp.yaml) to explore tables, run SQL, InfluxQL and PromQL, and inspect query plans.
