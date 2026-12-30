@@ -71,6 +71,15 @@ impl Backend for Tagged<'_> {
         self.submitted.store(true, Ordering::Release);
         self.node.commit(command).await
     }
+    async fn numbers(&self, db: &str, table: &str, column: usize, count: i64) -> Result<i64> {
+        self.node.numbers(db, table, column, count).await
+    }
+    fn packs(&self) -> bool {
+        self.node.packs()
+    }
+    fn records(&self) -> bool {
+        true
+    }
 }
 pub async fn execute(app: &App, id: &Identity, input: &J) -> Result<J> {
     if !id.can_write() {
@@ -222,6 +231,9 @@ impl Backend for Preview {
             .set(cmd)
             .map_err(|_| Error::invalid("expected one change"))?;
         Ok(Applied::default())
+    }
+    fn records(&self) -> bool {
+        true
     }
 }
 

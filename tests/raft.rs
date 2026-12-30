@@ -110,6 +110,7 @@ async fn limited(dir: &Path, limits: [u64; 3]) -> (Vec<Replica>, Vec<JoinHandle<
             retained_logs: 1,
             checkpoint_seconds: 30,
             snapshot_bytes_per_second: 32 << 20,
+            table_memory_bytes: 0,
             scrub_seconds: 86_400,
             startup_verification: Default::default(),
             index_memory_bytes: limits[pos],
@@ -340,7 +341,32 @@ async fn replicas_with_different_index_limits_stay_equal() {
         write(&nodes[l], &batch(round)).await;
     }
     same(&nodes).await;
+    // Each node removes other parts of its index and its slices.
+    let mut session = Session::new("lab", "test");
+    let mut purge = async |seconds: i64, points: u64| {
+        let sql = format!("DELETE FROM m WHERE time < to_timestamp({seconds})");
+        let before = nodes[l]
+            .read()
+            .await
+            .unwrap()
+            .table("lab", "m")
+            .unwrap()
+            .rows;
+        let out = session.simple(&nodes[(l + 2) % 3], &sql).await.unwrap();
+        let left = nodes[l]
+            .read()
+            .await
+            .unwrap()
+            .table("lab", "m")
+            .unwrap()
+            .rows;
+        assert_eq!(out.tag, format!("DELETE {}", before - left));
+        assert!(before - left >= points, "{}", out.tag);
+    };
+    purge(10 * 400 + 50, 2_000).await;
+    same(&nodes).await;
     nodes[lagging].net.isolated.store(true, Ordering::Release);
+    purge(20 * 400 + 50, 1_900).await;
     for round in 60..90 {
         write(&nodes[l], &batch(round)).await;
     }
@@ -361,6 +387,7 @@ async fn replicas_with_different_index_limits_stay_equal() {
     caught_up(&nodes[lagging], &nodes[l]).await;
     assert!(nodes[lagging].store.installed.load(Ordering::Acquire) > 0);
     write(&nodes[l], &batch(90)).await;
+    purge(30 * 400 + 50, 1_900).await;
     same(&nodes).await;
     // The limit holds soon after the last write.
     timeout(Duration::from_secs(20), async {
@@ -379,5 +406,82 @@ async fn replicas_with_different_index_limits_stay_equal() {
         assert!(!job.is_finished());
         job.abort();
     }
+    stop(nodes, tasks).await;
+}
+
+/// An MQTT broker with several nodes uses one database. Its queue relies on
+/// increasing numbers, whichever node takes a message and after a failover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn broker_statements_on_several_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nodes, tasks) = cluster(dir.path()).await;
+    let l = leader(&nodes).await;
+    let others = [(l + 1) % 3, (l + 2) % 3];
+    let mut a = Session::new("lab", "test");
+    let mut b = Session::new("lab", "test");
+    for sql in [
+        "CREATE TABLE users (name TEXT PRIMARY KEY)",
+        "CREATE TABLE rules (id SERIAL PRIMARY KEY, name TEXT REFERENCES users(name) ON DELETE CASCADE)",
+        "CREATE TABLE queue (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, client TEXT NOT NULL, vt TIMESTAMPTZ DEFAULT now())",
+        "CREATE INDEX queue_fetch ON queue (client, vt)",
+        "INSERT INTO users VALUES ('u')",
+        "INSERT INTO rules (name) VALUES ('u'), ('u')",
+        "CREATE TABLE hits (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO hits VALUES (1, 0)",
+    ] {
+        a.simple(&nodes[others[0]], sql).await.unwrap();
+    }
+    let number = |out: &monsterdb::value::Output| match out.rows[0][0] {
+        Value::Int(n) => n,
+        _ => panic!("expected a number"),
+    };
+    let insert = "INSERT INTO queue (client) VALUES ('c') RETURNING id";
+    let mut last = 0;
+    for i in 0..10 {
+        let (s, n) = if i % 2 == 0 {
+            (&mut a, others[0])
+        } else {
+            (&mut b, others[1])
+        };
+        let id = number(&s.simple(&nodes[n], insert).await.unwrap());
+        assert!(id > last, "{id} after {last}");
+        last = id;
+    }
+    // Both nodes count at the same time and lose nothing.
+    let count = async |s: &mut Session, n: usize| {
+        for _ in 0..20 {
+            let sql = "UPDATE hits SET n = n + 1 WHERE id = 1";
+            while let Err(e) = s.simple(&nodes[n], sql).await {
+                assert_eq!(e.code, "40001");
+            }
+        }
+    };
+    tokio::join!(count(&mut a, others[0]), count(&mut b, others[1]));
+    let out = a.simple(&nodes[l], "SELECT n FROM hits").await.unwrap();
+    assert_eq!(number(&out), 40);
+    same(&nodes).await;
+    nodes[l].net.isolated.store(true, Ordering::Release);
+    let new = leader(&nodes).await;
+    assert_ne!(new, l);
+    let left = others.into_iter().find(|n| *n != new).unwrap();
+    for n in [new, left, new, left] {
+        let id = number(&a.simple(&nodes[n], insert).await.unwrap());
+        assert!(id > last, "{id} after {last}");
+        last = id;
+    }
+    a.simple(&nodes[left], "DELETE FROM users WHERE name = 'u'")
+        .await
+        .unwrap();
+    a.simple(
+        &nodes[left],
+        "DELETE FROM queue WHERE client = 'c' AND id < 5",
+    )
+    .await
+    .unwrap();
+    nodes[l].net.isolated.store(false, Ordering::Release);
+    caught_up(&nodes[l], &nodes[new]).await;
+    let state = same(&nodes).await;
+    assert_eq!(state.table("lab", "rules").unwrap().rows, 0);
+    assert_eq!(state.table("lab", "queue").unwrap().rows, 10);
     stop(nodes, tasks).await;
 }

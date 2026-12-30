@@ -179,6 +179,7 @@ impl Archive {
             columns,
             primary: vec![],
             revision: 1,
+            extras: Default::default(),
         });
         catalog.rows = rows;
         Ok(Self {

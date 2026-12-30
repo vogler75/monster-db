@@ -234,6 +234,99 @@ async fn binary_copy_out() -> Result<()> {
     Ok(())
 }
 
+/// Results and deletions above the limit of one insert, as an MQTT broker with
+/// a long queue needs them.
+#[tokio::test]
+async fn large_results_and_deletes() -> Result<()> {
+    use futures::{TryStreamExt, pin_mut};
+    const ROWS: i64 = 120_000;
+    let d = tempfile::tempdir()?;
+    let addresses = configure(d.path())?;
+    let mut server = spawn(d.path(), true)?;
+    let port = addresses[3].port();
+    drop(wait(&mut server, port).await?);
+    let (c, connection) = tokio_postgres::Config::new()
+        .host("127.0.0.1")
+        .port(port)
+        .user("lab")
+        .dbname("lab")
+        .options("-c monsterdb.conflict_counts=lower")
+        .connect(NoTls)
+        .await?;
+    tokio::spawn(connection);
+    let shown = c.query_one("SHOW monsterdb.conflict_counts", &[]).await?;
+    ensure!(shown.get::<_, &str>(0) == "lower");
+    c.batch_execute("CREATE TABLE q (id BIGINT PRIMARY KEY, v TEXT)")
+        .await?;
+    for start in (0..ROWS).step_by(20_000) {
+        let rows = (start..start + 20_000).map(|i| format!("({i},'v{i}')"));
+        let rows = rows.collect::<Vec<_>>().join(",");
+        c.batch_execute(&format!("INSERT INTO q VALUES {rows}"))
+            .await?;
+    }
+    // The transaction sees its own change in every part of the result.
+    c.batch_execute("BEGIN; UPDATE q SET v = 'mine' WHERE id = 110000")
+        .await?;
+    let all = c.query("SELECT id, v FROM q ORDER BY id", &[]).await?;
+    ensure!(all.len() as i64 == ROWS);
+    for (i, row) in all.iter().enumerate() {
+        ensure!(row.get::<_, i64>(0) == i as i64);
+    }
+    ensure!(all[110_000].get::<_, &str>(1) == "mine");
+    c.batch_execute("ROLLBACK").await?;
+    let text = c.simple_query("SELECT id FROM q").await?;
+    ensure!(text.len() as i64 >= ROWS);
+    // A client that stops reading does not disturb the next statement.
+    {
+        let part = c.query_raw("SELECT id FROM q", &[] as &[i64; 0]).await?;
+        pin_mut!(part);
+        ensure!(part.try_next().await?.is_some());
+    }
+    // Rows arrive while the query runs, and a client can still cancel it.
+    {
+        let sql = "SELECT * FROM generate_series(1, 100000000)";
+        let long = c.query_raw(sql, &[] as &[i64; 0]).await?;
+        pin_mut!(long);
+        ensure!(long.try_next().await?.is_some());
+        c.cancel_token().cancel_query(NoTls).await?;
+        let read = async {
+            while long.try_next().await?.is_some() {}
+            Ok::<_, tokio_postgres::Error>(())
+        };
+        let error = timeout(Duration::from_secs(10), read).await?.unwrap_err();
+        ensure!(
+            error.code().is_some_and(|code| code.code() == "57014"),
+            "{error:?}"
+        );
+    }
+    // An error in the last rows arrives after the first ones.
+    let late = c
+        .query("SELECT 1 / (id - 119999) FROM q ORDER BY id", &[])
+        .await;
+    ensure!(late.is_err());
+    ensure!(c.execute("DELETE FROM q WHERE id >= 5", &[]).await? as i64 == ROWS - 5);
+    ensure!(c.query("SELECT id FROM q", &[]).await?.len() == 5);
+
+    c.batch_execute(
+        "CREATE TIMESERIES TABLE h (time TIMESTAMPTZ NOT NULL, topic TEXT NOT NULL, v BIGINT)
+         TIME time TAGS (topic)",
+    )
+    .await?;
+    c.batch_execute(
+        "INSERT INTO h VALUES ('2025-01-01T00:00:00Z','a',1), ('2025-01-02T00:00:00Z','a',2),
+         ('2025-01-02T12:00:00Z','a',3), ('2025-01-03T00:00:00Z','a',4)",
+    )
+    .await?;
+    let cut = std::time::UNIX_EPOCH + Duration::from_secs(1_735_819_200);
+    let gone = c.execute("DELETE FROM h WHERE time < $1", &[&cut]).await?;
+    ensure!(gone == 2, "{gone}");
+    let gone = c
+        .execute("DELETE FROM h WHERE time < now() - INTERVAL '30 days'", &[])
+        .await?;
+    ensure!(gone == 2, "{gone}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn wire_json_commit_kill_restart() -> Result<()> {
     let d = tempfile::tempdir()?;

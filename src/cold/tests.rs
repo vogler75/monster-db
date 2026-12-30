@@ -33,8 +33,10 @@ fn write(states: [&mut State; 2], lines: &str) {
 /// already applied more commands.
 fn publish(active: &mut State, dir: &Path, done: &[Finished], height: State) -> Image {
     let mut pinned = height;
+    let purges = |s: &State| format!("{:?}", table(s).purges);
     for f in done {
-        assert!(pinned.swap(f));
+        // Only a deletion by time can make a slice useless.
+        assert!(pinned.swap(f) || purges(&pinned) != "Purges([])");
     }
     let (saved, image) = pinned.checkpoint(dir, false).unwrap();
     if active.index == saved.index {
@@ -186,10 +188,40 @@ fn delete(states: [&mut State; 2], r: &mut Random) {
     }
 }
 
+/// Delete by time on both and compare the number of rows with a scan.
+fn purge(states: [&mut State; 2], r: &mut Random) {
+    let seconds = [
+        r.next(120) * 97 + 50,
+        r.next(120) * 97,
+        86_400,
+        86_400 + r.next(60) * 97,
+    ][r.next(4)];
+    let before = seconds as i64 * 1_000_000_000 + r.next(2) as i64;
+    let old = Filter {
+        end: before - 1,
+        ..Filter::default()
+    };
+    let t = table(states[0]);
+    let expected = t.scan(&old, &[]).unwrap().len() as u64;
+    let change = Change::Purge {
+        table: "m".into(),
+        id: t.schema.id.clone(),
+        revision: t.schema.revision,
+        before,
+    };
+    let cmd = Command::new("lab", states[0].index, vec![change]);
+    for s in states {
+        let rows = table(s).rows;
+        assert_eq!(s.apply(&cmd, s.index + 1).unwrap().affected, expected);
+        assert_eq!(table(s).rows, rows - expected);
+        assert!(table(s).scan(&old, &[]).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn indexed_and_sliced_rows_are_equivalent() {
     std::thread::scope(|threads| {
-        for seed in 1..=4 {
+        for seed in 1..=8 {
             threads.spawn(move || history(seed));
         }
     });
@@ -212,6 +244,11 @@ fn history(seed: u64) {
         if r.next(3) == 0 {
             delete([&mut a, &mut b], &mut r);
         }
+        // Half of the histories also delete by time.
+        let purges = seed > 4;
+        if purges && r.next(8) == 0 {
+            purge([&mut a, &mut b], &mut r);
+        }
         let pinned = b.clone();
         let size = pinned.index_size();
         let jobs = match r.next(5) {
@@ -229,12 +266,19 @@ fn history(seed: u64) {
         if r.next(2) == 0 {
             write([&mut a, &mut b], &line(&mut r));
             delete([&mut a, &mut b], &mut r);
+            if purges && r.next(4) == 0 {
+                purge([&mut a, &mut b], &mut r);
+            }
         }
         if r.next(3) > 0 || !done.is_empty() {
             let height = b.clone();
             if r.next(2) == 0 {
                 write([&mut a, &mut b], &line(&mut r));
                 delete([&mut a, &mut b], &mut r);
+                if purges && r.next(4) == 0 {
+                    purge([&mut a, &mut b], &mut r);
+                    write([&mut a, &mut b], &line(&mut r));
+                }
             }
             image = Some(publish(&mut b, dir.path(), &done, height));
         }

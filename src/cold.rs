@@ -420,8 +420,57 @@ pub(crate) type Step = (i64, i64, usize);
 pub(crate) struct Slice {
     pub meta: Meta,
     pub blocks: Vec<Arc<Block>>,
+    /// Rows before this time have been deleted, although the files have them.
+    pub from: i64,
 }
 impl Slice {
+    /// The same files without the rows before a time.
+    pub fn cut(&self, before: i64) -> Self {
+        Self {
+            meta: self.meta.clone(),
+            blocks: self.blocks.clone(),
+            from: self.from.max(before),
+        }
+    }
+    /// Live rows before a time, except those for which the index has a newer
+    /// version. Only minutes that the summary cannot answer are read.
+    pub fn count(
+        &self,
+        schema: &Schema,
+        before: i64,
+        changed: impl Fn(i64) -> bool,
+        indexed: impl Fn(&[u8]) -> bool,
+    ) -> Result<u64> {
+        let (start, end) = (self.from, self.meta.end.min(before.saturating_sub(1)));
+        let mut rows = 0;
+        let mut open: Vec<(i64, i64)> = vec![];
+        if start > end {
+            return Ok(0);
+        }
+        for (minute, _, live) in self.minutes(schema)? {
+            let first = minute.saturating_mul(MINUTE);
+            let last = first.saturating_add(MINUTE - 1);
+            if last < start || first > end {
+                continue;
+            }
+            if first >= start && last <= end && !changed(minute) {
+                rows += u64::from(live);
+                continue;
+            }
+            let part = (first.max(start), last.min(end));
+            match open.last_mut() {
+                Some(o) if o.1.saturating_add(1) == part.0 => o.1 = part.1,
+                _ => open.push(part),
+            }
+        }
+        for range in open {
+            let mut cursor = Cursor::new(self, schema, &[], 8192, range)?;
+            while let Some(row) = cursor.pop()? {
+                rows += u64::from(!row.deleted && !indexed(&row.key));
+            }
+        }
+        Ok(rows)
+    }
     pub fn load(
         meta: &Meta,
         day: i64,
@@ -448,6 +497,7 @@ impl Slice {
         Ok(Self {
             meta: meta.clone(),
             blocks,
+            from: meta.start,
         })
     }
     pub fn covers(&self, ts: i64) -> bool {
@@ -480,7 +530,8 @@ impl Slice {
         hidden: Option<&Hidden<'_>>,
         emit: &mut dyn FnMut(Vec<Row>) -> Result<bool>,
     ) -> Result<bool> {
-        if f.start > self.meta.end || f.end < self.meta.start {
+        let start = f.start.max(self.from);
+        if start > self.meta.end || f.end < start {
             return Ok(true);
         }
         let exact = f.series_range(schema);
@@ -491,7 +542,7 @@ impl Slice {
         let mut out = vec![];
         for i in files {
             let footer = self.footer(i, schema)?;
-            let spans = spans(&footer, f.start, f.end, |prefix| match &exact {
+            let spans = spans(&footer, start, f.end, |prefix| match &exact {
                 Some((low, _)) => prefix == &low[..low.len() - 8],
                 None => f.matches_series(prefix),
             });
@@ -502,7 +553,7 @@ impl Slice {
                 Reader::open(&self.blocks[i], schema, footer.clone(), spans, cols, batch)?;
             let mut changed = (usize::MAX, vec![]);
             while let Some(b) = reader.next(|series, ts, gone| {
-                if gone || ts < f.start || ts > f.end {
+                if gone || ts < start || ts > f.end {
                     return false;
                 }
                 let Some(hidden) = hidden else { return true };
@@ -547,7 +598,9 @@ impl Slice {
             let mut wanted = HashMap::new();
             let mut spans: Vec<(Range<usize>, usize)> = vec![];
             for (i, key) in keys.iter().enumerate().take(limit).skip(at) {
-                let Some((prefix, ts)) = unsigned_time(key).map(|t| (&key[..key.len() - 8], t))
+                let Some((prefix, ts)) = unsigned_time(key)
+                    .filter(|t| *t >= self.from)
+                    .map(|t| (&key[..key.len() - 8], t))
                 else {
                     continue;
                 };
@@ -597,7 +650,8 @@ impl Slice {
     }
     /// Whether any key lies within the bounds, including deleted ones.
     pub fn occupied(&self, schema: &Schema, start: i64, end: i64) -> Result<bool> {
-        if start > self.meta.end || end < self.meta.start {
+        let start = start.max(self.from);
+        if start > self.meta.end || end < start {
             return Ok(false);
         }
         let mut edge = false;
@@ -635,7 +689,8 @@ impl Slice {
     ) -> Result<(Vec<Step>, usize)> {
         let mut out = vec![];
         let mut deleted = 0;
-        if f.start > self.meta.end || f.end < self.meta.start {
+        let start = f.start.max(self.from);
+        if start > self.meta.end || f.end < start {
             return Ok((out, 0));
         }
         let mut previous = vec![];
@@ -659,7 +714,7 @@ impl Slice {
                 for g in 0..groups {
                     let first = s.times[g];
                     let last = s.times[g + 1] - i64::from(g + 1 < groups);
-                    if first >= f.start && last <= f.end {
+                    if first >= start && last <= f.end {
                         out.push((first, last, (s.rows as usize - g * STEP).min(STEP)));
                     }
                 }
@@ -710,7 +765,7 @@ impl<'a> Cursor<'a> {
             schema,
             cols,
             batch,
-            start,
+            start: start.max(slice.from),
             end,
             file: 0,
             reader: None,
@@ -902,6 +957,7 @@ impl<'a> Builder<'a> {
         let minutes = std::mem::take(&mut self.minutes);
         self.close(minutes.into_iter().map(|(m, n)| (m, n.0, n.1)).collect())?;
         Ok((!self.blocks.is_empty()).then_some(Slice {
+            from: self.meta.start,
             meta: self.meta,
             blocks: self.blocks,
         }))

@@ -99,7 +99,7 @@ impl Fixture {
         let old = self.blocks();
         self.table = self
             .table
-            .checkpoint_within(self.dir.path(), compact, &MergeBudget::default(), &SMALL)
+            .checkpoint_within(self.dir.path(), compact, &MergeBudget::default(), &SMALL, 0)
             .unwrap();
         let new = self.blocks();
         let missing = |b: &Arc<Block>, from: &[Arc<Block>]| !from.iter().any(|f| Arc::ptr_eq(f, b));

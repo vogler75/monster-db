@@ -1,11 +1,17 @@
-use super::syntax::{self, Series, Sql};
+use super::{
+    dml,
+    syntax::{self, Series, Sql},
+};
 use crate::{
-    engine::{Change, Command, MAX_COMMAND, Mutation, State},
+    engine::{Change, Command, Database, MAX_COMMAND, Mutation, State},
     error::{Error, Result},
     influx::names::{self, InfluxName, Target},
-    schema::{Column, Join, Mapping, Projection, Role, Schema, View},
+    schema::{
+        Check, Column, Extras, Fill, Foreign, Index, IndexColumn, Join, Mapping, Projection, Role,
+        Schema, View,
+    },
     table::Filter,
-    value::{Kind, Output},
+    value::{Kind, Output, Value},
 };
 use sqlparser::ast::{
     self, AlterTableOperation, ColumnOption, Expr, ObjectType, Statement, TableConstraint,
@@ -41,9 +47,145 @@ fn projection(e: &Expr, names: &[String], target: Kind) -> Result<Projection> {
         error_on_error: bool_literal(arguments[3])?,
     })
 }
-fn make_column(def: &ast::ColumnDef, names: &[String], role: Role) -> Result<(Column, bool)> {
-    let kind = Kind::from_name(&def.data_type.to_string())?;
+/// A column definition with the constraints that belong to its table.
+struct Definition {
+    column: Column,
+    key: bool,
+    extras: Extras,
+}
+/// The default of a column, or none for `DEFAULT NULL`.
+fn fill(e: &Expr, kind: Kind) -> Result<Option<Fill>> {
+    // The time of the insert, not of this statement.
+    if dml::has_clock(e) {
+        let mut inner = e;
+        while let Expr::Nested(e) | Expr::Cast { expr: e, .. } = inner {
+            inner = e;
+        }
+        let time = |e: &Expr| match e {
+            Expr::Cast { data_type, .. } => Kind::from_name(&data_type.to_string()),
+            _ => Ok(Kind::Time),
+        };
+        if kind != Kind::Time || time(e)? != Kind::Time || !dml::is_clock(inner) {
+            return Err(Error::unsupported("DEFAULT with a computed time"));
+        }
+        return Ok(Some(Fill::Now));
+    }
+    Ok(match dml::expr_literal(e, kind)? {
+        Value::Null => None,
+        v => Some(Fill::Literal(v.to_string())),
+    })
+}
+/// A name as PostgreSQL chooses it, with a number if it is taken.
+fn choose(extras: &Extras, base: String) -> String {
+    let taken = |name: &str| extras.names().any(|n| n == name);
+    if !taken(&base) {
+        return base;
+    }
+    (1..)
+        .map(|n| format!("{base}{n}"))
+        .find(|n| !taken(n))
+        .expect("free name")
+}
+fn add_check(
+    extras: &mut Extras,
+    name: Option<&ast::Ident>,
+    base: String,
+    c: &ast::CheckConstraint,
+) -> Result<()> {
+    if c.enforced == Some(false) {
+        return Err(Error::unsupported("CHECK NOT ENFORCED is not supported"));
+    }
+    let name = name.or(c.name.as_ref()).map(syntax::ident);
+    extras.checks.push(Check {
+        name: name.unwrap_or_else(|| choose(extras, base)),
+        sql: c.expr.to_string(),
+    });
+    Ok(())
+}
+/// `names` are the columns of the table itself, `own` its primary key.
+fn add_foreign(
+    db: &Database,
+    extras: &mut Extras,
+    (table, names): (&str, &[String]),
+    column: usize,
+    name: Option<&ast::Ident>,
+    f: &ast::ForeignKeyConstraint,
+) -> Result<()> {
+    use ast::ReferentialAction::{Cascade, NoAction, Restrict};
+    let cascade = match f.on_delete {
+        None | Some(NoAction | Restrict) => false,
+        Some(Cascade) => true,
+        _ => {
+            return Err(Error::unsupported(
+                "ON DELETE supports only CASCADE, RESTRICT and NO ACTION",
+            ));
+        }
+    };
+    if !matches!(f.on_update, None | Some(NoAction | Restrict))
+        || f.match_kind.is_some()
+        || f.characteristics.is_some()
+    {
+        return Err(Error::unsupported("unsupported foreign key option"));
+    }
+    let parent = syntax::name(&f.foreign_table)?;
+    let target = match &f.referred_columns[..] {
+        [] => None,
+        [c] => Some(syntax::ident(c)),
+        _ => {
+            return Err(Error::unsupported(
+                "a foreign key must point to a primary key of one column",
+            ));
+        }
+    };
+    if parent != table {
+        let schema = &db.table(&parent)?.schema;
+        if let Some(target) = target
+            && schema.referable() != Some(schema.idx(&target)?)
+        {
+            return Err(Error::new(
+                "42830",
+                format!("{target} is not the primary key of {parent}"),
+            ));
+        }
+    } else if let Some(target) = target
+        && !names.contains(&target)
+    {
+        return Err(Error::column(&target));
+    }
+    let base = format!("{table}_{}_fkey", names[column]);
+    let name = name.or(f.name.as_ref()).map(syntax::ident);
+    extras.foreign.push(Foreign {
+        name: name.unwrap_or_else(|| choose(extras, base)),
+        column,
+        table: parent,
+        cascade,
+    });
+    Ok(())
+}
+fn make_column(
+    db: &Database,
+    table: &str,
+    def: &ast::ColumnDef,
+    names: &[String],
+    index: usize,
+    role: Role,
+    mut extras: Extras,
+) -> Result<Definition> {
+    let declared = def.data_type.to_string();
+    let serial = match declared.to_ascii_uppercase().as_str() {
+        "SERIAL" | "SERIAL4" | "SMALLSERIAL" | "SERIAL2" => Some(Kind::I32),
+        "BIGSERIAL" | "SERIAL8" => Some(Kind::I64),
+        _ => None,
+    };
+    let kind = match serial {
+        Some(kind) => kind,
+        None => Kind::from_name(&declared)?,
+    };
     let mut c = Column::new(syntax::ident(&def.name), kind, role);
+    if serial.is_some() {
+        c.nullable = false;
+        c.default = Some(Fill::Identity { always: false });
+    }
     let mut key = false;
     for o in &def.options {
         match &o.option {
@@ -51,13 +193,38 @@ fn make_column(def: &ast::ColumnDef, names: &[String], role: Role) -> Result<(Co
             ColumnOption::Null => c.nullable = true,
             ColumnOption::PrimaryKey(_) => {
                 key = true;
-                c.nullable = false
+                c.nullable = false;
+                if let Some(name) = &o.name {
+                    extras.key_name = Some(syntax::ident(name));
+                }
             }
             ColumnOption::Generated {
                 generation_expr: Some(e),
                 generation_expr_mode: Some(ast::GeneratedExpressionMode::Stored),
                 ..
             } => c.generated = Some(projection(e, names, kind)?),
+            ColumnOption::Generated {
+                generated_as: mode @ (ast::GeneratedAs::Always | ast::GeneratedAs::ByDefault),
+                sequence_options,
+                generation_expr: None,
+                ..
+            } if c.default.is_none() => {
+                if sequence_options.as_ref().is_some_and(|o| !o.is_empty()) {
+                    return Err(Error::unsupported("options of an identity column"));
+                }
+                c.nullable = false;
+                c.default = Some(Fill::Identity {
+                    always: matches!(mode, ast::GeneratedAs::Always),
+                });
+            }
+            ColumnOption::Default(e) if c.default.is_none() => c.default = fill(e, kind)?,
+            ColumnOption::Check(check) => {
+                let base = format!("{table}_{}_check", c.name);
+                add_check(&mut extras, o.name.as_ref(), base, check)?
+            }
+            ColumnOption::ForeignKey(f) => {
+                add_foreign(db, &mut extras, (table, names), index, o.name.as_ref(), f)?
+            }
             other => {
                 return Err(Error::unsupported(format!(
                     "unsupported column constraint {other}"
@@ -65,9 +232,59 @@ fn make_column(def: &ast::ColumnDef, names: &[String], role: Role) -> Result<(Co
             }
         }
     }
-    Ok((c, key))
+    Ok(Definition {
+        column: c,
+        key,
+        extras,
+    })
 }
-pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<Schema> {
+fn position(names: &[String], column: &ast::IndexColumn) -> Result<usize> {
+    let col = syntax::column(&column.column.expr)
+        .filter(|_| column.operator_class.is_none())
+        .ok_or_else(|| Error::unsupported("expected a column"))?;
+    names
+        .iter()
+        .position(|n| *n == col)
+        .ok_or_else(|| Error::column(&col))
+}
+/// Add a constraint other than a primary key.
+fn constrain(
+    db: &Database,
+    table: &str,
+    names: &[String],
+    extras: &mut Extras,
+    constraint: &TableConstraint,
+) -> Result<()> {
+    match constraint {
+        TableConstraint::Check(c) => {
+            add_check(extras, None, format!("{table}_check"), c)?;
+        }
+        TableConstraint::ForeignKey(f) => {
+            let [column] = &f.columns[..] else {
+                return Err(Error::unsupported(
+                    "a foreign key must point to a primary key of one column",
+                ));
+            };
+            let column = syntax::ident(column);
+            let i = names
+                .iter()
+                .position(|n| *n == column)
+                .ok_or_else(|| Error::column(&column))?;
+            add_foreign(db, extras, (table, names), i, None, f)?;
+        }
+        _ => {
+            return Err(Error::unsupported(
+                "only PRIMARY KEY, FOREIGN KEY and CHECK constraints are supported",
+            ));
+        }
+    }
+    Ok(())
+}
+pub fn create_schema(
+    db: &Database,
+    def: &ast::CreateTable,
+    series: Option<&Series>,
+) -> Result<Schema> {
     if def.temporary
         || def.external
         || def.unlogged
@@ -81,6 +298,7 @@ pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<
             "expected a persistent table with explicit columns",
         ));
     }
+    let table = syntax::name(&def.name)?;
     let names = def
         .columns
         .iter()
@@ -88,6 +306,7 @@ pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<
         .collect::<Vec<_>>();
     let mut cols = vec![];
     let mut primary = vec![];
+    let mut extras = Extras::default();
     if let Some(s) = series {
         for tag in &s.tags {
             if tag == &s.time || !names.contains(tag) {
@@ -102,33 +321,27 @@ pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<
             Some(s) if s.tags.contains(&names[i]) => Role::Tag,
             _ => Role::Field,
         };
-        let (c, key) = make_column(d, &names, role)?;
-        if key {
+        let made = make_column(db, &table, d, &names, i, role, extras)?;
+        extras = made.extras;
+        if made.key {
             if !primary.is_empty() {
                 return Err(Error::new("42P16", "multiple primary keys"));
             }
             primary.push(i);
         }
-        cols.push(c);
+        cols.push(made.column);
     }
     for constraint in &def.constraints {
         let TableConstraint::PrimaryKey(pk) = constraint else {
-            return Err(Error::unsupported(
-                "only PRIMARY KEY constraints are supported",
-            ));
+            constrain(db, &table, &names, &mut extras, constraint)?;
+            continue;
         };
         if !primary.is_empty() {
             return Err(Error::new("42P16", "multiple primary keys"));
         }
+        extras.key_name = pk.name.as_ref().map(syntax::ident);
         for c in &pk.columns {
-            let col = syntax::column(&c.column.expr)
-                .ok_or_else(|| Error::unsupported("expected a primary key column"))?;
-            primary.push(
-                names
-                    .iter()
-                    .position(|n| *n == col)
-                    .ok_or_else(|| Error::column(&col))?,
-            );
+            primary.push(position(&names, c)?);
         }
     }
     if series.is_some() && !primary.is_empty() {
@@ -136,9 +349,24 @@ pub fn create_schema(def: &ast::CreateTable, series: Option<&Series>) -> Result<
             "time-series keys are determined by tags and time",
         ));
     }
-    Schema::new(syntax::name(&def.name)?, series.is_some(), cols, primary)
+    let mut schema = Schema::new(table, series.is_some(), cols, primary)?;
+    schema.extras = extras;
+    schema.validate()?;
+    Ok(schema)
 }
 
+/// The two writers of an active-active pair merge rows independently, so they
+/// can neither share a sequence nor guarantee that a referenced row exists.
+fn check_mode(state: &State, s: &Schema) -> Result<()> {
+    if state.dual.is_some()
+        && (!s.extras.foreign.is_empty() || s.columns.iter().any(Column::identity))
+    {
+        return Err(Error::unsupported(
+            "active-active tables cannot have identity columns or foreign keys",
+        ));
+    }
+    Ok(())
+}
 pub fn create(state: &State, db: &str, schema: Schema) -> Result<Command> {
     let d = state.database(db)?;
     d.check_no_sql_view(&schema.name)?;
@@ -148,6 +376,7 @@ pub fn create(state: &State, db: &str, schema: Schema) -> Result<Command> {
             format!("table {} already exists", schema.name),
         ));
     }
+    check_mode(state, &schema)?;
     Ok(Command::ddl(
         d,
         state.index,
@@ -158,41 +387,73 @@ pub fn create(state: &State, db: &str, schema: Schema) -> Result<Command> {
         },
     ))
 }
-/// Precompute an added generated column for old rows at the leader. A concurrent
-/// write invalidates this snapshot. No reader can observe a partially filled column.
+/// Precompute added columns of old rows at the leader. A concurrent write
+/// invalidates this snapshot. No reader can observe a partially filled column.
 pub fn add_column(state: &State, db: &str, table: &str, column: Column) -> Result<Command> {
+    let mut schema = (*state.table(db, table)?.schema).clone();
+    schema.columns.push(column);
+    change_schema(state, db, schema)
+}
+/// Replace the schema of a table by one with more columns or other options.
+fn change_schema(state: &State, db: &str, mut schema: Schema) -> Result<Command> {
     let d = state.database(db)?;
-    let t = d.table(table)?;
-    if column.role == Role::Tag || column.role == Role::Time {
+    let t = d.table(&schema.name)?;
+    let added = schema.columns[t.schema.columns.len()..].to_vec();
+    if added
+        .iter()
+        .any(|c| matches!(c.role, Role::Tag | Role::Time))
+    {
         return Err(Error::unsupported(
             "changing point identity requires migration",
         ));
     }
-    let backfill = column.generated.is_some();
-    if !backfill && !column.nullable && t.rows != 0 {
-        return Err(Error::new(
-            "23502",
-            "cannot add required column to a populated table",
-        ));
+    if t.rows != 0 {
+        if added.iter().any(Column::identity) {
+            return Err(Error::unsupported(
+                "cannot add an identity column to a table with rows",
+            ));
+        }
+        if added
+            .iter()
+            .any(|c| !c.nullable && c.generated.is_none() && c.default.is_none())
+        {
+            return Err(Error::new(
+                "23502",
+                "cannot add required column to a populated table",
+            ));
+        }
     }
-    let mut schema = (*t.schema).clone();
-    schema.columns.push(column);
+    let backfill = added
+        .iter()
+        .any(|c| c.generated.is_some() || c.default.is_some());
+    let known = &t.schema.extras.checks;
+    let checked = schema.extras.checks.iter().any(|c| !known.contains(c));
     schema.revision += 1;
     schema.validate()?;
+    check_mode(state, &schema)?;
     let mut cmd = Command::ddl(
         d,
         state.index,
         Change::Schema {
             schema: schema.clone(),
             expected: Some(t.schema.revision),
-            guard_data: backfill || !schema.columns.last().unwrap().nullable,
+            guard_data: backfill || checked || added.iter().any(|c| !c.nullable),
         },
     );
     if backfill && t.rows != 0 {
+        let mut fills = vec![];
+        for c in &added {
+            fills.push(match &c.default {
+                Some(Fill::Literal(s)) => c.kind.parse(s)?,
+                Some(Fill::Now) => Value::Time(super::types::now()),
+                _ => Value::Null,
+            });
+        }
         let mut rows = vec![];
         let mut size = 0;
         t.visit(&Filter::default(), &t.columns(), |chunk| {
             for mut row in chunk {
+                row.extend(fills.iter().cloned());
                 schema.complete(&mut row)?;
                 let mutation = Mutation {
                     key: schema.key(&row)?,
@@ -200,7 +461,7 @@ pub fn add_column(state: &State, db: &str, table: &str, column: Column) -> Resul
                 };
                 size += mutation.bytes();
                 if size > MAX_COMMAND {
-                    return Err(Error::limit("projection backfill exceeds one commit"));
+                    return Err(Error::limit("filling the new column exceeds one commit"));
                 }
                 rows.push(mutation);
             }
@@ -210,6 +471,150 @@ pub fn add_column(state: &State, db: &str, table: &str, column: Column) -> Resul
     }
     cmd.check_size()?;
     Ok(cmd)
+}
+/// The table with an index of this name.
+fn indexed<'a>(d: &'a Database, name: &str) -> Option<&'a Schema> {
+    d.tables
+        .values()
+        .map(|t| &*t.schema)
+        .find(|s| s.extras.indexes.iter().any(|i| i.name == name))
+}
+fn create_index(state: &State, db: &str, i: &ast::CreateIndex) -> Result<Option<Command>> {
+    let d = state.database(db)?;
+    let s = &d.table(&syntax::name(&i.table_name)?)?.schema;
+    if i.unique
+        || !matches!(i.using, None | Some(ast::IndexType::BTree))
+        || !i.include.is_empty()
+        || i.nulls_distinct.is_some()
+        || !i.with.is_empty()
+        || !i.index_options.is_empty()
+        || !i.alter_options.is_empty()
+    {
+        return Err(Error::unsupported(
+            "only plain B-tree indexes are supported, without UNIQUE and options",
+        ));
+    }
+    if s.series {
+        return Err(Error::unsupported(
+            "time-series tables are always indexed by time and tags",
+        ));
+    }
+    let names = s.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let mut columns = vec![];
+    for c in &i.columns {
+        let descending = match &c.column.options.sort {
+            None | Some(ast::OrderBySort::Asc) => false,
+            Some(ast::OrderBySort::Desc) => true,
+            _ => return Err(Error::unsupported("unsupported index order")),
+        };
+        columns.push(IndexColumn {
+            column: position(&names, c)?,
+            descending,
+        });
+    }
+    let name = match &i.name {
+        Some(name) => syntax::name(name)?,
+        None => {
+            let parts = columns.iter().map(|c| names[c.column].as_str());
+            let base = [&*s.name]
+                .into_iter()
+                .chain(parts)
+                .chain(["idx"])
+                .collect::<Vec<_>>()
+                .join("_");
+            choose(&s.extras, base)
+        }
+    };
+    if i.if_not_exists && indexed(d, &name).is_some() {
+        return Ok(None);
+    }
+    let mut schema = (**s).clone();
+    schema.extras.indexes.push(Index {
+        name,
+        columns,
+        filter: i.predicate.as_ref().map(ToString::to_string),
+    });
+    change_schema(state, db, schema).map(Some)
+}
+fn drop_index(state: &State, db: &str, name: &str) -> Result<Command> {
+    let s = indexed(state.database(db)?, name)
+        .ok_or_else(|| Error::new("42704", format!("index {name} does not exist")))?;
+    let mut schema = s.clone();
+    schema.extras.indexes.retain(|i| i.name != name);
+    change_schema(state, db, schema)
+}
+fn alter(state: &State, db: &str, a: &ast::AlterTable) -> Result<Option<Command>> {
+    let table = syntax::name(&a.name)?;
+    let d = state.database(db)?;
+    let old = &d.table(&table)?.schema;
+    let role = if old.series {
+        Role::Field
+    } else {
+        Role::Attribute
+    };
+    let mut schema = (**old).clone();
+    for op in &a.operations {
+        let names = schema
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        match op {
+            AlterTableOperation::AddColumn {
+                column_def,
+                if_not_exists,
+                column_position: None,
+                ..
+            } => {
+                let name = syntax::ident(&column_def.name);
+                if *if_not_exists && names.contains(&name) {
+                    continue;
+                }
+                let extras = std::mem::take(&mut schema.extras);
+                let i = names.len();
+                let names = [names, vec![name]].concat();
+                let made = make_column(d, &table, column_def, &names, i, role, extras)?;
+                if made.key {
+                    return Err(Error::unsupported("key migration required"));
+                }
+                schema.columns.push(made.column);
+                schema.extras = made.extras;
+            }
+            AlterTableOperation::AddConstraint {
+                constraint,
+                not_valid: false,
+            } => constrain(d, &table, &names, &mut schema.extras, constraint)?,
+            AlterTableOperation::DropConstraint {
+                if_exists, name, ..
+            } => {
+                let name = syntax::ident(name);
+                let e = &mut schema.extras;
+                if e.key_name.as_ref() == Some(&name)
+                    || e.key_name.is_none() && name == format!("{table}_pkey")
+                {
+                    return Err(Error::unsupported("a primary key cannot be removed"));
+                }
+                let before = e.checks.len() + e.foreign.len();
+                e.checks.retain(|c| c.name != name);
+                e.foreign.retain(|f| f.name != name);
+                if e.checks.len() + e.foreign.len() == before && !if_exists {
+                    return Err(Error::new(
+                        "42704",
+                        format!("constraint {name} does not exist"),
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    "ALTER TABLE supports ADD COLUMN, ADD CONSTRAINT and DROP CONSTRAINT",
+                ));
+            }
+        }
+    }
+    if schema == **old {
+        return Ok(None);
+    }
+    change_schema(state, db, schema).map(Some)
 }
 pub fn create_view(state: &State, db: &str, v: View) -> Result<Command> {
     let d = state.database(db)?;
@@ -391,6 +796,24 @@ pub fn drop_table(state: &State, db: &str, name: &str) -> Result<Command> {
         },
     ))
 }
+/// Also remove the foreign keys that point to the table.
+fn drop_cascade(state: &State, db: &str, name: &str) -> Result<Command> {
+    let mut cmd = drop_table(state, db, name)?;
+    for t in state.database(db)?.referencing(name) {
+        let mut schema = (*t.schema).clone();
+        schema.extras.foreign.retain(|f| f.table != name);
+        schema.revision += 1;
+        cmd.changes.insert(
+            0,
+            Change::Schema {
+                schema,
+                expected: Some(t.schema.revision),
+                guard_data: false,
+            },
+        );
+    }
+    Ok(cmd)
+}
 /// Take every table and measurement along. The catalog revision guards against
 /// objects created since the snapshot was read.
 pub fn drop_database(state: &State, name: &str) -> Result<Command> {
@@ -509,10 +932,13 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
         }
         Sql::AddTag(table, tag) => ("ALTER TABLE", add_tag(state, db, table, tag)?),
         Sql::DropInflux(name) => ("DROP INFLUX DATABASE", drop_influx(state, db, name)?),
-        Sql::Series(create_def, series) => (
-            "CREATE TABLE",
-            create(state, db, create_schema(create_def, Some(series))?)?,
-        ),
+        Sql::Series(def, series) => {
+            if def.if_not_exists && state.table(db, &syntax::name(&def.name)?).is_ok() {
+                return Ok((Output::command("CREATE TABLE"), None));
+            }
+            let schema = create_schema(state.database(db)?, def, Some(series))?;
+            ("CREATE TABLE", create(state, db, schema)?)
+        }
         Sql::Standard(stmt) => match stmt.as_ref() {
             Statement::CreateDatabase {
                 db_name,
@@ -532,56 +958,45 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
                 if def.if_not_exists && state.table(db, &syntax::name(&def.name)?).is_ok() {
                     return Ok((Output::command("CREATE TABLE"), None));
                 }
-                (
-                    "CREATE TABLE",
-                    create(state, db, create_schema(def, None)?)?,
-                )
+                let schema = create_schema(state.database(db)?, def, None)?;
+                ("CREATE TABLE", create(state, db, schema)?)
             }
             Statement::AlterTable(a) => {
-                let name = syntax::name(&a.name)?;
-                let t = state.table(db, &name)?;
-                let [
-                    AlterTableOperation::AddColumn {
-                        column_def,
-                        if_not_exists,
-                        ..
-                    },
-                ] = a.operations.as_slice()
-                else {
-                    return Err(Error::unsupported("expected ALTER TABLE ADD COLUMN"));
-                };
-                let names = t
-                    .schema
-                    .columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect::<Vec<_>>();
-                let role = if t.schema.series {
-                    Role::Field
-                } else {
-                    Role::Attribute
-                };
-                let (column, pk) = make_column(column_def, &names, role)?;
-                if pk {
-                    return Err(Error::unsupported("key migration required"));
+                return Ok((Output::command("ALTER TABLE"), alter(state, db, a)?));
+            }
+            Statement::CreateIndex(i) => {
+                return Ok((Output::command("CREATE INDEX"), create_index(state, db, i)?));
+            }
+            Statement::Drop {
+                object_type: ObjectType::Index,
+                names,
+                if_exists,
+                table: None,
+                ..
+            } if names.len() == 1 => {
+                let name = syntax::name(&names[0])?;
+                if *if_exists && indexed(state.database(db)?, &name).is_none() {
+                    return Ok((Output::command("DROP INDEX"), None));
                 }
-                if *if_not_exists && names.contains(&column.name) {
-                    return Ok((Output::command("ALTER TABLE"), None));
-                }
-                ("ALTER TABLE", add_column(state, db, &name, column)?)
+                ("DROP INDEX", drop_index(state, db, &name)?)
             }
             Statement::Drop {
                 object_type: ObjectType::Table,
                 names,
                 if_exists,
-                cascade: false,
+                cascade,
                 ..
             } if names.len() == 1 => {
                 let name = syntax::name(&names[0])?;
                 if *if_exists && missing(&state.table(db, &name)) {
                     return Ok((Output::command("DROP TABLE"), None));
                 }
-                ("DROP TABLE", drop_table(state, db, &name)?)
+                let cmd = if *cascade {
+                    drop_cascade(state, db, &name)?
+                } else {
+                    drop_table(state, db, &name)?
+                };
+                ("DROP TABLE", cmd)
             }
             Statement::Drop {
                 object_type: ObjectType::Database,

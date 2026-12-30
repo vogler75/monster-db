@@ -36,6 +36,9 @@ pub fn pg_type(k: Kind) -> Type {
         Kind::Time => Type::TIMESTAMPTZ,
         Kind::Json => Type::JSON,
         Kind::Jsonb => Type::JSONB,
+        Kind::Bytes => Type::BYTEA,
+        Kind::TextArray => Type::TEXT_ARRAY,
+        Kind::IntArray => Type::INT8_ARRAY,
     }
 }
 pub fn kind(t: &Type) -> Result<Option<Kind>> {
@@ -52,6 +55,9 @@ pub fn kind(t: &Type) -> Result<Option<Kind>> {
         Type::JSONB => Kind::Jsonb,
         Type::NUMERIC => Kind::Decimal(38, 12),
         Type::OID => Kind::I64,
+        Type::BYTEA => Kind::Bytes,
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY => Kind::TextArray,
+        Type::INT2_ARRAY | Type::INT4_ARRAY | Type::INT8_ARRAY => Kind::IntArray,
         _ => {
             return Err(Error::unsupported(format!(
                 "unsupported parameter type {t}"
@@ -168,6 +174,74 @@ fn number_binary(s: &str, buf: &mut BytesMut) -> Result<()> {
     Ok(())
 }
 
+/// The binary form of an array with at most one dimension.
+fn items(mut b: &[u8]) -> Result<Vec<Option<&[u8]>>> {
+    let int = |b: &mut &[u8]| {
+        let (n, rest) = b.split_first_chunk::<4>().ok_or_else(invalid)?;
+        *b = rest;
+        Ok::<_, Error>(i32::from_be_bytes(*n))
+    };
+    let dims = int(&mut b)?;
+    int(&mut b)?;
+    int(&mut b)?;
+    if dims == 0 {
+        return if b.is_empty() {
+            Ok(vec![])
+        } else {
+            Err(invalid())
+        };
+    }
+    let count = int(&mut b)?;
+    int(&mut b)?;
+    // Each element has at least a length.
+    if dims != 1 || count < 0 || count as usize > b.len() / 4 {
+        return Err(invalid());
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let len = int(&mut b)?;
+        out.push(if len == -1 {
+            None
+        } else {
+            let len = usize::try_from(len).map_err(|_| invalid())?;
+            let (item, rest) = b.split_at_checked(len).ok_or_else(invalid)?;
+            b = rest;
+            Some(item)
+        });
+    }
+    if b.is_empty() {
+        Ok(out)
+    } else {
+        Err(invalid())
+    }
+}
+fn put_items<T>(
+    items: &[Option<T>],
+    element: Type,
+    buf: &mut BytesMut,
+    put: impl Fn(&T, &mut BytesMut),
+) {
+    buf.put_i32(!items.is_empty() as i32);
+    buf.put_i32(items.iter().any(Option::is_none) as i32);
+    buf.put_u32(element.oid());
+    if items.is_empty() {
+        return;
+    }
+    buf.put_i32(items.len() as i32);
+    buf.put_i32(1);
+    for item in items {
+        let Some(v) = item else {
+            buf.put_i32(-1);
+            continue;
+        };
+        let pos = buf.len();
+        buf.put_i32(0);
+        put(v, buf);
+        let len = (buf.len() - pos - 4) as i32;
+        buf[pos..pos + 4].copy_from_slice(&len.to_be_bytes());
+    }
+}
+
 pub fn parameter(raw: Option<&[u8]>, ty: &Type, k: Kind, binary: bool) -> Result<Value> {
     let Some(b) = raw else { return Ok(Value::Null) };
     let text = |bytes: &[u8]| {
@@ -212,6 +286,40 @@ pub fn parameter(raw: Option<&[u8]>, ty: &Type, k: Kind, binary: bool) -> Result
             )
         }
         Type::NUMERIC => k.parse(&number_text(b)?)?,
+        Type::BYTEA => Value::Bytes(b.to_vec()),
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY => Value::TextArray(
+            items(b)?
+                .into_iter()
+                .map(|v| {
+                    v.map(|v| {
+                        match Kind::Text.parse(
+                            std::str::from_utf8(v)
+                                .map_err(|_| Error::new("22021", "invalid UTF-8 parameter"))?,
+                        )? {
+                            Value::Text(s) => Ok(s),
+                            _ => Err(invalid()),
+                        }
+                    })
+                    .transpose()
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Type::INT2_ARRAY | Type::INT4_ARRAY | Type::INT8_ARRAY => Value::IntArray(
+            items(b)?
+                .into_iter()
+                .map(|v| {
+                    v.map(|v| {
+                        Ok(match v.len() {
+                            2 => i16::from_be_bytes(v.try_into().unwrap()).into(),
+                            4 => i32::from_be_bytes(v.try_into().unwrap()).into(),
+                            8 => i64::from_be_bytes(v.try_into().unwrap()),
+                            _ => return Err(invalid()),
+                        })
+                    })
+                    .transpose()
+                })
+                .collect::<Result<_>>()?,
+        ),
         Type::JSONB => text(b.strip_prefix(&[1]).ok_or_else(invalid)?)?,
         _ => text(b)?,
     })
@@ -246,6 +354,11 @@ fn encode(v: &Value, k: Kind, binary: bool, buf: &mut BytesMut) -> Result<()> {
         }
         (Value::Decimal(s), _) => number_binary(s, buf)?,
         (Value::Uint(n), _) => number_binary(&n.to_string(), buf)?,
+        (Value::Bytes(b), _) => buf.put_slice(b),
+        (Value::TextArray(v), _) => {
+            put_items(v, Type::TEXT, buf, |s, buf| buf.put_slice(s.as_bytes()))
+        }
+        (Value::IntArray(v), _) => put_items(v, Type::INT8, buf, |n, buf| buf.put_i64(*n)),
         (Value::Null, _) => return Err(invalid()),
     }
     Ok(())
@@ -272,7 +385,7 @@ pub(super) fn encode_fields(
     }
     Ok(())
 }
-fn row(v: &[Value], cols: &[Field], format: &Format) -> Result<DataRow> {
+pub(super) fn row(v: &[Value], cols: &[Field], format: &Format) -> Result<DataRow> {
     let mut buf = BytesMut::new();
     encode_fields(v, cols, format, &mut buf)?;
     Ok(DataRow::new(buf, v.len() as i16))
@@ -319,6 +432,29 @@ mod tests {
             let mut out = BytesMut::new();
             number_binary(n, &mut out).unwrap();
             assert_eq!(number_text(&out).unwrap(), n);
+        }
+    }
+    #[test]
+    fn binary_and_arrays() {
+        let arrays = [
+            Value::TextArray(vec![Some("a b".into()), None, Some(String::new())]),
+            Value::TextArray(vec![]),
+            Value::IntArray(vec![Some(-1), None, Some(i64::MAX)]),
+            Value::Bytes(vec![0, 1, 255]),
+        ];
+        for v in arrays {
+            let k = v.kind().unwrap();
+            for binary in [true, false] {
+                let mut buf = BytesMut::new();
+                encode(&v, k, binary, &mut buf).unwrap();
+                assert_eq!(parameter(Some(&buf), &pg_type(k), k, binary).unwrap(), v);
+            }
+        }
+        let int4 = [1, 0, 23, 1, 1, 4, 7i32].map(i32::to_be_bytes).concat();
+        let read = |b: &[u8]| parameter(Some(b), &Type::INT4_ARRAY, Kind::IntArray, true);
+        assert_eq!(read(&int4).unwrap(), Value::IntArray(vec![Some(7)]));
+        for end in 0..int4.len() {
+            assert!(read(&int4[..end]).is_err(), "{end}");
         }
     }
     #[test]

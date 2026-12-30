@@ -451,7 +451,7 @@ fn standard(tokens: &[Token], locations: &[Span]) -> Result<Statement> {
         } else {
             Kind::Text
         };
-        if kind.document() {
+        if !kind.scalar() {
             return Err(Error::invalid("JSON_VALUE target must be scalar"));
         }
         let mut flags = [None, None];

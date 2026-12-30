@@ -1,6 +1,6 @@
 //! SQL/JSON expressions, implemented as local, deterministic Arrow functions.
 //! Inputs are never interpolated into SQL source.
-use super::syntax;
+use super::{syntax, types};
 use crate::{
     columnar::array,
     document::{Doc, json_path, pg_path, select},
@@ -66,6 +66,11 @@ impl Rewriter {
     }
     fn rewrite(&mut self, expr: &mut Expr) -> Result<()> {
         match expr {
+            Expr::BinaryOp { left, op, right }
+                if let Some(e) = types::arithmetic(left, op, right) =>
+            {
+                *expr = e
+            }
             Expr::BinaryOp { left, op, right } => {
                 let name = match *op {
                     Op::Arrow => "mdb_get",
@@ -91,12 +96,16 @@ impl Rewriter {
                     // A plain Utf8 -> Utf8 cast can retain the JSON field
                     // metadata. Explicit TEXT always has wire type 25.
                     "TEXT" => {
+                        **inner = call("mdb_plain", vec![(**inner).clone()]);
                         *expr = call("mdb_as_text", vec![expr.clone()]);
                         return Ok(());
                     }
                     "JSON" => "mdb_json",
                     "JSONB" => "mdb_jsonb",
-                    _ => return Ok(()),
+                    name => match Kind::from_name(name).ok().and_then(types::cast) {
+                        Some(func) => func,
+                        None => return Ok(()),
+                    },
                 };
                 *expr = call(func, vec![(**inner).clone()]);
             }
@@ -126,6 +135,10 @@ impl Rewriter {
                 );
             }
             Expr::Function(f) => {
+                if let Some(e) = types::rewrite(f)? {
+                    *expr = e;
+                    return Ok(());
+                }
                 let name = f.name.to_string().to_lowercase();
                 if name.starts_with("mdb_value_") {
                     self.extra.insert(name.clone(), syntax::value_kind(&name)?);
@@ -153,6 +166,8 @@ impl Rewriter {
 impl VisitorMut for Rewriter {
     type Break = Error;
     fn post_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<Error> {
+        // A lock is only a conflict at commit, which needs no plan of its own.
+        query.locks.clear();
         // A correlated table-function plan otherwise leaves an outer reference
         // in DataFusion's physical plan. Expand within the source projection so
         // grouping, ordering and windowing operate on the expanded rows.

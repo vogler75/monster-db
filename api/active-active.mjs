@@ -437,7 +437,7 @@ async function localSnapshot(a, b) {
   try {
     await x.query("INSERT INTO aa_events VALUES(15,1)")
     await connected(a, b)
-    await y.query("BEGIN")
+    await y.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
     await y.query("UPDATE aa_events SET asset=3 WHERE id=15")
     await y.query("INSERT INTO aa_assets VALUES(16,'must roll back','{}')")
     await x.query("UPDATE aa_events SET asset=4 WHERE id=15")

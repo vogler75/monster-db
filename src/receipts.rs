@@ -48,6 +48,7 @@ fn schema() -> Schema {
             Column::new("expires", Kind::I64, Role::Attribute),
             Column::new("outcome", Kind::Text, Role::Attribute),
         ],
+        extras: Default::default(),
     }
 }
 

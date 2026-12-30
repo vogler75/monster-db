@@ -484,6 +484,7 @@ mod tests {
             patterns: vec![],
             sets: vec![],
             key: None,
+            access: None,
             present: Vec::new(),
         };
         for s in [

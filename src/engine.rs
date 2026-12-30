@@ -33,6 +33,19 @@ pub struct Database {
     pub influx: BTreeMap<String, InfluxName>,
     pub sql_views: BTreeMap<String, SqlView>,
     pub graphs: BTreeMap<String, crate::graph::Definition>,
+    /// Reserved numbers of identity columns by column ID. They are not part of
+    /// the schema, so a reservation does not invalidate prepared writes.
+    pub sequences: BTreeMap<String, Sequence>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sequence {
+    /// The highest number that any node may have handed out.
+    pub bound: i64,
+    /// Numbers up to here belong to an earlier owner and must not be committed
+    /// any more. A reader could already be past them.
+    pub floor: i64,
+    /// The leader that reserved the numbers above the floor.
+    pub owner: u64,
 }
 impl Database {
     pub(crate) fn segments<'a>(
@@ -56,7 +69,136 @@ impl Database {
             influx: BTreeMap::new(),
             sql_views: BTreeMap::new(),
             graphs: BTreeMap::new(),
+            sequences: BTreeMap::new(),
         }
+    }
+    /// Tables with a foreign key to this one, except itself.
+    pub(crate) fn referencing<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a Table> {
+        self.tables.values().filter(move |t| {
+            t.schema.name != table && t.schema.extras.foreign.iter().any(|f| f.table == table)
+        })
+    }
+    /// Index names are unique within a database.
+    fn check_names(&self, s: &Schema) -> Result<()> {
+        for i in &s.extras.indexes {
+            let taken = self.tables.contains_key(&i.name)
+                || self.tables.values().any(|t| {
+                    t.schema.id != s.id && t.schema.extras.indexes.iter().any(|o| o.name == i.name)
+                });
+            if taken {
+                return Err(Error::new(
+                    "42P07",
+                    format!("relation {} already exists", i.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn check_foreign(&self, s: &Schema) -> Result<()> {
+        for f in &s.extras.foreign {
+            let parent = if f.table == s.name {
+                s
+            } else {
+                &*self.table(&f.table)?.schema
+            };
+            let key = parent.referable().ok_or_else(|| {
+                Error::unsupported("a foreign key must point to a primary key of one column")
+            })?;
+            if parent.columns[key].kind != s.columns[f.column].kind {
+                return Err(Error::new(
+                    "42804",
+                    format!("foreign key {} has another type than its target", f.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// All rows of a table must satisfy a foreign key that was added later.
+    fn check_existing(&self, t: &Table, f: &crate::schema::Foreign) -> Result<()> {
+        let parent = self.table(&f.table)?;
+        for bytes in t.references(f.column) {
+            let key = Key {
+                partition: 0,
+                bytes: bytes.to_vec(),
+            };
+            if !parent.exists(&key)? {
+                return Err(Error::new(
+                    "23503",
+                    format!("a row of {} violates foreign key {}", t.schema.name, f.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Test all foreign keys that these writes can violate, on the state after
+    /// them. A row that changed after `base` makes it a conflict to retry.
+    pub(crate) fn check_references(
+        &self,
+        changes: &[Change],
+        base: u64,
+        horizon: u64,
+    ) -> Result<()> {
+        for c in changes {
+            let Change::Write { table, rows, .. } = c else {
+                continue;
+            };
+            let Some(t) = self.tables.get(table).filter(|t| !t.schema.series) else {
+                continue;
+            };
+            for f in &t.schema.extras.foreign {
+                let parent = self.table(&f.table)?;
+                for row in rows.iter().filter_map(|m| m.row.as_ref()) {
+                    let v = row.get(f.column).unwrap_or(&Value::Null);
+                    if v == &Value::Null {
+                        continue;
+                    }
+                    let key = parent.schema.reference(v)?;
+                    if !parent.exists(&key)? {
+                        let version = parent.version(&key)?;
+                        if version > base || version <= horizon && base < horizon {
+                            return Err(Error::conflict());
+                        }
+                        return Err(Error::new(
+                            "23503",
+                            format!(
+                                "insert or update on table {table} violates foreign key {}, no such row in {}",
+                                f.name, f.table
+                            ),
+                        ));
+                    }
+                }
+            }
+            let children = || {
+                self.tables.values().flat_map(|c| {
+                    let foreign = c.schema.extras.foreign.iter();
+                    foreign.filter(|f| f.table == *table).map(move |f| (c, f))
+                })
+            };
+            if children().next().is_none() {
+                continue;
+            }
+            for m in rows.iter().filter(|m| m.row.is_none()) {
+                if t.exists(&m.key)? {
+                    continue;
+                }
+                for (child, f) in children() {
+                    let Some(key) = child.referrers(f.column, &m.key).pop() else {
+                        continue;
+                    };
+                    if child.version(&key)? > base {
+                        return Err(Error::conflict());
+                    }
+                    return Err(Error::new(
+                        "23503",
+                        format!(
+                            "update or delete on table {table} violates foreign key {} on table {}",
+                            f.name, child.schema.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
     pub fn id(&self) -> String {
         format!("db-{}", self.name)
@@ -248,6 +390,36 @@ pub enum Change {
         revision: u64,
     },
     Graph(Box<crate::graph::Commit>),
+    /// Reserve numbers of an identity column. The result has the new bound as
+    /// its revision.
+    Reserve {
+        id: String,
+        column: usize,
+        owner: u64,
+        count: i64,
+    },
+    /// Delete many rows of an ordinary table. The keys are packed.
+    Erase {
+        table: String,
+        id: String,
+        revision: u64,
+        count: usize,
+        #[serde(with = "crate::value::blob")]
+        keys: Vec<u8>,
+    },
+    /// Delete all points of a time series before a time.
+    Purge {
+        table: String,
+        id: String,
+        revision: u64,
+        before: i64,
+    },
+    /// The smallest reserved number that the writes of this command use.
+    Issued {
+        id: String,
+        column: usize,
+        first: i64,
+    },
 }
 impl Change {
     pub fn write(schema: &Schema, rows: Vec<Mutation>) -> Self {
@@ -267,6 +439,36 @@ pub struct Command {
     pub changes: Vec<Change>,
     pub token: Option<Token>,
     pub issued: i64,
+    /// Identifies one submission, so that its outcome can be found after a lost
+    /// answer. Commands with deletions always have one. Earlier versions never
+    /// wrote it, so it also tells where their part of the log ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<Mark>,
+}
+pub type Mark = [u8; 16];
+/// Successful commands with a mark that this node applied lately. This is not
+/// part of the replicated state and does not affect any command.
+#[derive(Debug, Clone, Default)]
+pub struct Recent {
+    done: imbl::HashMap<Mark, Applied>,
+    order: imbl::Vector<(i64, u64, Mark)>,
+    /// All of them after this log index are here.
+    since: u64,
+}
+impl Recent {
+    const TIME: i64 = 120 * 1_000_000_000;
+    const MOST: usize = 200_000;
+    fn add(&mut self, mark: Mark, issued: i64, done: &Applied) {
+        self.done.insert(mark, done.clone());
+        self.order.push_back((issued, done.index, mark));
+        while let Some((at, index, mark)) = self.order.front().copied()
+            && (self.order.len() > Self::MOST || at < issued - Self::TIME)
+        {
+            self.order.pop_front();
+            self.done.remove(&mark);
+            self.since = index;
+        }
+    }
 }
 // Raft diagnostic output must never include user documents or retry tokens.
 impl std::fmt::Debug for Command {
@@ -278,7 +480,140 @@ impl std::fmt::Debug for Command {
             .finish_non_exhaustive()
     }
 }
+/// Deletions of one command. All of them apply at once.
+pub const MAX_DELETES: usize = 2_000_000;
+/// Fewer deletions are ordinary row changes.
+const PACKED: usize = 10_000;
+fn pack(keys: &[Vec<u8>]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut out = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+    for key in keys {
+        out.write_all(&(key.len() as u32).to_be_bytes())
+            .and_then(|_| out.write_all(key))
+            .map_err(Error::internal)?;
+    }
+    out.finish().map_err(Error::internal)
+}
+fn unpack(count: usize, data: &[u8]) -> Result<Vec<Mutation>> {
+    use std::io::Read;
+    if count > MAX_DELETES {
+        return Err(Error::limit("commit too large"));
+    }
+    let mut input = std::io::BufReader::new(flate2::read::ZlibDecoder::new(data));
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut len = [0; 4];
+        input.read_exact(&mut len).map_err(Error::internal)?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > crate::schema::MAX_KEY {
+            return Err(Error::invalid("invalid packed key"));
+        }
+        let mut bytes = vec![0; len];
+        input.read_exact(&mut bytes).map_err(Error::internal)?;
+        out.push(Mutation {
+            key: Key {
+                partition: 0,
+                bytes,
+            },
+            row: None,
+        });
+    }
+    Ok(out)
+}
 impl Command {
+    /// Whether this deletes rows of ordinary tables.
+    pub(crate) fn deletes(&self) -> bool {
+        self.changes.iter().any(|c| match c {
+            Change::Write { rows, .. } => {
+                rows.iter().any(|m| m.row.is_none() && m.key.partition == 0)
+            }
+            Change::Erase { .. } => true,
+            _ => false,
+        })
+    }
+    pub(crate) fn marked(mut self) -> Self {
+        self.mark = Some(uuid::Uuid::new_v4().into_bytes());
+        self
+    }
+    /// Give large deletions of ordinary tables their compact form.
+    pub fn packed(&self) -> Result<Self> {
+        let mut out = self.clone();
+        out.changes = vec![];
+        for c in &self.changes {
+            let Change::Write {
+                table,
+                id,
+                revision,
+                rows,
+            } = c
+            else {
+                out.changes.push(c.clone());
+                continue;
+            };
+            let gone = |m: &&Mutation| m.row.is_none() && m.key.partition == 0;
+            let count = rows.iter().filter(gone).count();
+            if count < PACKED {
+                out.changes.push(c.clone());
+                continue;
+            }
+            let mut keys = rows
+                .iter()
+                .filter(gone)
+                .map(|m| m.key.bytes.clone())
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            out.changes.push(Change::Erase {
+                table: table.clone(),
+                id: id.clone(),
+                revision: *revision,
+                count,
+                keys: pack(&keys)?,
+            });
+            let rest = rows
+                .iter()
+                .filter(|m| !gone(m))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !rest.is_empty() {
+                out.changes.push(Change::Write {
+                    table: table.clone(),
+                    id: id.clone(),
+                    revision: *revision,
+                    rows: rest,
+                });
+            }
+        }
+        Ok(out)
+    }
+    /// The same command with one change per deleted row.
+    fn unpacked(&self) -> Result<Option<Self>> {
+        if !self
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::Erase { .. }))
+        {
+            return Ok(None);
+        }
+        let mut out = self.clone();
+        for c in &mut out.changes {
+            if let Change::Erase {
+                table,
+                id,
+                revision,
+                count,
+                keys,
+            } = c
+            {
+                *c = Change::Write {
+                    rows: unpack(*count, keys)?,
+                    table: std::mem::take(table),
+                    id: std::mem::take(id),
+                    revision: *revision,
+                };
+            }
+        }
+        Ok(Some(out))
+    }
     pub fn new(db: &str, base: u64, changes: Vec<Change>) -> Self {
         Self {
             db: db.into(),
@@ -287,6 +622,7 @@ impl Command {
             changes,
             token: None,
             issued: value::now(),
+            mark: None,
         }
     }
     pub fn ddl(db: &Database, base: u64, change: Change) -> Self {
@@ -306,6 +642,8 @@ impl Command {
                 let (n, bytes) = observations.size();
                 count += n;
                 size += bytes;
+            } else if let Change::Erase { keys, .. } = c {
+                size += keys.len() + 256;
             } else if let Change::Bulk(b) = c {
                 size += b.data.len() + 1024;
             } else {
@@ -327,8 +665,14 @@ pub struct State {
     pub receipts: crate::receipts::Ledger,
     pub settings: BTreeMap<u64, Settings>,
     pub pending_bytes: u64,
+    /// Times and log indexes of recent commands, about one per minute.
+    pub history: Vec<(i64, u64)>,
+    pub recent: Recent,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Time for which an ordinary table must remember its deleted keys. No
+/// transaction lasts longer than half of it.
+const REMEMBER: i64 = 600 * 1_000_000_000;
+#[derive(Clone, Debug, Deserialize)]
 pub struct DatabaseImage {
     pub name: String,
     pub revision: u64,
@@ -338,10 +682,39 @@ pub struct DatabaseImage {
     pub influx: BTreeMap<String, InfluxName>,
     #[serde(default)]
     pub sql_views: BTreeMap<String, SqlView>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     pub graphs: BTreeMap<String, crate::graph::Definition>,
+    #[serde(default)]
+    pub sequences: BTreeMap<String, Sequence>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+// See `Applied`: only trailing fields may be left out.
+impl Serialize for DatabaseImage {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if !self.sequences.is_empty() {
+            8
+        } else if !self.graphs.is_empty() {
+            7
+        } else {
+            6
+        };
+        let mut out = s.serialize_struct("DatabaseImage", len)?;
+        out.serialize_field("name", &self.name)?;
+        out.serialize_field("revision", &self.revision)?;
+        out.serialize_field("tables", &self.tables)?;
+        out.serialize_field("views", &self.views)?;
+        out.serialize_field("influx", &self.influx)?;
+        out.serialize_field("sql_views", &self.sql_views)?;
+        if len >= 7 {
+            out.serialize_field("graphs", &self.graphs)?;
+        }
+        if len >= 8 {
+            out.serialize_field("sequences", &self.sequences)?;
+        }
+        out.end()
+    }
+}
+#[derive(Clone, Debug, Deserialize)]
 pub struct Image {
     pub index: u64,
     pub databases: Vec<DatabaseImage>,
@@ -349,8 +722,36 @@ pub struct Image {
     pub settings: BTreeMap<u64, Settings>,
     #[serde(default)]
     pub retry_pages: crate::receipts::Pages,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub dual: Option<crate::active::Snapshot>,
+    #[serde(default)]
+    pub history: Vec<(i64, u64)>,
+}
+// Fields are stored by position, so one that is used needs all before it.
+impl Serialize for Image {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if !self.history.is_empty() {
+            7
+        } else if self.dual.is_some() {
+            6
+        } else {
+            5
+        };
+        let mut out = s.serialize_struct("Image", len)?;
+        out.serialize_field("index", &self.index)?;
+        out.serialize_field("databases", &self.databases)?;
+        out.serialize_field("receipts", &self.receipts)?;
+        out.serialize_field("settings", &self.settings)?;
+        out.serialize_field("retry_pages", &self.retry_pages)?;
+        if len >= 6 {
+            out.serialize_field("dual", &self.dual)?;
+        }
+        if len >= 7 {
+            out.serialize_field("history", &self.history)?;
+        }
+        out.end()
+    }
 }
 impl Image {
     /// All files except retry records and the active-active delivery queue.
@@ -398,6 +799,11 @@ impl Image {
                 self.index,
             )?,
             settings: self.settings.clone(),
+            history: self.history.clone(),
+            recent: Recent {
+                since: self.index,
+                ..Default::default()
+            },
             ..State::default()
         };
         // Checksums dominate loading. Share one bounded pool between tables,
@@ -423,6 +829,7 @@ impl Image {
             d.influx = db.influx.clone();
             d.sql_views = db.sql_views.clone();
             d.graphs = db.graphs.clone();
+            d.sequences = db.sequences.clone();
             d.revision = db.revision;
             d.tables = pool.install(|| {
                 db.tables
@@ -516,6 +923,14 @@ impl State {
             .find_map(|n| self.settings.get(&n)?.entries.get(key).copied())
             .unwrap_or(default)
     }
+    /// Whether a command with this mark was applied. None if this node cannot
+    /// tell, because it loaded or forgot the commands after `base`.
+    pub(crate) fn outcome(&self, mark: Mark, base: u64) -> Option<Option<Applied>> {
+        match self.recent.done.get(&mark) {
+            Some(done) => Some(Some(done.clone())),
+            None => (self.recent.since <= base).then_some(None),
+        }
+    }
     pub fn receipt(&self, token: &Token, at: i64) -> Option<Result<Applied>> {
         let stored = self.receipts.get(&token.key)?;
         if at >= stored.expires {
@@ -530,6 +945,34 @@ impl State {
             ))
         })
     }
+    /// Changes of ordinary tables that are based on an older state are refused,
+    /// so keys that were deleted up to here can be forgotten.
+    pub fn horizon(&self) -> u64 {
+        match (&self.dual, self.history.last(), self.history.first()) {
+            (None, Some(last), Some(first)) if last.0 - first.0 >= REMEMBER => first.1,
+            _ => 0,
+        }
+    }
+    fn remember(&mut self, cmd: &Command) {
+        // Only deleted rows need the history. It must start at the same command
+        // on all nodes. After an upgrade, each one repeats another part of the
+        // old log, so that must not start it.
+        let minute = 60 * 1_000_000_000;
+        match self.history.last() {
+            None if cmd.mark.is_none() || !cmd.deletes() => return,
+            // The clock was wrong. Start again with the new one, but never
+            // lower the horizon, as nodes may already have forgotten keys.
+            Some(last) if cmd.issued < last.0 - REMEMBER => {
+                self.history = vec![(cmd.issued - REMEMBER, self.horizon())];
+            }
+            Some(last) if cmd.issued < last.0 + minute => return,
+            _ => (),
+        }
+        self.history.push((cmd.issued, self.index));
+        while self.history.len() > 2 && cmd.issued - self.history[1].0 >= REMEMBER {
+            self.history.remove(0);
+        }
+    }
     /// Even a rejected command advances the applied index. Only an entirely
     /// valid batch replaces the old logical state.
     pub fn apply(&mut self, cmd: &Command, index: u64) -> Result<Applied> {
@@ -538,6 +981,9 @@ impl State {
         }
         self.index = index;
         self.receipts.advance(cmd.issued);
+        if self.dual.is_none() {
+            self.remember(cmd);
+        }
         if let Some(t) = &cmd.token
             && let Some(previous) = self.receipt(t, cmd.issued)
         {
@@ -561,6 +1007,9 @@ impl State {
         {
             self.receipts.record(t, index, result.clone());
         }
+        if let (Some(mark), Ok(done)) = (cmd.mark, &result) {
+            self.recent.add(mark, cmd.issued, done);
+        }
         result
     }
     pub(crate) fn execute(&mut self, cmd: &Command) -> Result<Applied> {
@@ -583,6 +1032,9 @@ impl State {
         if !matches!(&cmd.changes[..], [Change::Bulk(_)]) {
             self.pending_bytes += size as u64;
         }
+        let unpacked = cmd.unpacked()?;
+        let cmd = unpacked.as_ref().unwrap_or(cmd);
+        let horizon = self.horizon();
         for c in &cmd.changes {
             if let Change::Reject(e) = c {
                 return Err(e.clone());
@@ -674,6 +1126,44 @@ impl State {
                     db.influx.remove(name);
                     applied.resource = Some(id.clone());
                 }
+                Change::Reserve {
+                    id,
+                    column,
+                    owner,
+                    count,
+                } => {
+                    let table = db.tables.values().find(|t| {
+                        t.schema.id == *id
+                            && t.schema.columns.get(*column).is_some_and(|c| c.identity())
+                    });
+                    let Some(table) = table.filter(|_| *count > 0) else {
+                        return Err(Error::conflict());
+                    };
+                    let name = format!("{id}:{column}");
+                    if !db.sequences.contains_key(&name) {
+                        // An import can have written numbers before.
+                        let used = table.largest_key(*column).unwrap_or(0).max(0);
+                        db.sequences.entry(name.clone()).or_default().bound = used;
+                    }
+                    let s = db.sequences.entry(name).or_default();
+                    if s.owner != *owner {
+                        s.owner = *owner;
+                        s.floor = s.bound;
+                    }
+                    s.bound = s
+                        .bound
+                        .checked_add(*count)
+                        .ok_or_else(|| Error::new("2200H", "identity numbers are used up"))?;
+                    applied.revision = Some(s.bound as u64);
+                    continue;
+                }
+                Change::Issued { id, column, first } => {
+                    let known = db.sequences.get(&format!("{id}:{column}"));
+                    if known.is_none_or(|s| *first <= s.floor) {
+                        return Err(Error::conflict());
+                    }
+                    continue;
+                }
                 Change::Journal(_) | Change::Observe(_) => {
                     return Err(Error::invalid(
                         "unexpected internal active-active operation",
@@ -681,6 +1171,7 @@ impl State {
                 }
                 Change::CreateDatabase
                 | Change::DropDatabase
+                | Change::Erase { .. }
                 | Change::Configure { .. }
                 | Change::Reject(_) => {
                     unreachable!()
@@ -708,6 +1199,8 @@ impl State {
                 } => {
                     let mut s = schema.clone();
                     s.validate()?;
+                    db.check_names(&s)?;
+                    db.check_foreign(&s)?;
                     if let Some(old) = db.tables.get_mut(&s.name) {
                         if expected.is_none() {
                             return Err(Error::new("42P07", "table already exists"));
@@ -738,8 +1231,21 @@ impl State {
                                 "a table with bulk history only accepts optional columns",
                             ));
                         }
-                        old.schema = Arc::new(s.clone());
                         old.directory = Default::default();
+                        let known = std::mem::replace(&mut old.schema, Arc::new(s.clone()));
+                        old.reindex()?;
+                        let added = s
+                            .extras
+                            .foreign
+                            .iter()
+                            .filter(|f| !known.extras.foreign.contains(f))
+                            .collect::<Vec<_>>();
+                        if !added.is_empty() {
+                            let t = &db.tables[&s.name];
+                            for f in added {
+                                db.check_existing(t, f)?;
+                            }
+                        }
                     } else {
                         if expected.is_some() {
                             return Err(Error::conflict());
@@ -770,6 +1276,12 @@ impl State {
                         return Err(Error::conflict());
                     }
                     db.check_unused(name)?;
+                    if let Some(other) = db.referencing(name).next() {
+                        return Err(Error::new(
+                            "2BP01",
+                            format!("table {} references this table", other.schema.name),
+                        ));
+                    }
                     if db.views.values().any(|v| {
                         v.table == *name && v.read_only
                             || v.join.as_ref().is_some_and(|j| j.table == *name)
@@ -783,6 +1295,9 @@ impl State {
                         db.views.remove(name);
                     }
                     db.tables.remove(name);
+                    let prefix = format!("{id}:");
+                    db.sequences
+                        .retain(|column, _| !column.starts_with(&prefix));
                     applied.resource = Some(id.clone());
                 }
                 Change::CreateView(v) => {
@@ -845,6 +1360,25 @@ impl State {
                     db.sql_views.remove(name);
                     applied.resource = Some(id.clone());
                 }
+                Change::Purge {
+                    table,
+                    id,
+                    revision,
+                    before,
+                } => {
+                    if self.dual.is_some() {
+                        return Err(Error::unsupported("DELETE by time in active/active"));
+                    }
+                    let t = db.tables.get_mut(table).ok_or_else(Error::conflict)?;
+                    if t.schema.id != *id || t.schema.revision != *revision {
+                        return Err(Error::conflict());
+                    }
+                    if !t.schema.series {
+                        return Err(Error::internal("deletion by time in an ordinary table"));
+                    }
+                    applied.affected += t.purge(*before, self.index)?;
+                    continue;
+                }
                 Change::Write {
                     table,
                     id,
@@ -863,7 +1397,14 @@ impl State {
                         if t.sealed(&m.key) {
                             return Err(Error::unsupported("overlapping write to sealed history"));
                         }
-                        if t.version_with(&prior, &m.key) > cmd.base {
+                        // Nodes forget keys that were deleted up to the horizon
+                        // at different times. They must all refuse the same.
+                        let version = t.version_with(&prior, &m.key);
+                        let forgotten = version <= horizon && !t.exists_with(&prior, &m.key);
+                        if version > cmd.base
+                            || forgotten && cmd.base < horizon && !t.schema.series && !remote
+                            || t.purged(&m.key) > cmd.base
+                        {
                             return Err(Error::conflict());
                         }
                         if let Some(row) = &m.row {
@@ -893,6 +1434,9 @@ impl State {
             }
             db.revision += 1;
         }
+        if let Some(db) = self.databases.get(&cmd.db) {
+            db.check_references(&cmd.changes, cmd.base, horizon)?;
+        }
         Ok(applied)
     }
     pub fn files(&self) -> impl Iterator<Item = &Arc<Block>> {
@@ -920,8 +1464,9 @@ impl State {
             .flat_map(|d| d.tables.values_mut())
             .collect::<Vec<_>>();
         let budget = crate::table::MergeBudget::default();
+        let horizon = self.horizon();
         let flush = |t: &mut Table| -> Result<()> {
-            *t = t.checkpoint(dir, compact, &budget)?;
+            *t = t.checkpoint(dir, compact, &budget, horizon)?;
             Ok(())
         };
         if tables.len() > 1 && workers > 1 {
@@ -945,6 +1490,7 @@ impl State {
             receipts,
             retry_pages,
             settings: self.settings.clone(),
+            history: self.history.clone(),
             databases: persisted
                 .databases
                 .values()
@@ -955,6 +1501,7 @@ impl State {
                     influx: db.influx.clone(),
                     sql_views: db.sql_views.clone(),
                     graphs: db.graphs.clone(),
+                    sequences: db.sequences.clone(),
                     tables: db.tables.values().map(Table::image).collect(),
                 })
                 .collect(),
@@ -984,10 +1531,16 @@ impl State {
     pub fn fingerprint_with(&self, scan: &crate::table::Scan) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(rmp_serde::to_vec(&(self.index, &self.settings)).map_err(Error::internal)?);
+        if !self.history.is_empty() {
+            hash.update(rmp_serde::to_vec(&self.history).map_err(Error::internal)?);
+        }
         self.receipts.hash_into(&mut hash)?;
         for db in self.databases.values() {
             if !db.graphs.is_empty() {
                 hash.update(rmp_serde::to_vec(&db.graphs).map_err(Error::internal)?);
+            }
+            if !db.sequences.is_empty() {
+                hash.update(rmp_serde::to_vec(&db.sequences).map_err(Error::internal)?);
             }
             hash.update(
                 rmp_serde::to_vec(&(&db.name, db.revision, &db.views, &db.influx, &db.sql_views))

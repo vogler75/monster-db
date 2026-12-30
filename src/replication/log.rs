@@ -85,6 +85,8 @@ pub struct Disk {
     pub active: Option<crate::active::Policy>,
     /// Memory in bytes for the key index of time series.
     pub index_limit: usize,
+    /// Memory in bytes for the keys of ordinary tables.
+    pub table_limit: usize,
     pub durable: AtomicU64,
     pub fault: Arc<std::sync::OnceLock<String>>,
     pub gate: Gate,
@@ -247,6 +249,10 @@ impl Disk {
             active: crate::active::Policy::new(cfg),
             id: cfg.node_id,
             index_limit: usize::try_from(cfg.index_memory_bytes).unwrap_or(usize::MAX),
+            table_limit: match cfg.table_memory_bytes {
+                0 => usize::MAX,
+                n => usize::try_from(n).unwrap_or(usize::MAX),
+            },
             dir: dir.clone(),
             db,
             durable: AtomicU64::new(last),

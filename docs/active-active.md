@@ -148,6 +148,7 @@ Retry the original HTTP commands with their `Idempotency-Key`. The result stays 
 - Missing fields do nothing. An explicit SQL NULL is an observation distinct from JSON null and absence. JSON preserves text and JSONB uses its normalized representation. Stored generated columns are recomputed.
 - The last committed value of a field replaces the previous one, no matter which writer received it. Within one batch the last assignment wins. Sending an old reading again without its original `Idempotency-Key` makes it the newest value.
 - Keep each ordinary transaction on one connection. Either node can originate it. The receiver applies the decided changes without rerunning SQL predicates. Shared time-series inserts use autocommit. Each node serves its own sessions.
+- Identity columns, foreign keys and `DELETE ... WHERE time < x` on a time series are not available.
 - Keep schemas stable. Automatic table and column creation during ingest, schema alteration, table drops, new bulk imports and measurement updates or deletes are disabled. Prepare historical data before provisioning. Existing bulk time seals stay in force. Plan a coordinated re-provisioning for ownership or policy changes.
 
 ### Acknowledgments and retries

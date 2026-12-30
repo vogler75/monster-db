@@ -318,6 +318,7 @@ fn effects(cmd: Option<&Command>) -> Vec<J> {
             Change::CreateInflux(n) => json!({"influxDatabase":n.name,"target":n.target}),
             Change::CreateView(v) => json!({"measurement":v.name,"source":v.table,"lookup":v.join.as_ref().map(|j|&j.table)}),
             Change::Write { table, rows, .. } => json!({"table":table,"changedKeys":rows.len()}),
+            Change::Purge { table, before, .. } => json!({"table":table,"deletesPointsBefore":crate::value::Value::Time(*before).to_string()}),
             Change::Observe(o) => json!({"table":o.table,"points":o.size().0}),
             Change::DropInflux { name, .. } => json!({"removeInfluxName":name,"preservesSource":true}),
             Change::DropTable { name, .. } => json!({"removeTable":name,"deletesData":true}),

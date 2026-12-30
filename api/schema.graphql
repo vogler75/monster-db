@@ -367,6 +367,9 @@ type MetricSample {
   """Estimated memory of the key index of all time series, and its configured limit."""
   indexBytes: UInt64
   indexLimitBytes: UInt64
+  """Estimated memory of the keys and indexes of ordinary tables, and its configured limit if there is one."""
+  tableKeyBytes: UInt64
+  tableKeyLimitBytes: UInt64
 }
 
 type PageInfo { hasNextPage: Boolean!, endCursor: String }
@@ -385,7 +388,7 @@ type Database {
 
 enum TableKind { RELATIONAL TIME_SERIES }
 enum ColumnRole { ATTRIBUTE TIME TAG FIELD }
-enum DataType { BOOLEAN INT32 INT64 UINT64 FLOAT32 FLOAT64 TEXT TIMESTAMP_NS DECIMAL JSON JSONB }
+enum DataType { BOOLEAN INT32 INT64 UINT64 FLOAT32 FLOAT64 TEXT TIMESTAMP_NS DECIMAL JSON JSONB BYTES TEXT_ARRAY INT64_ARRAY }
 enum JsonValuePolicy { NULL_VALUE ERROR }
 
 """Stored scalar column derived from one JSON or JSONB source in this table."""

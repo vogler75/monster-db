@@ -24,6 +24,9 @@ impl Kind {
             Kind::Text | Kind::Json | Kind::Jsonb => D::Utf8,
             Kind::Time => D::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
             Kind::Decimal(p, s) => D::Decimal128(p, s as i8),
+            Kind::Bytes => D::Binary,
+            Kind::TextArray => D::new_list(D::Utf8, true),
+            Kind::IntArray => D::new_list(D::Int64, true),
         }
     }
     pub fn from_arrow(d: &D) -> Kind {
@@ -37,6 +40,16 @@ impl Kind {
             D::Timestamp(..) | D::Date32 | D::Date64 => Kind::Time,
             D::Decimal32(p, r) | D::Decimal64(p, r) | D::Decimal128(p, r) if *r >= 0 => {
                 Kind::Decimal(*p, *r as u8)
+            }
+            // An average of decimals has this type. Values of more digits fail.
+            D::Decimal256(_, r) if (0..=38).contains(r) => Kind::Decimal(38, *r as u8),
+            D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => Kind::Bytes,
+            D::List(f) | D::LargeList(f) | D::FixedSizeList(f, _) => {
+                match Self::from_arrow(f.data_type()) {
+                    Kind::I32 | Kind::I64 => Kind::IntArray,
+                    Kind::Text if !f.data_type().is_nested() => Kind::TextArray,
+                    _ => Kind::Text,
+                }
             }
             _ => Kind::Text,
         }
@@ -104,6 +117,29 @@ pub fn array<'a>(kind: Kind, values: impl Iterator<Item = &'a Value>) -> Result<
         Kind::Text | Kind::Json | Kind::Jsonb => {
             Arc::new(StringArray::from_iter(values.map(Value::text)))
         }
+        Kind::Bytes => typed!(BinaryArray,Value::Bytes(b)=>b.as_slice()),
+        Kind::TextArray => {
+            let mut out = ListBuilder::new(StringBuilder::new());
+            for v in values {
+                if let Value::TextArray(items) = v {
+                    out.append_value(items.iter().map(Option::as_deref));
+                } else {
+                    out.append_null();
+                }
+            }
+            Arc::new(out.finish())
+        }
+        Kind::IntArray => {
+            let mut out = ListBuilder::new(Int64Builder::new());
+            for v in values {
+                if let Value::IntArray(items) = v {
+                    out.append_value(items.iter().copied());
+                } else {
+                    out.append_null();
+                }
+            }
+            Arc::new(out.finish())
+        }
     })
 }
 
@@ -146,6 +182,18 @@ pub fn decode(kind: Kind, a: &ArrayRef) -> Result<Vec<Value>> {
         Kind::Jsonb => values!(StringArray, |s: &str| Value::Jsonb(s.to_owned())),
         Kind::Time => values!(TimestampNanosecondArray, Value::Time),
         Kind::Decimal(_, s) => values!(Decimal128Array, |i| Value::Decimal(decimal_text(i, s))),
+        Kind::Bytes => values!(BinaryArray, |b: &[u8]| Value::Bytes(b.to_vec())),
+        Kind::TextArray => values!(ListArray, |a: ArrayRef| Value::TextArray(
+            a.as_string::<i32>()
+                .iter()
+                .map(|s| s.map(str::to_owned))
+                .collect()
+        )),
+        Kind::IntArray => values!(ListArray, |a: ArrayRef| Value::IntArray(
+            a.as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .iter()
+                .collect()
+        )),
     })
 }
 pub fn rows(batch: &RecordBatch, kinds: &[Kind]) -> Result<Vec<Row>> {

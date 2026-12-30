@@ -117,6 +117,7 @@ impl Database {
                 columns,
                 primary: vec![],
                 revision: v.revision,
+                extras: Default::default(),
             }),
             fixed: None,
             shared_tags: vec![],

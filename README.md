@@ -127,7 +127,7 @@ Start with the [read-only loopback example](examples/mcp.yaml) and connect over 
 | **OpenRaft** | Order committed changes and recover returning voters through log replay or snapshots. |
 | **GraphQL + embedded console** | Inspect replication, create tables, change settings and page through results. |
 
-Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes and DDL use autocommit. The [Parquet import guide](docs/bulk-import.md) covers creating a table, mapping files to an existing schema and resuming verified uploads. Imported historical ranges are sealed against overlapping writes.
+Ordinary SQL tables support snapshot transactions across multiple tables in one database. Time-series writes use autocommit. DDL takes effect immediately, also inside a transaction. The [Parquet import guide](docs/bulk-import.md) covers creating a table, mapping files to an existing schema and resuming verified uploads. Imported historical ranges are sealed against overlapping writes.
 
 ## Choose a replication mode
 
@@ -167,6 +167,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Group measurements, traverse networks and query past membership | [Property graphs](docs/graphs.md) · [Validation and benchmarks](docs/graph-validation.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |
 | Copy tables to Parquet files and back | [Export and import](docs/export-import.md) |
+| Run the MQTT broker MonsterMQ on MonsterDB | [MonsterMQ](docs/monstermq.md) |
 | Query live tables from DuckDB | [PostgreSQL attachment and binary COPY](docs/duckdb.md) |
 | Import historical measurements | [Native Parquet import](docs/bulk-import.md) · [SCADA examples](docs/scada-import.md) |
 | Chart rows, download Parquet files or export a time range | [Rows over time](docs/management.md#rows-over-time) · [Exports](docs/management.md#export-a-time-range) |

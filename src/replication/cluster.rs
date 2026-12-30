@@ -49,6 +49,7 @@ pub struct Replica {
     pub net: Transport,
     pub receiving: Arc<tokio::sync::Mutex<Option<Incoming>>>,
     pub writes: Arc<tokio::sync::Semaphore>,
+    pub(super) numbers: Arc<super::numbers::Numbers>,
 }
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Status {
@@ -176,6 +177,7 @@ impl Replica {
             net,
             receiving: Default::default(),
             writes: Arc::new(tokio::sync::Semaphore::new(64)),
+            numbers: Default::default(),
         })
     }
     pub fn metrics(&self) -> RaftMetrics<Types> {
@@ -405,6 +407,10 @@ impl Replica {
         };
         if grows {
             crate::slices::admit(&self.store, !reserved).await?;
+            if action.is_none() {
+                let state = self.store.state.load();
+                state.admit_rows(&command, self.store.disk.table_limit)?;
+            }
         }
         let size = if let Some(action) = action {
             match action {
@@ -499,6 +505,22 @@ impl Backend for Replica {
         })
         .await
         .map_err(|_| Error::unavailable("local replica still catching up"))
+    }
+    async fn numbers(&self, db: &str, table: &str, column: usize, count: i64) -> Result<i64> {
+        self.allow_write()?;
+        let begun = Instant::now();
+        loop {
+            let result = self.take_numbers(db, table, column, count).await;
+            if !self.unsettled(&result, begun).await {
+                return result;
+            }
+        }
+    }
+    fn packs(&self) -> bool {
+        !self.config.dual()
+    }
+    fn settles(&self) -> bool {
+        !self.config.pair() && !self.config.dual()
     }
     async fn commit(&self, command: Command) -> Result<Applied> {
         self.allow_write()?;

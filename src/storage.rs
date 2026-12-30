@@ -280,7 +280,11 @@ impl SegmentWriter {
         }
         // A dictionary of distinct documents can be larger than any page.
         // Keep pages independently readable for sparse document selections.
-        for column in schema.columns.iter().filter(|c| c.kind.document()) {
+        for column in schema
+            .columns
+            .iter()
+            .filter(|c| c.kind.document() || c.kind == crate::value::Kind::Bytes)
+        {
             props = props.set_column_dictionary_enabled(column.name.as_str().into(), false);
         }
         if let Some(rows) = params.page {

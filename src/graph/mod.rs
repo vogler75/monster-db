@@ -162,6 +162,7 @@ fn registry_schema() -> Schema {
             Column::new("key", Kind::Text, Role::Attribute).required(),
             Column::new("record", Kind::Text, Role::Attribute).required(),
         ],
+        extras: Default::default(),
     }
 }
 pub fn internal(s: &Schema) -> bool {

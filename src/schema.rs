@@ -70,6 +70,65 @@ pub struct Column {
     pub role: Role,
     pub nullable: bool,
     pub generated: Option<Projection>,
+    /// Stored only when present, so other catalogs keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Fill>,
+}
+/// The value of a column that an INSERT leaves out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fill {
+    /// The text form of a constant.
+    Literal(String),
+    /// The start of the transaction.
+    Now,
+    /// The next number of a sequence. `always` rejects other values.
+    Identity { always: bool },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub sql: String,
+}
+/// A reference to the whole primary key of another table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Foreign {
+    pub name: String,
+    pub column: usize,
+    pub table: String,
+    pub cascade: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Index {
+    pub name: String,
+    pub columns: Vec<IndexColumn>,
+    /// The predicate as written. It is informational, the index has all rows.
+    pub filter: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexColumn {
+    pub column: usize,
+    pub descending: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extras {
+    pub key_name: Option<String>,
+    pub checks: Vec<Check>,
+    pub foreign: Vec<Foreign>,
+    pub indexes: Vec<Index>,
+}
+impl Extras {
+    /// Names of constraints and indexes share one name space here.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.key_name
+            .iter()
+            .chain(self.checks.iter().map(|c| &c.name))
+            .chain(self.foreign.iter().map(|f| &f.name))
+            .chain(self.indexes.iter().map(|i| &i.name))
+            .map(String::as_str)
+    }
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 impl Column {
     pub fn new(name: impl Into<String>, kind: Kind, role: Role) -> Self {
@@ -79,7 +138,11 @@ impl Column {
             role,
             nullable: role != Role::Time,
             generated: None,
+            default: None,
         }
+    }
+    pub fn identity(&self) -> bool {
+        matches!(self.default, Some(Fill::Identity { .. }))
     }
     pub fn required(mut self) -> Self {
         self.nullable = false;
@@ -107,6 +170,9 @@ pub struct Schema {
     pub columns: Vec<Column>,
     pub primary: Vec<usize>,
     pub revision: u64,
+    /// Constraints and indexes of a relational table. Stored only when present.
+    #[serde(default, skip_serializing_if = "Extras::is_empty")]
+    pub extras: Extras,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -123,7 +189,31 @@ pub fn unsigned_time(bytes: &[u8]) -> Option<i64> {
     Some((u64::from_be_bytes(*raw) ^ (1 << 63)) as i64)
 }
 
-fn encode(v: &Value, out: &mut Vec<u8>) -> Result<()> {
+/// Encode a value of an index so that bytes compare like SQL values.
+pub(crate) fn sortable(kind: Kind, v: &Value, out: &mut Vec<u8>) -> Result<()> {
+    if v == &Value::Null {
+        out.push(2);
+        return Ok(());
+    }
+    out.push(1);
+    match (v, kind) {
+        (Value::Float(f), _) => {
+            // Zero has two representations that compare equal.
+            let bits = (f + 0.0).to_bits() as i64;
+            let ordered = bits ^ ((bits >> 63) | i64::MIN);
+            out.extend(ordered.to_be_bytes());
+            Ok(())
+        }
+        (Value::Decimal(s), Kind::Decimal(p, r)) => {
+            let n = crate::value::decimal(s, p, r)?;
+            out.extend((n ^ i128::MIN).to_be_bytes());
+            Ok(())
+        }
+        _ => encode(v, out),
+    }
+}
+/// The key encoding of one value.
+pub(crate) fn encode(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     match v {
         Value::Text(s) | Value::Decimal(s) => {
             out.extend(s.as_bytes());
@@ -132,6 +222,41 @@ fn encode(v: &Value, out: &mut Vec<u8>) -> Result<()> {
         Value::Int(n) | Value::Time(n) => out.extend(signed(*n)),
         Value::Uint(n) => out.extend(n.to_be_bytes()),
         Value::Bool(v) => out.push(*v as u8),
+        // Keep the order and mark the end of each part.
+        Value::Bytes(b) => {
+            for &b in b {
+                out.push(b);
+                if b == 0 {
+                    out.push(0xff)
+                }
+            }
+            out.extend([0, 0])
+        }
+        Value::TextArray(items) => {
+            for item in items {
+                match item {
+                    Some(s) => {
+                        out.push(1);
+                        out.extend(s.as_bytes());
+                        out.push(0)
+                    }
+                    None => out.push(2),
+                }
+            }
+            out.push(0)
+        }
+        Value::IntArray(items) => {
+            for item in items {
+                match item {
+                    Some(n) => {
+                        out.push(1);
+                        out.extend(signed(*n))
+                    }
+                    None => out.push(2),
+                }
+            }
+            out.push(0)
+        }
         Value::Null => return Err(Error::new("23502", "null primary key")),
         _ => return Err(Error::invalid("invalid primary key type")),
     }
@@ -155,6 +280,7 @@ impl Schema {
             columns,
             primary,
             revision: 1,
+            extras: Extras::default(),
         };
         if !s.series {
             for &i in &s.primary {
@@ -223,7 +349,7 @@ impl Schema {
                 return Err(Error::invalid("tags must have type TEXT"));
             }
             if let Some(p) = &c.generated {
-                if c.kind.document()
+                if !c.kind.scalar()
                     || matches!(c.role, Role::Tag | Role::Time)
                     || self
                         .columns
@@ -236,7 +362,21 @@ impl Schema {
                 }
                 json_path(&p.path)?;
             }
+            if let Some(fill) = &c.default {
+                let fits = match fill {
+                    Fill::Literal(s) => c.kind.parse(s).is_ok(),
+                    Fill::Now => c.kind == Kind::Time,
+                    Fill::Identity { .. } => matches!(c.kind, Kind::I32 | Kind::I64) && !c.nullable,
+                };
+                if self.series || c.generated.is_some() || !fits {
+                    return Err(Error::new(
+                        "42P16",
+                        format!("unsupported default for column {}", c.name),
+                    ));
+                }
+            }
         }
+        self.validate_extras()?;
         if self.series {
             if self.indices(Role::Time).count() != 1 || self.indices(Role::Field).count() == 0 {
                 return Err(Error::invalid(
@@ -269,6 +409,62 @@ impl Schema {
             }
         }
         Ok(())
+    }
+    fn validate_extras(&self) -> Result<()> {
+        let e = &self.extras;
+        if self.series && !e.is_empty() {
+            return Err(Error::unsupported(
+                "time-series tables have no constraints or indexes",
+            ));
+        }
+        let mut names = HashSet::new();
+        for name in e.names() {
+            validate_name(name)?;
+            if !names.insert(name) {
+                return Err(Error::new("42710", format!("{name} already exists")));
+            }
+        }
+        for i in &e.indexes {
+            let mut used = HashSet::new();
+            if i.columns.is_empty()
+                || i.columns.iter().any(|c| {
+                    !used.insert(c.column)
+                        || self.columns.get(c.column).is_none_or(|c| c.kind.document())
+                })
+            {
+                return Err(Error::unsupported(
+                    "an index needs distinct columns that are not JSON",
+                ));
+            }
+        }
+        for f in &e.foreign {
+            let column = self.columns.get(f.column);
+            if column.is_none_or(|c| c.generated.is_some()) {
+                return Err(Error::invalid("invalid column in a foreign key"));
+            }
+        }
+        Ok(())
+    }
+    /// The name of the primary key constraint and its index.
+    pub fn key_name(&self) -> String {
+        let name = self.extras.key_name.clone();
+        name.unwrap_or_else(|| format!("{}_pkey", self.name))
+    }
+    /// The column that other tables can reference.
+    pub fn referable(&self) -> Option<usize> {
+        match (&self.primary[..], self.series) {
+            (&[i], false) => Some(i),
+            _ => None,
+        }
+    }
+    /// The key of the row that a foreign key value points to.
+    pub fn reference(&self, v: &Value) -> Result<Key> {
+        let mut bytes = Vec::new();
+        encode(v, &mut bytes)?;
+        Ok(Key {
+            partition: 0,
+            bytes,
+        })
     }
     /// Normalize a row before replicating it, parsing a source once for all its generated columns.
     pub fn complete(&self, row: &mut Row) -> Result<()> {
@@ -358,7 +554,7 @@ impl View {
     pub fn native(s: &Schema) -> Self {
         let mappings = |role| {
             s.indices(role)
-                .filter(|&i| !s.columns[i].kind.document())
+                .filter(|&i| s.columns[i].kind.scalar())
                 .map(|i| Mapping {
                     idx: i,
                     alias: s.columns[i].name.clone(),
@@ -497,7 +693,7 @@ impl View {
             }
             if s.columns
                 .get(m.idx)
-                .is_none_or(|c| c.kind.document() || c.kind == Kind::Time)
+                .is_none_or(|c| !c.kind.scalar() || c.kind == Kind::Time)
             {
                 return Err(Error::invalid(
                     "map a scalar projection, not a document or timestamp",
@@ -548,5 +744,71 @@ impl View {
             .find(|m| m.alias == name)
             .map(|m| m.idx)
             .ok_or_else(|| Error::column(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_values_sort_like_sql() {
+        let check = |kind: Kind, values: &[&str]| {
+            let mut last = vec![];
+            for v in values {
+                let mut out = vec![];
+                sortable(kind, &kind.parse(v).unwrap(), &mut out).unwrap();
+                assert!(out > last, "{kind:?} {v}");
+                last = out;
+            }
+            let mut null = vec![];
+            sortable(kind, &Value::Null, &mut null).unwrap();
+            assert!(null > last);
+        };
+        check(Kind::F64, &["-1e300", "-2", "-1e-300", "0", "1e-300", "2"]);
+        check(
+            Kind::Decimal(10, 2),
+            &["-10.5", "-9", "0", "0.01", "9", "10"],
+        );
+        check(Kind::I64, &["-9223372036854775808", "-1", "0", "5"]);
+        check(Kind::Text, &["", "a", "a b", "ab", "b"]);
+        check(Kind::Bytes, &["", r"\x00", r"\x0000", r"\x0001", r"\x01"]);
+        check(Kind::TextArray, &["{}", "{\"\"}", "{a}", "{a,a}", "{ab}"]);
+        check(Kind::Bool, &["false", "true"]);
+        let zero = |s: &str| {
+            let mut out = vec![];
+            sortable(Kind::F64, &Kind::F64.parse(s).unwrap(), &mut out).unwrap();
+            out
+        };
+        assert_eq!(zero("-0"), zero("0"));
+    }
+
+    /// Catalogs without the new options must keep their bytes.
+    #[test]
+    fn options_are_stored_only_when_used() {
+        let mut s = Schema::new(
+            "t",
+            false,
+            vec![Column::new("id", Kind::I64, Role::Attribute)],
+            vec![0],
+        )
+        .unwrap();
+        let bytes = rmp_serde::to_vec(&s).unwrap();
+        assert_eq!(bytes[0], 0x96);
+        assert_eq!(rmp_serde::from_slice::<Schema>(&bytes).unwrap(), s);
+        s.columns[0].default = Some(Fill::Identity { always: true });
+        s.extras.indexes.push(Index {
+            name: "i".into(),
+            columns: vec![IndexColumn {
+                column: 0,
+                descending: true,
+            }],
+            filter: None,
+        });
+        s.validate().unwrap();
+        let bytes = rmp_serde::to_vec(&s).unwrap();
+        assert_eq!(rmp_serde::from_slice::<Schema>(&bytes).unwrap(), s);
+        s.series = true;
+        assert!(s.validate().is_err());
     }
 }

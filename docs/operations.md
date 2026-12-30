@@ -286,6 +286,7 @@ Set the optional path `export_dir` in the same section to choose where [time-ran
 | `scrub_seconds` | 86,400 | Target time for a sweep of published files, from 1 second to 7 days, averaging at most 32 MiB/s of file reads |
 | `startup_verification` | `full` | Checks of the Parquet files [before the node becomes ready](#startup-verification), `full` or `quick` |
 | `index_memory_bytes` | 1,073,741,824 | [Memory for the key index](#memory-for-time-series) of time series, from 1 MiB to 1 TiB |
+| `table_memory_bytes` | 0 | [Memory for ordinary tables](#memory-for-ordinary-tables), up to 1 TiB. 0 means no limit. |
 
 The configuration editor uses optimistic revisions. Reload after a conflict. The four live settings are validated and replicated before activation.
 
@@ -352,6 +353,16 @@ The `indexBytes` and `indexLimitBytes` metrics show the current size and the lim
 Lowering the limit takes effect at the next start, which then moves the oldest rows before the node is ready. The first start after an upgrade does the same if the existing points exceed the limit. It handles one day at a time and needs memory for the largest one.
 
 **There is no way back to an older version once a node has slices.** It refuses the data directory and backups with slices instead of returning incomplete results. Export a backup before the upgrade.
+
+### Memory for ordinary tables
+
+**After the first `DELETE` from an ordinary table, versions up to 0.6.1 cannot open the data any more**, because the node then stores when it may forget deleted keys. The same applies to the new [column types, rules and indexes](compatibility.md#column-rules-and-indexes) and to [deletion by time](compatibility.md#deleting-old-points). Take a [verified backup](#backup-and-restore) before the upgrade.
+
+Every key of an ordinary table stays in memory, together with the values of its indexes. Expect about 250 bytes per row and roughly the same again for each index. Use a time series for data that grows without an end.
+
+- **Deleted keys** stay in memory for about ten minutes, so that older transactions still notice the deletion. The next checkpoint that merges the table then removes them.
+- **`storage.table_memory_bytes`** limits the total of all ordinary tables. Beyond it, new rows fail with `53200`, while updates and deletes still work. In a majority cluster, the leader applies its own value to the writes of all clients. Set the same value on every node.
+- **`tableKeyBytes` and `tableKeyLimitBytes`** in the metrics show the current size and the limit.
 
 ## One version on all nodes
 

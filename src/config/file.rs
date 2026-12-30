@@ -131,6 +131,12 @@ pub struct Storage {
     #[serde(default = "index_memory")]
     #[schemars(range(min = 1048576, max = 1099511627776u64))]
     index_memory_bytes: u64,
+    /// Memory in bytes for the keys and indexes of ordinary tables on this node. New rows are
+    /// refused beyond it, while updates and deletes still work. 0 by default for no limit. A
+    /// majority cluster applies the value of its leader, so use the same one on all nodes.
+    #[serde(default)]
+    #[schemars(range(max = 1099511627776u64))]
+    table_memory_bytes: u64,
 }
 
 fn min_password_length() -> usize {
@@ -254,6 +260,7 @@ impl NodeFile {
                 scrub_seconds: scrub_seconds(),
                 startup_verification: StartupVerification::default(),
                 index_memory_bytes: index_memory(),
+                table_memory_bytes: 0,
             },
             security: Security::default(),
             graphql: Graphql::default(),
@@ -352,6 +359,7 @@ impl From<NodeFile> for Config {
             scrub_seconds,
             startup_verification,
             index_memory_bytes,
+            table_memory_bytes,
         } = storage;
         let Security {
             anonymous_read_access,
@@ -402,6 +410,7 @@ impl From<NodeFile> for Config {
             scrub_seconds,
             startup_verification,
             index_memory_bytes,
+            table_memory_bytes,
             anonymous_read_access,
             anonymous_write_access,
             password_access,

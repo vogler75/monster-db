@@ -889,6 +889,14 @@
               "$ref": "#/definitions/StartupVerification"
             }
           ]
+        },
+        "table_memory_bytes": {
+          "description": "Memory in bytes for the keys and indexes of ordinary tables on this node. New rows are refused beyond it, while updates and deletes still work. 0 by default for no limit. A majority cluster applies the value of its leader, so use the same one on all nodes.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 1099511627776.0,
+          "minimum": 0.0
         }
       },
       "additionalProperties": false

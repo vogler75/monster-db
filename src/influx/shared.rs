@@ -27,7 +27,7 @@ fn mappings(columns: &[Column], keep: impl Fn(usize) -> bool) -> (Vec<Mapping>, 
         };
         match c.role {
             Role::Tag if c.name != MEASUREMENT => tags.push(map(&c.name)),
-            Role::Field if !c.kind.document() => fields.push(map(names::field_name(c))),
+            Role::Field if c.kind.scalar() => fields.push(map(names::field_name(c))),
             _ => (),
         }
     }
@@ -74,6 +74,7 @@ impl Shared {
                     columns: q.columns.clone(),
                     primary: vec![],
                     revision: 0,
+                    extras: Default::default(),
                 };
                 (Arc::new(schema), None, Some(query::stored(db, q).await?))
             }

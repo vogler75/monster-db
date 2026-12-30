@@ -32,20 +32,55 @@ Use a normal driver, set the database and username explicitly, and configure ver
 
 | Area | Behavior |
 |---|---|
-| Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME` and `TAGS`. `CREATE DATABASE` and [`DROP DATABASE`](operations.md#dropping-a-database), adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table, optionally [joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table). DDL requires autocommit. |
+| Tables | `CREATE TABLE` with an explicit primary key, possibly composite. `CREATE TIMESERIES TABLE` with `TIME` and `TAGS`. `CREATE DATABASE` and [`DROP DATABASE`](operations.md#dropping-a-database), adding a column, dropping a table and creating or dropping a [measurement](architecture.md#existing-sql-tables-as-measurements) on an existing table, optionally [joined with a lookup table](architecture.md#measurements-joined-with-a-lookup-table). See [column rules and indexes](#column-rules-and-indexes). DDL inside a transaction [commits at once](#ddl-in-a-transaction). |
 | Views | `CREATE [OR REPLACE] VIEW` and `DROP VIEW [IF EXISTS]` for [read-only queries with a name](#views). |
 | Property graphs | [SQL/PGQ subset](graphs.md#sql-and-time) with `CREATE PROPERTY GRAPH`, `DROP PROPERTY GRAPH` and `GRAPH_TABLE` in SQL. Use bounded walks, mapped tables and typed signal relations. The [examples](../tests/graph/fixtures/) run with PostgreSQL clients. |
-| Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505`. |
+| Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT ... ON CONFLICT DO NOTHING` or `DO UPDATE`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505` without `ON CONFLICT`. |
 | Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets with `date_bin` or [`time_bucket`](#time-buckets). External file and network table functions are disabled. |
 | Text patterns | `LIKE`, `~` and `SUBSTRING(text FROM 'pattern')`. The latter returns the first group of the regular expression, or the whole match without a group. Patterns use the [Rust syntax](https://docs.rs/regex/latest/regex/#syntax), which has no back references. |
-| Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. |
-| Conflicts | Written keys are checked against the read index. Concurrent changes to the same key can fail at commit with `40001`. Retry the entire transaction after a confirmed conflict. Disjoint writes can exhibit write skew. Serializable isolation, distributed transactions and savepoints are outside this profile. |
-| Time series | Use Line Protocol or SQL `INSERT` in autocommit. The point key is timestamp plus its complete tag set. A supplied field replaces the prior value. An omitted field survives. An explicit nullable SQL field can be cleared with `NULL`. Tags cannot be empty. Omit absent optional tags. Explicit NULL tags are rejected. |
+| Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. In the extended protocol, all changes of ordinary tables up to `Sync` commit together, as a JDBC batch expects. |
+| Conflicts | Written keys are checked against the read index. After a concurrent change to the same key, MonsterDB [runs the statements again](#concurrent-changes). If their results differ, the commit fails with `40001`. Retry the entire transaction then. Disjoint writes can exhibit write skew. Serializable isolation, distributed transactions and savepoints are outside this profile. |
+| Time series | Use Line Protocol or SQL `INSERT` in autocommit. The point key is timestamp plus its complete tag set. A supplied field replaces the prior value. An omitted field survives. An explicit nullable SQL field can be cleared with `NULL`. Tags cannot be empty. Omit absent optional tags. Explicit NULL tags are rejected. `DELETE FROM t WHERE time < x` in autocommit [removes old points](#deleting-old-points). |
 | Session features | UTF-8, UTC, supported `SET` and `SHOW` options, `RESET`, `DEALLOCATE` and `DISCARD ALL`. See the [actual settings](../src/sql/preferences.rs). |
 | Binary export | `COPY (SELECT …) TO STDOUT (FORMAT binary)` and `COPY table (columns) TO STDOUT (FORMAT binary)` stream rows from a single read snapshot. Send COPY as its own command. See [limits and examples](duckdb.md#binary-copy). |
-| Scope | The current engine has no foreign keys, arbitrary secondary indexes, custom PostgreSQL extensions, procedural language, COPY FROM, text or CSV COPY, server-side COPY files or cross-database queries. It uses its own control plane for identities and settings. |
+| Scope | The current engine has no unique indexes besides the primary key, custom PostgreSQL extensions, procedural language such as `DO` blocks, COPY FROM, text or CSV COPY, server-side COPY files or cross-database queries. It uses its own control plane for identities and settings. |
 
-SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PRECISION`, `DECIMAL(p,s)`, `TEXT`, `TIMESTAMPTZ`, `JSON` and `JSONB`. Decimal precision is at most 38. Unqualified `NUMERIC` defaults to precision 38 and scale 12. `SMALLINT` uses the 32-bit type and `VARCHAR(n)` uses text storage. The length modifier does not impose a character limit. PostgreSQL binary timestamps are microsecond values while native timestamps and point identity use signed UTC nanoseconds. Do not use a round trip through a microsecond timestamp to identify points closer together than a microsecond.
+SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PRECISION`, `DECIMAL(p,s)`, `TEXT`, `TIMESTAMPTZ`, `JSON`, `JSONB`, `BYTEA`, `TEXT[]` and `BIGINT[]`. Decimal precision is at most 38. Unqualified `NUMERIC` defaults to precision 38 and scale 12. `SMALLINT` uses the 32-bit type and `VARCHAR(n)` uses text storage. The length modifier does not impose a character limit. PostgreSQL binary timestamps are microsecond values while native timestamps and point identity use signed UTC nanoseconds. Do not use a round trip through a microsecond timestamp to identify points closer together than a microsecond.
+
+### Column rules and indexes
+
+Ordinary tables support the following in `CREATE TABLE`. Time series accept none of it.
+
+| Rule | Behavior |
+|---|---|
+| `DEFAULT` | A constant, `now()` or `CURRENT_TIMESTAMP`. `ALTER TABLE ... ADD COLUMN` also accepts it. |
+| `SERIAL`, `BIGSERIAL`, `GENERATED ... AS IDENTITY` | Increasing numbers. The leader reserves blocks of 1,000, so gaps are normal, for example after a restart. |
+| `CHECK` | A condition on the columns of one row |
+| `REFERENCES` | One column that refers to the primary key of another table, with `ON DELETE CASCADE` or without an action |
+| `CREATE INDEX` | One or more columns, optionally with a `WHERE` condition. An index makes conditions and `ORDER BY ... LIMIT` faster and keeps its values in memory. `UNIQUE` is not supported. |
+
+[Active/active](active-active.md) rejects identity columns and foreign keys, because both writers could assign the same number or break a reference.
+
+### DDL in a transaction
+
+A statement such as `CREATE TABLE` inside `BEGIN` takes effect immediately, and `ROLLBACK` does not undo it. The server reports this in a notice. After uncommitted changes of rows the statement fails with `25001`. Commit them first. A `REPEATABLE READ` transaction rejects it as well once it has read something, because its snapshot would change.
+
+### Concurrent changes
+
+PostgreSQL waits when two sessions change the same row. MonsterDB detects the conflict at commit and then runs the statements of the transaction again on the current data. It commits only if the client would have seen the same results and row counts. Otherwise the commit fails with `40001`.
+
+- `SET monsterdb.conflict_counts = 'lower'` also accepts an `UPDATE` or `DELETE` that finds fewer rows than the client was told. Use it for clients that ignore these counts.
+- `SELECT ... FOR UPDATE` works in an explicit transaction. It does not lock. MonsterDB notices a concurrent change only for rows that the transaction changes itself, so also update the row that you read `FOR UPDATE`. `SKIP LOCKED` never skips a row.
+
+### Deleting old points
+
+`DELETE FROM readings WHERE time < x` removes all older points of a time series at once, whatever their number, and returns how many there were. The condition can use `<=` and an expression without columns, such as `now() - INTERVAL '30 days'`.
+
+- Other conditions, `RETURNING` and explicit transactions are not supported here.
+- The disk space is released after a later checkpoint.
+- A point that arrives afterwards with an older time is stored as usual.
+- Imported history is only deleted in whole files. If `x` lies within one, the statement fails and names the time to use instead.
+- [Active/active](active-active.md) does not support it.
 
 ### Views
 
@@ -140,8 +175,8 @@ Other conditions, such as `value IS NOT NULL` or `value > 100`, are checked on t
 ### Limits
 
 - A SQL request is limited to 8 MiB, 200,000 tokens and 256 statements. An extended-protocol prepared command contains one statement. A session tracks up to 1,024 prepared statements within a 32 MiB text budget.
-- Each commit has a 16 MiB logical size estimate and up to 100,000 mutations. The estimate includes key and in-memory cell sizes. A compact input body can exceed this budget after binding. Split large loads and migrations deliberately.
-- An explicit transaction lasts at most five minutes. A timed-out statement inside a transaction requires rollback. SQL results are limited to 32 MiB and the configured maximum row count. Use `LIMIT` and a stable key predicate to page large results.
+- Each commit has a 16 MiB logical size estimate and up to 100,000 mutations. The estimate includes key and in-memory cell sizes. Without active/active, a commit can also delete up to 2,000,000 rows. A compact input body can exceed this budget after binding. Split large loads and migrations deliberately.
+- An explicit transaction lasts at most five minutes. A timed-out statement inside a transaction requires rollback. PostgreSQL clients receive results of any size, because the server sends rows beyond 32 MiB or the configured row limit while the query runs. The query starts again for this, so a large result takes longer. All other interfaces keep both limits. Use `LIMIT` and a stable key predicate there.
 - A query can use about 230 MiB of working memory. A join holds its smaller input in memory, chosen from the row counts of the tables whatever their order in the query. Joining two large tables can fail with `53200`.
 - JSON inputs are limited to 1 MiB, nesting depth 64 and 131,072 nodes. A table supports up to 1,024 columns. An encoded key is limited to 16 KiB.
 

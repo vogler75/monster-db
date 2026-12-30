@@ -1,5 +1,7 @@
 pub mod catalog;
+pub(crate) mod constraints;
 pub mod ddl;
+pub(crate) mod direct;
 pub mod dml;
 mod joined;
 pub mod json;
@@ -14,5 +16,6 @@ pub mod syntax;
 mod tests;
 mod text;
 mod time;
+mod types;
 pub mod views;
 pub use joined::Measurement;

@@ -58,6 +58,7 @@ impl SqlView {
             columns: self.columns.clone(),
             primary: vec![],
             revision: self.revision,
+            extras: Default::default(),
         }
     }
     fn reads(&self, relation: &str) -> bool {

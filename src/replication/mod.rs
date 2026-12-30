@@ -13,6 +13,7 @@ pub mod log;
 pub mod machine;
 pub mod membership;
 pub mod network;
+pub(crate) mod numbers;
 pub mod pair;
 pub mod rpc;
 

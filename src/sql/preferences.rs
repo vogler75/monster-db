@@ -8,6 +8,8 @@ use sqlparser::ast::{ContextModifier, Expr, Reset, Set, Value};
 pub struct Preferences {
     pub application_name: String,
     pub timeout_ms: u64,
+    /// After a conflict, an UPDATE or DELETE may find fewer rows than it reported.
+    pub lower_counts: bool,
     extra_float_digits: i8,
     messages: String,
 }
@@ -16,10 +18,19 @@ impl Default for Preferences {
         Self {
             application_name: String::new(),
             timeout_ms: 0,
+            lower_counts: false,
             extra_float_digits: 1,
             messages: "notice".into(),
         }
     }
+}
+const CONFLICT_COUNTS: &str = "monsterdb.conflict_counts";
+fn key(name: &sqlparser::ast::ObjectName) -> Result<String> {
+    let full = name.to_string().to_lowercase();
+    if full == CONFLICT_COUNTS {
+        return Ok(full);
+    }
+    syntax::name(name)
 }
 fn setting(e: &Expr) -> Result<String> {
     match e {
@@ -62,7 +73,7 @@ impl Preferences {
                 values,
                 hivevar: false,
             } if !values.is_empty() => {
-                let name = syntax::name(variable)?;
+                let name = key(variable)?;
                 if values.len() == 1
                     && matches!(&values[0], Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
                 {
@@ -90,6 +101,9 @@ impl Preferences {
         match key.as_str() {
             "application_name" if value.len() <= 1024 => self.application_name = value,
             "statement_timeout" => self.timeout_ms = duration_ms(&norm)?,
+            CONFLICT_COUNTS if matches!(norm.as_str(), "exact" | "lower") => {
+                self.lower_counts = norm == "lower"
+            }
             "extra_float_digits" => {
                 self.extra_float_digits = norm
                     .parse::<i8>()
@@ -147,6 +161,7 @@ impl Preferences {
         match key {
             "application_name" => self.application_name.clear(),
             "statement_timeout" => self.timeout_ms = 0,
+            CONFLICT_COUNTS => self.lower_counts = false,
             "extra_float_digits" => self.extra_float_digits = 1,
             "client_min_messages" => self.messages = "notice".into(),
             "client_encoding"
@@ -161,7 +176,7 @@ impl Preferences {
     pub fn reset(&mut self, change: &Reset) -> Result<()> {
         match change {
             Reset::ALL => *self = Self::default(),
-            Reset::ConfigurationParameter(n) => self.reset_key(&syntax::name(n)?)?,
+            Reset::ConfigurationParameter(n) => self.reset_key(&key(n)?)?,
             _ => return Err(Error::unsupported("cannot change the session identity")),
         }
         Ok(())
@@ -176,6 +191,13 @@ impl Preferences {
                 return Ok(format!("{}ms", self.timeout_ms));
             }
             "statement_timeout" => "0",
+            CONFLICT_COUNTS => {
+                if self.lower_counts {
+                    "lower"
+                } else {
+                    "exact"
+                }
+            }
             "timezone" | "time zone" => "UTC",
             "server_version" => "16.0",
             "server_version_num" => "160000",

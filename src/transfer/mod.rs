@@ -368,12 +368,14 @@ fn decode(schema: &Schema, data: Bytes) -> Result<Vec<Vec<(usize, Value)>>> {
             DataType::Dictionary(_, v) => v.as_ref(),
             d => d,
         };
-        if source.arrow() == DataType::Utf8
+        let unknown = source.arrow() == DataType::Utf8
             && !matches!(
                 text,
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
-            )
-        {
+            );
+        // Lists and bytes have no text form that another column should store.
+        let special = source == Kind::Bytes || source.array();
+        if unknown || special && schema.columns[i].kind != source {
             return Err(Error::unsupported(format!(
                 "column {} has the unsupported Parquet type {}",
                 field.name(),
@@ -383,7 +385,8 @@ fn decode(schema: &Schema, data: Bytes) -> Result<Vec<Vec<(usize, Value)>>> {
         columns.push((position, i, source));
     }
     if let Some(c) = schema.columns.iter().enumerate().find_map(|(i, c)| {
-        (!c.nullable && c.generated.is_none() && !columns.iter().any(|x| x.1 == i)).then_some(c)
+        let open = !c.nullable && c.generated.is_none() && (c.default.is_none() || c.identity());
+        (open && !columns.iter().any(|x| x.1 == i)).then_some(c)
     }) {
         return Err(Error::invalid(format!(
             "the file lacks the required column {}",
@@ -450,12 +453,19 @@ fn change(
             c.name
         )));
     }
+    // Columns that the file lacks get their default, as in an INSERT.
+    let mut empty = vec![Value::Null; s.columns.len()];
+    if !s.series {
+        for (v, c) in empty.iter_mut().zip(&s.columns) {
+            *v = crate::sql::dml::default(c)?;
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut points = Points::new();
     let mut kept = vec![];
     let mut keyed = Vec::with_capacity(rows.len());
     for values in rows {
-        let mut row = vec![Value::Null; s.columns.len()];
+        let mut row = empty.clone();
         for (i, v) in &values {
             if !s.series || s.primary.contains(i) {
                 row[*i] = v.clone();
@@ -539,6 +549,7 @@ async fn import(
         return Ok(Json(json!({ "repeated": true })));
     }
     let (db, name, existing) = (q.db.clone(), q.table.clone(), q.existing);
+    let pinned = state.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let db = state.database(&db)?;
         let table = db.table(&name)?;
@@ -555,6 +566,8 @@ async fn import(
     });
     let (total, count, command) = prepared.await.map_err(Error::internal)??;
     if let Some(command) = command {
+        crate::sql::constraints::check_rows(&pinned, &command).await?;
+        drop(pinned);
         // As for Line Protocol, shared points must not wait for a remote copy in turn.
         if matches!(command.changes.first(), Some(Change::Observe(_))) {
             turn.take();

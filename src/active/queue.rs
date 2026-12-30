@@ -35,6 +35,7 @@ fn schema() -> Schema {
         revision: 1,
         primary: vec![0],
         columns: vec![Column::new("batch", Kind::Text, Role::Attribute)],
+        extras: Default::default(),
     }
 }
 impl Snapshot {

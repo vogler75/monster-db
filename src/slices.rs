@@ -116,6 +116,37 @@ impl State {
         let tables = self.databases.values().flat_map(|d| d.tables.values());
         tables.map(|t| t.index_size()).sum()
     }
+    /// Estimated memory of the keys and indexes of all ordinary tables.
+    pub fn table_memory(&self) -> usize {
+        let tables = self.databases.values().flat_map(|d| d.tables.values());
+        tables.map(|t| t.key_memory()).sum()
+    }
+    /// Refuse new rows of ordinary tables beyond a memory limit.
+    pub(crate) fn admit_rows(&self, command: &crate::engine::Command, limit: usize) -> Result<()> {
+        if limit == usize::MAX || self.table_memory() < limit {
+            return Ok(());
+        }
+        for c in &command.changes {
+            let crate::engine::Change::Write { table, rows, .. } = c else {
+                continue;
+            };
+            let Ok(t) = self.table(&command.db, table) else {
+                continue;
+            };
+            if t.schema.series {
+                continue;
+            }
+            for m in rows.iter().filter(|m| m.row.is_some()) {
+                if !t.exists(&m.key)? {
+                    return Err(Error::new(
+                        "53200",
+                        "the keys of ordinary tables use all of table_memory_bytes",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn has_slices(&self) -> bool {
         let mut tables = self.databases.values().flat_map(|d| d.tables.values());
         tables.any(|t| t.has_slices())

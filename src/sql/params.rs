@@ -87,6 +87,15 @@ pub fn hint(e: &Expr, db: &Database) -> Option<Kind> {
         Expr::Cast { data_type, .. } => Kind::from_name(&data_type.to_string()).ok(),
         Expr::TypedString(t) => Kind::from_name(&t.data_type.to_string()).ok(),
         Expr::Nested(v) => hint(v, db),
+        Expr::CompoundFieldAccess { root, access_chain }
+            if matches!(access_chain[..], [ast::AccessExpr::Subscript(_)]) =>
+        {
+            match hint(root, db)? {
+                Kind::TextArray => Some(Kind::Text),
+                Kind::IntArray => Some(Kind::I64),
+                _ => None,
+            }
+        }
         Expr::BinaryOp { left, op, .. } => {
             use ast::BinaryOperator::*;
             match op {
@@ -106,6 +115,8 @@ pub fn hint(e: &Expr, db: &Database) -> Option<Kind> {
                 "jsonb_set" | "mdb_jsonb" => Some(Kind::Jsonb),
                 "json_query" | "mdb_json" => Some(Kind::Json),
                 "json_exists" => Some(Kind::Bool),
+                "array_length" | "cardinality" => Some(Kind::I32),
+                "array_to_string" => Some(Kind::Text),
                 n if n.starts_with("mdb_value_") => syntax::value_kind(n).ok(),
                 "coalesce" | "min" | "max" => args.first().and_then(|v| hint(v, db)),
                 _ => None,
@@ -169,6 +180,23 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
                     }
                 }
             }
+            if let Some(ast::OnInsert::OnConflict(on)) = &i.on
+                && let ast::OnConflictAction::DoUpdate(update) = &on.action
+            {
+                for a in &update.assignments {
+                    if let AssignmentTarget::ColumnName(n) = &a.target {
+                        let column = table.idx(&syntax::name(n)?)?;
+                        expect(&a.value, Some(table.columns[column].kind))?
+                    }
+                }
+            }
+        }
+        Statement::Query(q) => {
+            if let Some(ast::LimitClause::LimitOffset { limit, offset, .. }) = &q.limit_clause {
+                for e in limit.iter().chain(offset.iter().map(|o| &o.value)) {
+                    expect(e, Some(Kind::I64))?
+                }
+            }
         }
         Statement::Update(u) => {
             let table = &db.table(&table(&u.table.relation)?)?.schema;
@@ -203,6 +231,45 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
                         },
                     )?;
                     expect(left, infer_column(right))?;
+                }
+                Expr::AnyOp { left, right, .. } => {
+                    let right = match right.as_ref() {
+                        Expr::Nested(e) => e,
+                        e => e,
+                    };
+                    expect(
+                        right,
+                        match infer_column(left) {
+                            Some(Kind::I32 | Kind::I64) => Some(Kind::IntArray),
+                            Some(Kind::Text) => Some(Kind::TextArray),
+                            _ => None,
+                        },
+                    )?;
+                    expect(
+                        left,
+                        match infer_column(right) {
+                            Some(Kind::IntArray) => Some(Kind::I64),
+                            Some(Kind::TextArray) => Some(Kind::Text),
+                            _ => None,
+                        },
+                    )?;
+                }
+                Expr::Function(f) => {
+                    if let ast::FunctionArguments::List(list) = &f.args
+                        && f.name.to_string().eq_ignore_ascii_case("make_interval")
+                    {
+                        for arg in &list.args {
+                            if let ast::FunctionArg::ExprNamed {
+                                name,
+                                arg: ast::FunctionArgExpr::Expr(e),
+                                ..
+                            } = arg
+                            {
+                                let secs = name.to_string().eq_ignore_ascii_case("secs");
+                                expect(e, Some(if secs { Kind::F64 } else { Kind::I32 }))?;
+                            }
+                        }
+                    }
                 }
                 _ => (),
             }

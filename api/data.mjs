@@ -156,13 +156,13 @@ async function transactions() {
       await x.end()
     }
     await check(node, "A", 3)
-    await a.query("BEGIN")
-    await b.query("BEGIN")
+    await a.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    await b.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
     await a.query("UPDATE assets SET site='D' WHERE id='M7'")
     await a.query("INSERT INTO history VALUES ('move','D')")
     await b.query("UPDATE assets SET site='E' WHERE id='M7'")
     await b.query("INSERT INTO history VALUES ('lose','E')")
-    await c.query("BEGIN READ ONLY")
+    await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     await a.query("COMMIT")
     await error(b, "COMMIT", ["40001"])
     assert.deepEqual(await query(c, "SELECT site FROM assets WHERE id='M7'"), [["A"]])
@@ -187,12 +187,15 @@ async function transactions() {
     assert.deepEqual(await query(c, "SELECT id FROM assets"), [["M7"]])
     // Even if a conflicting row has been deleted and compacted, a transaction
     // that pinned the older version must fail the write conflict check.
-    await a.query("BEGIN")
+    await a.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
     await a.query("UPDATE assets SET site='bad' WHERE id='M7'")
     await b.query("DELETE FROM assets WHERE id='M7'")
     await node.control("compact")
     await error(a, "COMMIT", ["40001"])
-    await Promise.all([a.query("BEGIN"), b.query("BEGIN")])
+    await Promise.all([
+      a.query("BEGIN ISOLATION LEVEL REPEATABLE READ"),
+      b.query("BEGIN ISOLATION LEVEL REPEATABLE READ"),
+    ])
     await Promise.all([
       a.query("INSERT INTO assets(id,site) VALUES('M7','W')"),
       b.query("INSERT INTO assets(id,site) VALUES('M7','W')"),

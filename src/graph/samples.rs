@@ -40,7 +40,7 @@ pub struct SourceRef {
 }
 pub fn kind(name: &str) -> Result<Kind> {
     let k = Kind::from_name(name)?;
-    if k.document() || k == Kind::Time {
+    if !k.scalar() || k == Kind::Time {
         return Err(Error::invalid("use a scalar field for signals"));
     }
     Ok(k)
@@ -238,7 +238,7 @@ impl SourceRef {
             .fields
             .get(&raw.field)
             .ok_or_else(|| Error::column(&raw.field))?;
-        if kind.document() || *kind == Kind::Time {
+        if !kind.scalar() || *kind == Kind::Time {
             return Err(Error::invalid("expected a scalar measurement field"));
         }
         let mut tags = BTreeMap::new();

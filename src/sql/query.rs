@@ -4,7 +4,7 @@ use super::{
     params,
     provider::Source,
     syntax::{self, Sql},
-    text, time,
+    text, time, types,
 };
 use crate::{
     columnar,
@@ -17,7 +17,10 @@ use crate::{
 };
 use datafusion::{
     catalog::{TableProvider, view::ViewTable},
-    common::{DataFusionError, TableReference},
+    common::{
+        DataFusionError, TableReference,
+        tree_node::{Transformed, TreeNode},
+    },
     execution::{SendableRecordBatchStream, context::SQLOptions, runtime_env::RuntimeEnvBuilder},
     logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, logical_plan::Analyze},
     prelude::{SessionConfig, SessionContext},
@@ -130,11 +133,29 @@ fn context(db: &Database) -> Result<SessionContext> {
 }
 
 /// Plan a statement that may only read.
+/// Whether a query asks for row locks.
+pub(super) fn locks(sql: &Sql) -> bool {
+    use sqlparser::ast::{Query, Visit, Visitor};
+    struct Find;
+    impl Visitor for Find {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> std::ops::ControlFlow<()> {
+            if q.locks.is_empty() {
+                std::ops::ControlFlow::Continue(())
+            } else {
+                std::ops::ControlFlow::Break(())
+            }
+        }
+    }
+    sql.statement()
+        .is_some_and(|s| s.visit(&mut Find).is_break())
+}
 pub(super) async fn plan(ctx: &SessionContext, mut statement: Statement) -> Result<LogicalPlan> {
     let rules = json::Rewriter::run(&mut statement)?;
     json::register(ctx, &rules);
     text::register(ctx);
     time::register(ctx);
+    types::register(ctx);
     let plan = ctx
         .state()
         .statement_to_plan(DFStatement::Statement(Box::new(statement)))
@@ -147,7 +168,69 @@ pub(super) async fn plan(ctx: &SessionContext, mut statement: Statement) -> Resu
         .with_allow_statements(false)
         .verify_plan(&plan)
         .map_err(|_| Error::new("25006", "only read-only query plans are permitted"))?;
-    Ok(plan)
+    byte_literals(plan).map_err(df_error)
+}
+/// Text compared with a `BYTEA` value has the form `'\x01ff'`. The planner
+/// would compare its characters instead.
+fn byte_literals(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
+    use datafusion::{
+        arrow::datatypes::DataType,
+        common::{DFSchema, ScalarValue},
+        logical_expr::{ExprSchemable, expr_rewriter::NamePreserver, utils::merge_schema},
+    };
+    let parse = |e: &mut Expr| -> datafusion::error::Result<bool> {
+        let Expr::Literal(ScalarValue::Utf8(Some(text)), meta) = &*e else {
+            return Ok(false);
+        };
+        let value = Kind::Bytes
+            .parse(text)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let value = match value {
+            Value::Bytes(v) => ScalarValue::Binary(Some(v)),
+            _ => ScalarValue::Binary(None),
+        };
+        *e = Expr::Literal(value, meta.clone());
+        Ok(true)
+    };
+    let convert = |mut e: Expr, schema: &DFSchema| {
+        let binary = |e: &Expr| matches!(e.get_type(schema), Ok(DataType::Binary));
+        let mut changed = false;
+        match &mut e {
+            Expr::BinaryExpr(b) => {
+                if binary(&b.left) {
+                    changed = parse(&mut b.right)?;
+                } else if binary(&b.right) {
+                    changed = parse(&mut b.left)?;
+                }
+            }
+            Expr::InList(l) if binary(&l.expr) => {
+                for e in &mut l.list {
+                    changed |= parse(e)?;
+                }
+            }
+            Expr::Between(b) if binary(&b.expr) => {
+                changed = parse(&mut b.low)?;
+                changed |= parse(&mut b.high)?;
+            }
+            _ => (),
+        }
+        Ok(if changed {
+            Transformed::yes(e)
+        } else {
+            Transformed::no(e)
+        })
+    };
+    let node = |plan: LogicalPlan| {
+        let schema = merge_schema(&plan.inputs());
+        // Other nodes refer to a result by the text of its expression.
+        let names = NamePreserver::new(&plan);
+        plan.map_expressions(|e| {
+            let name = names.save(&e);
+            let e = e.transform_up(|e| convert(e, &schema))?;
+            Ok(e.update_data(|e| name.restore(e)))
+        })
+    };
+    Ok(plan.transform_up_with_subqueries(node)?.data)
 }
 /// Plan the stored text of a view with the relations of its session.
 pub(crate) async fn plan_text(ctx: &SessionContext, sql: &str) -> Result<(LogicalPlan, Statement)> {
@@ -401,11 +484,20 @@ async fn prepare_read(
 /// interactive result. Use the same providers, rewrites and read-only checks.
 pub(crate) async fn copy_stream(
     db: &Database,
-    mut statement: Statement,
+    statement: Statement,
     user: &str,
     log: Option<&Viewer<'_>>,
 ) -> Result<(Vec<Field>, SendableRecordBatchStream)> {
-    params::bind(&mut statement, &[])?;
+    row_stream(db, statement, &[], user, log).await
+}
+pub(crate) async fn row_stream(
+    db: &Database,
+    mut statement: Statement,
+    bindings: &[(Kind, Value)],
+    user: &str,
+    log: Option<&Viewer<'_>>,
+) -> Result<(Vec<Field>, SendableRecordBatchStream)> {
+    params::bind(&mut statement, bindings)?;
     let PlannedRead {
         ctx, plan, fields, ..
     } = prepare_read(db, statement, false, user, log, None).await?;
@@ -424,6 +516,9 @@ async fn execute_as(
     log: Option<&Viewer<'_>>,
     selection: Option<crate::graph::optimize::Selection>,
 ) -> Result<Output> {
+    if !describe && let Some(out) = super::direct::select(db, &statement, limit)? {
+        return Ok(out);
+    }
     let PlannedRead {
         ctx,
         plan,

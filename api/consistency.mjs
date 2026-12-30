@@ -72,7 +72,7 @@ async function ingest(n, round, worker, p) {
   if (round % 4 === 0) await n.lp(p.body, "s", "lab", id)
 }
 async function stage(c, t) {
-  await c.query("BEGIN")
+  await c.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
   await c.query(`UPDATE balances SET balance=balance-${t.amount} WHERE id=${t.debit}`)
   await c.query(`UPDATE balances SET balance=balance+${t.amount} WHERE id=${t.credit}`)
   await c.query("INSERT INTO ledger(id,debit,credit,details) VALUES($1,$2,$3,$4)", [
@@ -161,7 +161,7 @@ await testLab(
       const snapshot = round % 6 === 1 ? await all[2].pg() : null
       let before
       if (snapshot) {
-        await snapshot.query("BEGIN READ ONLY")
+        await snapshot.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         before = await inspect(snapshot)
         assert.deepEqual(before, expected())
       }

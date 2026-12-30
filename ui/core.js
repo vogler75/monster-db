@@ -141,6 +141,9 @@ export const types = [
   "JSON",
   "DECIMAL",
   "UINT64",
+  "BYTES",
+  "TEXT_ARRAY",
+  "INT64_ARRAY",
 ]
 export const number = (v) =>
   v == null

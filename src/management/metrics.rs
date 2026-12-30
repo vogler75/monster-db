@@ -140,13 +140,16 @@ pub async fn monitor(n: Replica) -> std::io::Result<()> {
             .map(|t| t.bytes())
             .sum::<u64>();
         let index = n.store.state.load().index_size();
+        let tables = n.store.state.load().table_memory();
+        let table_limit = Some(disk.table_limit).filter(|n| *n < usize::MAX);
         let m = &n.monitor;
         let time = value::now();
         let sample = json!({
             "time":timestamp(time),"pointsPerSecond":per_second,"queryP95Ms":p95(&m.durations),"logFlushP95Ms":p95(&disk.latency),
             "parquetBytes":bytes.to_string(),"logBytes":log_size.map(|x|x.to_string()),"cpuCores":cpu,
             "freeBytes":free.map(|x|x.to_string()),"memoryBytes":process.map(|x|x.memory.to_string()),"activeQueries":m.active.load(Ordering::Relaxed),
-            "indexBytes":index.to_string(),"indexLimitBytes":disk.index_limit.to_string()
+            "indexBytes":index.to_string(),"indexLimitBytes":disk.index_limit.to_string(),
+            "tableKeyBytes":tables.to_string(),"tableKeyLimitBytes":table_limit.map(|n|n.to_string())
         });
         let mut h = m.history.lock();
         if h.len() >= HISTORY {

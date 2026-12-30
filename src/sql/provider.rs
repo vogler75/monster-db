@@ -2,6 +2,7 @@
 //! channel and materializes only requested columns from the winning versions.
 use super::joined::Joined;
 use crate::{
+    access::Bounds,
     columnar::{array, arrow_field},
     error::Error,
     schema::Role,
@@ -299,7 +300,18 @@ impl Source {
         let schema = &self.table.schema;
         let mut f = Filter::default();
         let mut key = vec![Value::Null; schema.columns.len()];
+        let mut bounds = Bounds::default();
         for filter in filters {
+            if !schema.series
+                && let Some((name, values)) = members(filter)
+                && values.len() > 1
+                && let Ok(i) = schema.idx(name)
+                && schema.columns[i].kind == Kind::Text
+            {
+                let values = values.into_iter().map(|v| Value::Text(v.to_owned()));
+                bounds.one_of(i, values.collect());
+                continue;
+            }
             if schema.series
                 && let Some((name, re)) = pattern(filter)
                 && let Ok(i) = schema.idx(name)
@@ -364,6 +376,14 @@ impl Source {
                     _ => (),
                 }
             }
+            match e.op {
+                Operator::Eq => bounds.equal(i, literal.clone()),
+                Operator::Gt => bounds.above(i, literal.clone(), false),
+                Operator::GtEq => bounds.above(i, literal.clone(), true),
+                Operator::Lt => bounds.below(i, literal.clone(), false),
+                Operator::LtEq => bounds.below(i, literal.clone(), true),
+                _ => (),
+            }
             if e.op == Operator::Eq {
                 if col.role == Role::Tag
                     && let Value::Text(s) = &literal
@@ -375,6 +395,8 @@ impl Source {
         }
         if schema.primary.iter().all(|&i| key[i] != Value::Null) {
             f.key = schema.key(&key).ok()
+        } else {
+            f.access = bounds.choose(schema, &self.table.orders());
         }
         f
     }

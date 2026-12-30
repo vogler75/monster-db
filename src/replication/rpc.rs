@@ -180,6 +180,10 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
         }
         "barrier" => encode(&n.barrier().await),
         "submit" => encode(&n.submit(decode(body)?).await),
+        "numbers" => {
+            let (db, table, column, count): (String, String, usize, i64) = decode(body)?;
+            encode(&n.allocate(&db, &table, column, count).await)
+        }
         "pair" => n.pair_rpc(body),
         "sync" => n.sync_rpc(body).await,
         "status" => encode(&n.status()),

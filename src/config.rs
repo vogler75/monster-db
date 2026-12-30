@@ -276,6 +276,8 @@ pub struct Config {
     pub startup_verification: StartupVerification,
     /// Memory for the key index of time series.
     pub index_memory_bytes: u64,
+    /// Memory for the keys and indexes of ordinary tables, or 0.
+    pub table_memory_bytes: u64,
     pub test_controls: bool,
 }
 /// Failure detection between the voters of a majority cluster. Use the same
@@ -625,6 +627,9 @@ impl Config {
             return Err(Error::invalid(
                 "index_memory_bytes must be between 1 MiB and 1 TiB",
             ));
+        }
+        if self.table_memory_bytes > 1 << 40 {
+            return Err(Error::invalid("table_memory_bytes must not exceed 1 TiB"));
         }
         if self.checkpoint_interval == 0
             || self.checkpoint_seconds == 0

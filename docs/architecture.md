@@ -245,7 +245,7 @@ The [Parquet page index](https://parquet.apache.org/docs/file-format/pageindex/)
 
 Use snapshot isolation with conflict checks on written keys. Pin the snapshot at `BEGIN`. A session sees its own pending changes. Other sessions see them after commit. Include at most one final mutation per key in a command. Reads from time series use the same snapshot. Initially reject time-series writes in explicit transactions. Execute DDL separately.
 
-If a concurrent transaction changes a written key after the snapshot, the later commit fails with `40001`. Intervening deletes count. A plain INSERT on an existing key returns `23505`. Errors within a transaction require ROLLBACK before new commands. Disjoint writes can violate a shared condition, so this initial isolation level permits write skew. Foreign keys and secondary uniqueness constraints would require additional checks.
+If a concurrent transaction changes a written key after the snapshot, the later commit fails with `40001`. Intervening deletes count. A plain INSERT on an existing key returns `23505`. Errors within a transaction require ROLLBACK before new commands. Disjoint writes can violate a shared condition, so this initial isolation level permits write skew. Before it gives up, the server [runs the statements again](compatibility.md#concurrent-changes). Foreign keys are checked while the commit is applied, so a concurrent insert cannot leave a row without its parent.
 
 ### Commit sequence
 
@@ -299,7 +299,9 @@ Verify file and directory synchronization and atomic replacement separately on W
 
 Moving rows out of the index, merging slices and applying late changes are the same operation: write the range again as of a pinned state, then replace the old slices at the next checkpoint and drop index entries up to H. [Background tasks](../src/slices.rs) choose the ranges. Slices never affect the outcome of a commit. The version of a key comes from the index or from the slice, deletion markers included. If a slice cannot be read while a committed change is applied, the node stops instead of skipping the change.
 
-**Conflicts after compaction.** A local compaction schedule must never affect the outcome of a replicated commit. Initially retain the last modification index of each key, including deleted keys, in logical state and snapshots. Later cleanup requires a replicated lower bound for valid read snapshots that is identical across replicas. All nodes must then reject older transactions consistently.
+**Conflicts after compaction.** A local compaction schedule must never affect the outcome of a replicated commit. The logical state retains the last modification index of each key. For deleted keys of ordinary tables there is a lower bound, the log index of about ten minutes ago. It follows from the times in the log and is the same on all nodes. A commit that is based on an older snapshot fails if it writes an unknown key. Each node can therefore forget older deletions when it merges the files of the table. Comparisons between nodes ignore deleted keys.
+
+**Deletion by time.** `DELETE FROM t WHERE time < x` is one entry in the log. It removes whole days from the state, and for the last day it records `x` and the log index. Files and slices can still contain older rows. Reads, comparisons and new slices skip them. A write based on an older snapshot fails if it falls into the deleted range.
 
 **Measuring cost.** Compare two sort orders, multiple row group sizes and Zstandard versus Snappy on identical data. Try Parquet statistics and dictionaries for repetitive tags. The ratio between the overall min/max range and the query time window affects how many row groups a dashboard can skip. Better compression can make cross-device queries slower. Use the [measurement plan](testing.md) to choose.
 

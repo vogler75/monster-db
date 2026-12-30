@@ -21,6 +21,9 @@ pub enum Kind {
     Decimal(u8, u8),
     Json,
     Jsonb,
+    Bytes,
+    TextArray,
+    IntArray,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -36,6 +39,42 @@ pub enum Value {
     Decimal(String),
     Json(String),
     Jsonb(String),
+    Bytes(#[serde(with = "blob")] Vec<u8>),
+    TextArray(Vec<Option<String>>),
+    IntArray(Vec<Option<i64>>),
+}
+
+/// Store binary data as such, not as a list of numbers.
+pub(crate) mod blob {
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(v)
+    }
+    struct Blob;
+    impl<'de> de::Visitor<'de> for Blob {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("bytes")
+        }
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+        fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(b) = seq.next_element()? {
+                out.push(b)
+            }
+            Ok(out)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        d.deserialize_byte_buf(Blob)
+    }
 }
 
 pub fn now() -> i64 {
@@ -100,9 +139,152 @@ pub fn decimal_text(n: i128, scale: u8) -> String {
     format!("{}{a}.{b}", if n < 0 { "-" } else { "" })
 }
 
+/// The text form of `BYTEA`: hex digits after `\x`, or the older escape format.
+fn parse_bytes(s: &str) -> Option<Vec<u8>> {
+    if let Some(digits) = s.strip_prefix("\\x") {
+        let mut out = Vec::with_capacity(digits.len() / 2);
+        let mut high = None;
+        for c in digits.chars().filter(|c| !c.is_ascii_whitespace()) {
+            let n = c.to_digit(16)? as u8;
+            match high.take() {
+                None => high = Some(n),
+                Some(h) => out.push(h << 4 | n),
+            }
+        }
+        return high.is_none().then_some(out);
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b != b'\\' {
+            out.push(b);
+        } else if tail.first() == Some(&b'\\') {
+            out.push(b'\\');
+            rest = &tail[1..];
+        } else {
+            let digits = tail.get(..3)?;
+            if !digits.iter().all(|d| (b'0'..=b'7').contains(d)) || digits[0] > b'3' {
+                return None;
+            }
+            out.push(digits.iter().fold(0, |n, d| n << 3 | (d - b'0')));
+            rest = &tail[3..];
+        }
+    }
+    Some(out)
+}
+
+/// The elements of a one-dimensional array in the text form `{a,"b c",NULL}`.
+fn parse_array(s: &str) -> Option<Vec<Option<String>>> {
+    let mut chars = s
+        .trim()
+        .strip_prefix('{')?
+        .strip_suffix('}')?
+        .chars()
+        .peekable();
+    let mut out = vec![];
+    let blank = |c: &char| c.is_ascii_whitespace();
+    while chars.next_if(blank).is_some() {}
+    if chars.peek().is_none() {
+        return Some(out);
+    }
+    loop {
+        while chars.next_if(blank).is_some() {}
+        let mut item = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => item.push(chars.next()?),
+                    c => item.push(c),
+                }
+            }
+            while chars.next_if(blank).is_some() {}
+            out.push(Some(item));
+        } else {
+            // Blanks around an element do not count, except escaped ones.
+            let mut end = 0;
+            let mut escaped = false;
+            while let Some(c) = chars.next_if(|c| *c != ',') {
+                match c {
+                    '{' | '}' | '"' => return None,
+                    '\\' => {
+                        escaped = true;
+                        item.push(chars.next()?);
+                        end = item.len();
+                    }
+                    c => {
+                        item.push(c);
+                        if !c.is_ascii_whitespace() {
+                            end = item.len();
+                        }
+                    }
+                }
+            }
+            item.truncate(end);
+            if item.is_empty() {
+                return None;
+            }
+            let null = !escaped && item.eq_ignore_ascii_case("null");
+            out.push((!null).then_some(item));
+        }
+        match chars.next() {
+            None => return Some(out),
+            Some(',') => (),
+            Some(_) => return None,
+        }
+    }
+}
+fn write_item(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    let plain = !s.is_empty()
+        && !s.eq_ignore_ascii_case("null")
+        && !s
+            .chars()
+            .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
+    if plain {
+        return f.write_str(s);
+    }
+    f.write_str("\"")?;
+    for c in s.chars() {
+        if matches!(c, '"' | '\\') {
+            f.write_str("\\")?;
+        }
+        write!(f, "{c}")?;
+    }
+    f.write_str("\"")
+}
+fn write_array<T>(
+    f: &mut fmt::Formatter<'_>,
+    items: &[Option<T>],
+    write: impl Fn(&mut fmt::Formatter<'_>, &T) -> fmt::Result,
+) -> fmt::Result {
+    f.write_str("{")?;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(",")?;
+        }
+        match item {
+            None => f.write_str("NULL")?,
+            Some(v) => write(f, v)?,
+        }
+    }
+    f.write_str("}")
+}
+
 impl Kind {
     pub fn from_name(name: &str) -> Result<Self> {
+        let unsupported = || Error::unsupported(format!("unsupported type {name}"));
+        if let Some(item) = name.trim_end().strip_suffix("[]") {
+            return match Self::from_name(item)? {
+                Self::Text => Ok(Self::TextArray),
+                Self::I32 | Self::I64 => Ok(Self::IntArray),
+                _ => Err(unsupported()),
+            };
+        }
         Ok(match name.to_ascii_uppercase().as_str() {
+            "BYTEA" | "BYTES" => Self::Bytes,
+            "TEXT_ARRAY" => Self::TextArray,
+            "INT64_ARRAY" => Self::IntArray,
             "BOOL" | "BOOLEAN" => Self::Bool,
             "INT4" | "INT" | "INTEGER" | "INT32" | "SMALLINT" | "INT2" => Self::I32,
             "INT8" | "BIGINT" | "INT64" => Self::I64,
@@ -132,7 +314,7 @@ impl Kind {
                 }
                 Self::Decimal(p, r)
             }
-            _ => return Err(Error::unsupported(format!("unsupported type {name}"))),
+            _ => return Err(unsupported()),
         })
     }
     pub fn sql(self) -> &'static str {
@@ -148,6 +330,9 @@ impl Kind {
             Self::Decimal(..) => "numeric",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
+            Self::Bytes => "bytea",
+            Self::TextArray => "text[]",
+            Self::IntArray => "bigint[]",
         }
     }
     pub fn api(self) -> &'static str {
@@ -163,10 +348,20 @@ impl Kind {
             Self::Decimal(..) => "DECIMAL",
             Self::Json => "JSON",
             Self::Jsonb => "JSONB",
+            Self::Bytes => "BYTES",
+            Self::TextArray => "TEXT_ARRAY",
+            Self::IntArray => "INT64_ARRAY",
         }
     }
     pub fn document(self) -> bool {
         matches!(self, Self::Json | Self::Jsonb)
+    }
+    pub fn array(self) -> bool {
+        matches!(self, Self::TextArray | Self::IntArray)
+    }
+    /// Types that Influx, PromQL and graphs can use as a value or a label.
+    pub fn scalar(self) -> bool {
+        !self.document() && !self.array() && self != Self::Bytes
     }
     pub fn numeric(self) -> bool {
         matches!(
@@ -207,6 +402,20 @@ impl Kind {
             Self::Json => Value::Json(Doc::validate(s, false)?),
             Self::Jsonb => Value::Jsonb(Doc::validate(s, true)?),
             Self::Decimal(p, r) => Value::Decimal(decimal_text(decimal(s, p, r)?, r)),
+            Self::Bytes => Value::Bytes(parse_bytes(s).ok_or_else(bad)?),
+            Self::TextArray => {
+                if s.contains('\0') {
+                    return Err(bad());
+                }
+                Value::TextArray(parse_array(s).ok_or_else(bad)?)
+            }
+            Self::IntArray => Value::IntArray(
+                parse_array(s)
+                    .ok_or_else(bad)?
+                    .into_iter()
+                    .map(|v| v.map(|v| v.trim().parse().map_err(|_| bad())).transpose())
+                    .collect::<Result<_>>()?,
+            ),
         })
     }
     pub fn cast(self, v: Value) -> Result<Value> {
@@ -219,7 +428,10 @@ impl Kind {
             | (Value::Bool(_), Self::Bool)
             | (Value::Uint(_), Self::U64)
             | (Value::Json(_), Self::Json)
-            | (Value::Jsonb(_), Self::Jsonb) => Ok(v),
+            | (Value::Jsonb(_), Self::Jsonb)
+            | (Value::Bytes(_), Self::Bytes)
+            | (Value::TextArray(_), Self::TextArray)
+            | (Value::IntArray(_), Self::IntArray) => Ok(v),
             (Value::Text(s), Self::Text) if !s.contains('\0') => Ok(v),
             (Value::Float(f), Self::F64) if f.is_finite() => Ok(v),
             _ => self.parse(&v.to_string()),
@@ -239,6 +451,9 @@ impl Value {
             Self::Json(_) => Kind::Json,
             Self::Jsonb(_) => Kind::Jsonb,
             Self::Bool(_) => Kind::Bool,
+            Self::Bytes(_) => Kind::Bytes,
+            Self::TextArray(_) => Kind::TextArray,
+            Self::IntArray(_) => Kind::IntArray,
             Self::Decimal(_) => Kind::Decimal(38, 12),
         })
     }
@@ -258,7 +473,18 @@ impl Value {
         }
     }
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Value>() + self.text().map_or(0, str::len)
+        std::mem::size_of::<Value>() + self.payload()
+    }
+    /// Memory of a value with a variable size.
+    pub fn payload(&self) -> usize {
+        match self {
+            Self::Bytes(b) => b.len(),
+            Self::IntArray(v) => size_of_val(v.as_slice()),
+            Self::TextArray(v) => {
+                size_of_val(v.as_slice()) + v.iter().flatten().map(String::len).sum::<usize>()
+            }
+            _ => self.text().map_or(0, str::len),
+        }
     }
     pub fn cell(&self, kind: Kind) -> serde_json::Value {
         match (self, kind) {
@@ -281,6 +507,12 @@ impl fmt::Display for Value {
             Self::Float(v) => write!(f, "{v}"),
             Self::Time(v) => f.write_str(&timestamp(*v)),
             Self::Text(s) | Self::Decimal(s) | Self::Json(s) | Self::Jsonb(s) => f.write_str(s),
+            Self::Bytes(b) => {
+                f.write_str("\\x")?;
+                b.iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+            Self::TextArray(v) => write_array(f, v, |f, s| write_item(f, s)),
+            Self::IntArray(v) => write_array(f, v, |f, n| write!(f, "{n}")),
         }
     }
 }
@@ -335,6 +567,42 @@ mod tests {
         );
         assert!(decimal("30.301", 4, 2).is_err());
         assert_eq!(decimal_text(decimal("0.001", 3, 3).unwrap(), 3), "0.001");
+    }
+    #[test]
+    fn binary_and_array_text() {
+        let b = |s: &str| Kind::Bytes.parse(s);
+        assert_eq!(b("\\x00fF 10").unwrap(), Value::Bytes(vec![0, 255, 16]));
+        assert_eq!(
+            b("a\\\\\\377").unwrap(),
+            Value::Bytes(vec![b'a', b'\\', 255])
+        );
+        assert_eq!(b("").unwrap(), Value::Bytes(vec![]));
+        for bad in ["\\x0", "\\xzz", "\\9", "\\400"] {
+            assert_eq!(b(bad).unwrap_err().code, "22P02", "{bad}");
+        }
+        let items = ["a", "", "b c", "null", "x\"y\\z", "{,}", "ü"];
+        let all = Value::TextArray(
+            items
+                .iter()
+                .map(|s| Some(s.to_string()))
+                .chain([None])
+                .collect(),
+        );
+        assert_eq!(Kind::TextArray.parse(&all.to_string()).unwrap(), all);
+        let t = |s: &str| Kind::TextArray.parse(s);
+        assert_eq!(t("{ a , \"b\" }").unwrap().to_string(), "{a,b}");
+        assert_eq!(t("{}").unwrap(), Value::TextArray(vec![]));
+        for bad in ["", "a", "{a", "{a,}", "{{a}}", "{\"a}", "{\"a\"b}"] {
+            assert!(t(bad).is_err(), "{bad}");
+        }
+        let n = Kind::IntArray.parse("{1,-2,NULL}").unwrap();
+        assert_eq!(n, Value::IntArray(vec![Some(1), Some(-2), None]));
+        assert_eq!(n.to_string(), "{1,-2,NULL}");
+        assert_eq!(Kind::from_name("varchar(20)[]").unwrap(), Kind::TextArray);
+        for v in [all, n, Value::Bytes(vec![0, 200])] {
+            let raw = rmp_serde::to_vec(&v).unwrap();
+            assert_eq!(rmp_serde::from_slice::<Value>(&raw).unwrap(), v);
+        }
     }
     #[test]
     fn precise_time() {

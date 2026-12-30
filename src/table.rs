@@ -1,9 +1,11 @@
 //! Persistent primary / series indexes. Every read view pins exactly the
 //! immutable files and pending row versions that were live at its log index.
 use crate::{
+    access::Access,
     cold::{self, Builder, Cursor, Slice, Stored},
     error::{Error, Result},
     schema::{DAY, Key, Role, Schema, unsigned_time},
+    secondary::{Order, Secondary, Span},
     storage::{Block, DiskRow, Options, Segment, SegmentWriter},
     value::{Row, Value},
 };
@@ -114,6 +116,9 @@ struct Entry {
     location: Location,
 }
 impl Entry {
+    fn deleted(&self) -> bool {
+        matches!(self.location, Location::Deleted)
+    }
     fn file(&self) -> Option<&Block> {
         match &self.location {
             Location::Disk(file, _) => Some(file),
@@ -202,6 +207,116 @@ impl Partition {
             self.series.insert(SharedKey::from(prefix));
         }
     }
+    /// Live rows before a time.
+    fn count_before(&self, schema: &Schema, before: i64) -> Result<u64> {
+        let last = before.saturating_sub(1).div_euclid(MINUTE);
+        let early = |k: &SharedKey| unsigned_time(k).is_some_and(|t| t < before);
+        let indexed = self.minutes.range(..=last).flat_map(|(_, keys)| keys);
+        let mut rows = indexed
+            .filter(|k| early(k) && !self.index[*k].deleted())
+            .count() as u64;
+        for slice in self.slices(i64::MIN, before.saturating_sub(1)) {
+            rows += slice.count(
+                schema,
+                before,
+                |minute| self.minutes.contains_key(&minute),
+                |key| self.index.contains_key(key),
+            )?;
+        }
+        Ok(rows)
+    }
+    /// Remove everything before a time that is not newer than a log index.
+    fn cut(&mut self, before: i64, height: u64) {
+        let last = before.saturating_sub(1).div_euclid(MINUTE);
+        let old = |k: &SharedKey| {
+            self.index[k].version <= height && unsigned_time(k).is_some_and(|t| t < before)
+        };
+        let mut gone = vec![];
+        for (&minute, keys) in self.minutes.range(..=last) {
+            let old = keys.iter().filter(|k| old(k)).cloned().collect::<Vec<_>>();
+            gone.push((minute, old.len() == keys.len(), old));
+        }
+        let slices = self.slices(i64::MIN, before.saturating_sub(1));
+        let slices = slices
+            .filter(|s| s.meta.height <= height)
+            .cloned()
+            .collect::<Vec<_>>();
+        for s in slices {
+            if s.meta.end < before {
+                self.cold.remove(&s.meta.start);
+            } else {
+                self.cold.insert(s.meta.start, Arc::new(s.cut(before)));
+            }
+        }
+        self.forget(gone);
+        self.verified = OnceLock::new();
+        self.replicated = OnceLock::new();
+    }
+    /// Remove keys from the index, given by minute and whether it has no others.
+    fn forget(&mut self, gone: Vec<(i64, bool, Vec<SharedKey>)>) {
+        for (minute, all, keys) in &gone {
+            if *all {
+                self.minutes.remove(minute);
+            } else if let Some(left) = self.minutes.get_mut(minute) {
+                for k in keys {
+                    left.remove(k);
+                }
+            }
+        }
+        let mut gone = gone
+            .into_iter()
+            .flat_map(|(_, _, keys)| keys)
+            .collect::<Vec<_>>();
+        if gone.is_empty() {
+            return;
+        }
+        for k in &gone {
+            self.bytes -= weight(k);
+            self.dirty.remove(k);
+        }
+        if gone.len() * 2 > self.index.len() {
+            gone.sort_unstable();
+            let mut next = gone.iter().peekable();
+            let left = self.index.iter().filter(|(k, _)| {
+                // Both are in key order.
+                let found = next.peek().is_some_and(|g| *g == *k);
+                if found {
+                    next.next();
+                }
+                !found
+            });
+            self.index = left.map(|(k, e)| (k.clone(), e.clone())).collect();
+        } else {
+            for k in &gone {
+                self.index.remove(k);
+            }
+        }
+        let mut series = OrdSet::new();
+        let mut previous: &[u8] = &[];
+        for k in self.index.keys() {
+            let prefix = &k[..k.len() - 8];
+            if prefix != previous || series.is_empty() {
+                let shared = self.series.get(prefix).cloned();
+                series.insert(shared.unwrap_or_else(|| SharedKey::from(prefix)));
+                previous = prefix;
+            }
+        }
+        self.series = series;
+        // Drop files without a current row. A tombstone does not know its file,
+        // so write those that remain once more.
+        let used = self
+            .index
+            .values()
+            .filter_map(|e| e.file())
+            .map(|b| b.meta.hash.clone())
+            .collect::<datafusion::common::HashSet<_>>();
+        let files = self.blocks.len();
+        self.blocks.retain(|b| used.contains(&b.meta.hash));
+        if self.blocks.len() < files {
+            let deleted = self.index.iter().filter(|(_, e)| e.deleted());
+            self.dirty.extend(deleted.map(|(k, _)| k.clone()));
+        }
+    }
     fn slice(&self, ts: i64) -> Option<&Arc<Slice>> {
         let (_, slice) = self.cold.range(..=ts).next_back()?;
         slice.covers(ts).then_some(slice)
@@ -287,6 +402,8 @@ impl Partition {
             })
     }
 }
+/// Deleted keys of an ordinary table that alone justify a merge.
+const DEAD_KEYS: usize = 10_000;
 #[derive(Clone, Debug)]
 pub struct Table {
     pub schema: Arc<Schema>,
@@ -300,6 +417,30 @@ pub struct Table {
     widths: Arc<Vec<usize>>,
     /// Tags and fields that each measurement of a shared table has ever used.
     pub(crate) measurements: Measurements,
+    pub(crate) indexes: Vec<Secondary>,
+    pub(crate) purges: Purges,
+}
+/// Deletions by time, as the exclusive end and the log index. Older points up to
+/// this index are gone, although files can still have them. Later entries have
+/// an earlier end, others are obsolete.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Purges(Vec<(i64, u64)>);
+impl Purges {
+    /// More of them would slow down each write.
+    const MOST: usize = 256;
+    fn add(&mut self, before: i64, index: u64) {
+        self.0.retain(|p| p.0 > before);
+        self.0.push((before, index));
+    }
+    /// Points of a time up to this log index are gone.
+    fn height(&self, ts: i64) -> u64 {
+        let last = self.0.iter().rev().find(|p| p.0 > ts);
+        last.map_or(0, |p| p.1)
+    }
+    /// Rows of a file up to a log index are gone before this time.
+    fn end(&self, height: u64) -> Option<i64> {
+        self.0.iter().find(|p| p.1 >= height).map(|p| p.0)
+    }
 }
 /// One loaded day that is not part of its table yet.
 pub(crate) struct LoadedPart(Partition);
@@ -309,7 +450,7 @@ impl LoadedPart {
     }
 }
 pub(crate) type Measurements = OrdMap<String, Arc<BTreeSet<u16>>>;
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TableImage {
     pub schema: Arc<Schema>,
     pub parts: BTreeMap<i64, Vec<Segment>>,
@@ -320,10 +461,39 @@ pub struct TableImage {
     pub runs: Vec<crate::bulk::Meta>,
     #[serde(default)]
     measurements: Measurements,
-    /// Slices by day. Must stay the last field: an older version then rejects a
-    /// manifest with slices instead of missing their rows.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Slices by day. An older version rejects a manifest with more fields than
+    /// it knows instead of missing rows or deletions.
+    #[serde(default)]
     pub cold: BTreeMap<i64, cold::Day>,
+    #[serde(default)]
+    purges: Purges,
+}
+// Fields are stored by position, so one that is used needs all before it.
+impl Serialize for TableImage {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if self.purges != Purges::default() {
+            8
+        } else if !self.cold.is_empty() {
+            7
+        } else {
+            6
+        };
+        let mut out = s.serialize_struct("TableImage", len)?;
+        out.serialize_field("schema", &self.schema)?;
+        out.serialize_field("parts", &self.parts)?;
+        out.serialize_field("last_write", &self.last_write)?;
+        out.serialize_field("widths", &self.widths)?;
+        out.serialize_field("runs", &self.runs)?;
+        out.serialize_field("measurements", &self.measurements)?;
+        if len >= 7 {
+            out.serialize_field("cold", &self.cold)?;
+        }
+        if len >= 8 {
+            out.serialize_field("purges", &self.purges)?;
+        }
+        out.end()
+    }
 }
 /// Stored versions of keys that are not in the index.
 pub(crate) struct Prior(BTreeMap<Key, Entry>);
@@ -341,6 +511,8 @@ pub struct Filter {
     /// Columns that must have a value. Only skips row groups without any.
     pub present: Vec<usize>,
     pub key: Option<Key>,
+    /// Key ranges of an ordinary table that contain all matching rows.
+    pub(crate) access: Option<Access>,
 }
 #[derive(Debug)]
 pub struct TagSet {
@@ -380,6 +552,7 @@ impl Default for Filter {
             sets: Vec::new(),
             present: Vec::new(),
             key: None,
+            access: None,
         }
     }
 }
@@ -551,7 +724,12 @@ impl Table {
             start.saturating_add(first * 60 * MINUTE),
             start.saturating_add((last + 1) * 60 * MINUTE - 1),
         );
-        let hot = p.index.iter().filter(|(key, _)| wanted[slot(key)]);
+        // Replicas drop the deleted keys of an ordinary table at their own time.
+        let forget = versions && !self.schema.series;
+        let hot = p
+            .index
+            .iter()
+            .filter(|(key, e)| wanted[slot(key)] && !(forget && e.deleted()));
         self.merged(p, range, hot, &mut |rows| {
             let count = rows.len();
             for r in rows.into_iter().filter(|r| wanted[slot(&r.key)]) {
@@ -688,6 +866,9 @@ impl Table {
     pub fn hash_into(&self, hash: &mut sha2::Sha256, scan: &Scan) -> Result<()> {
         use sha2::Digest;
         hash.update(rmp_serde::to_vec(&(&self.schema, self.last_write)).map_err(Error::internal)?);
+        if self.purges != Purges::default() {
+            hash.update(rmp_serde::to_vec(&self.purges).map_err(Error::internal)?);
+        }
         for r in self.runs.values() {
             hash.update(rmp_serde::to_vec(&r.meta).map_err(Error::internal)?);
         }
@@ -711,7 +892,9 @@ impl Table {
         Ok(())
     }
     pub fn new(schema: Schema) -> Self {
+        let indexes = Secondary::wanted(&schema);
         Self {
+            indexes: indexes.into_iter().map(Secondary::new).collect(),
             widths: Arc::new(vec![0; schema.columns.len()]),
             schema: Arc::new(schema),
             parts: OrdMap::new(),
@@ -720,6 +903,7 @@ impl Table {
             rows: 0,
             last_write: 0,
             measurements: Default::default(),
+            purges: Default::default(),
         }
     }
     pub fn partitions(&self) -> usize {
@@ -788,8 +972,10 @@ impl Table {
                 } else {
                     let mut all = BTreeMap::new();
                     for slice in part.slices(start, end) {
-                        let stored = slice.minutes(&self.schema).ok()?;
-                        all.extend(stored.into_iter().map(|(m, _, live)| (m, live as usize)));
+                        let stored = slice.minutes(&self.schema).ok()?.into_iter();
+                        // Some rows of an incomplete minute may be deleted.
+                        let whole = stored.filter(|m| m.0.saturating_mul(MINUTE) >= slice.from);
+                        all.extend(whole.map(|(m, _, live)| (m, live as usize)));
                     }
                     for (minute, live, keys) in indexed {
                         // Each indexed key may replace a stored row.
@@ -977,6 +1163,25 @@ impl Table {
         }
         Ok(materialize(&self.schema, std::iter::once(e), &self.columns())?.pop())
     }
+    /// The complete rows of several keys, or none for those that do not exist.
+    pub(crate) fn get_many(&self, keys: &[&Key]) -> Result<Vec<Option<Row>>> {
+        let mut out = vec![None; keys.len()];
+        let prior = self.prior(keys.iter().copied())?;
+        let found = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| Some((i, self.known(&prior, k)?)))
+            .filter(|(_, e)| !matches!(e.location, Location::Deleted))
+            .collect::<Vec<_>>();
+        let cols = self.columns();
+        for chunk in found.chunks(self.batch_size(&cols)) {
+            let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
+            for ((i, _), row) in chunk.iter().zip(rows) {
+                out[*i] = Some(row);
+            }
+        }
+        Ok(out)
+    }
     /// Fetch projected cells for known live points while sharing file and page
     /// decoding between keys. The caller has already checked their presence
     /// on this pinned table. A missing row indicates an inconsistent index.
@@ -1025,10 +1230,9 @@ impl Table {
         }
         if let Some(row) = &row {
             for (i, v) in row.iter().enumerate() {
-                if let Some(s) = v.text()
-                    && s.len() > self.widths[i]
-                {
-                    Arc::make_mut(&mut self.widths)[i] = s.len();
+                let size = v.payload();
+                if size > self.widths[i] {
+                    Arc::make_mut(&mut self.widths)[i] = size;
                 }
             }
         }
@@ -1046,9 +1250,10 @@ impl Table {
         let patch = if let (Some(fields), Some(row), Some(prior)) = (fields, &row, existing) {
             let base = match &prior.location {
                 Location::Disk(file, offset)
-                    if row.iter().enumerate().any(|(i, v)| {
-                        !fields.contains(&i) && v.text().is_some_and(|s| s.len() >= 1024)
-                    }) =>
+                    if row
+                        .iter()
+                        .enumerate()
+                        .any(|(i, v)| !fields.contains(&i) && v.payload() >= 1024) =>
                 {
                     Some(PatchedRow {
                         file: file.clone(),
@@ -1088,6 +1293,12 @@ impl Table {
                 p.record_time(&key, ts);
             }
         }
+        for index in &mut self.indexes {
+            // The values were checked when the row was prepared.
+            if let Err(e) = index.put(&self.schema, &key, row.as_deref()) {
+                tracing::error!("index of {}: {e}", self.schema.name);
+            }
+        }
         let live = u64::from(row.is_some());
         self.rows = self.rows + live - u64::from(present);
         p.live = p.live + live - u64::from(present);
@@ -1100,6 +1311,143 @@ impl Table {
         );
         p.dirty.insert(key);
         self.last_write = version;
+    }
+    /// Bring the secondary indexes in line with the schema.
+    pub(crate) fn reindex(&mut self) -> Result<()> {
+        if self.schema.series {
+            return Ok(());
+        }
+        let mut old = std::mem::take(&mut self.indexes);
+        let mut missing = vec![];
+        for order in Secondary::wanted(&self.schema) {
+            match old.iter().position(|i| i.order == order) {
+                Some(i) => self.indexes.push(old.swap_remove(i)),
+                None => {
+                    missing.push(self.indexes.len());
+                    self.indexes.push(Secondary::new(order));
+                }
+            }
+        }
+        let Some(part) = self.parts.get(&0).filter(|_| !missing.is_empty()) else {
+            return Ok(());
+        };
+        let mut cols = vec![];
+        for &i in &missing {
+            match &self.indexes[i].order {
+                Order::Columns(c) => cols.extend(c),
+                Order::Reference(c) => cols.push(*c),
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        let live = part
+            .index
+            .iter()
+            .filter(|(_, e)| !matches!(e.location, Location::Deleted))
+            .collect::<Vec<_>>();
+        for chunk in live.chunks(self.batch_size(&cols)) {
+            let rows = materialize(&self.schema, chunk.iter().map(|(_, e)| *e), &cols)?;
+            for ((key, _), values) in chunk.iter().zip(rows) {
+                let mut row = vec![Value::Null; self.schema.columns.len()];
+                for (&i, v) in cols.iter().zip(values) {
+                    row[i] = v;
+                }
+                for &i in &missing {
+                    self.indexes[i].put(&self.schema, key, Some(&row))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The largest number in a column that alone is the primary key.
+    pub(crate) fn largest_key(&self, column: usize) -> Option<i64> {
+        let s = &self.schema;
+        let number = matches!(
+            s.columns[column].kind,
+            crate::value::Kind::I32 | crate::value::Kind::I64
+        );
+        if s.series || !number || s.primary != [column] {
+            return None;
+        }
+        let index = &self.parts.get(&0)?.index;
+        let (key, _) = index.iter().rev().find(|(_, e)| !e.deleted())?;
+        // Integers are encoded like times.
+        unsigned_time(key)
+    }
+    /// Memory of all keys and indexes of an ordinary table. It has no limit of
+    /// its own, unlike that of time series.
+    pub(crate) fn key_memory(&self) -> usize {
+        if self.schema.series {
+            return 0;
+        }
+        let keys: usize = self.parts.values().map(|p| p.bytes).sum();
+        keys + self.indexes.iter().map(Secondary::memory).sum::<usize>()
+    }
+    pub(crate) fn orders(&self) -> Vec<Order> {
+        self.indexes.iter().map(|i| i.order.clone()).collect()
+    }
+    /// Keys of an ordinary table in the order of the chosen index.
+    pub(crate) fn keys_in<'a>(
+        &'a self,
+        access: &'a Access,
+    ) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+        match access.index {
+            Some(i) => {
+                let index = &self.indexes[i];
+                Box::new(access.spans.iter().flat_map(|s| index.range(s)))
+            }
+            None => {
+                let part = self.parts.get(&0).into_iter();
+                Box::new(part.flat_map(|p| {
+                    let spans = access.spans.iter().filter(|s| !s.is_empty());
+                    spans
+                        .flat_map(|s| p.index.range::<_, [u8]>(s.bounds()))
+                        .filter(|(_, e)| !matches!(e.location, Location::Deleted))
+                        .map(|(k, _)| &k[..])
+                }))
+            }
+        }
+    }
+    /// The same keys in the order of the primary key, without sorting them.
+    pub(crate) fn keys_by_primary<'a>(
+        &'a self,
+        access: &'a Access,
+    ) -> Box<dyn Iterator<Item = &'a [u8]> + 'a> {
+        match access.index {
+            Some(i) => Box::new(self.indexes[i].by_primary(&access.spans)),
+            None => self.keys_in(access),
+        }
+    }
+    /// Cells of live rows of an ordinary table by their keys.
+    pub(crate) fn read_keys(&self, keys: &[&[u8]], cols: &[usize]) -> Result<Vec<Row>> {
+        let Some(part) = self.parts.get(&0) else {
+            return Ok(vec![]);
+        };
+        let entries = keys
+            .iter()
+            .filter_map(|k| part.index.get(*k))
+            .filter(|e| !matches!(e.location, Location::Deleted));
+        materialize(&self.schema, entries, cols)
+    }
+    /// Keys that the rows of this table point to with a foreign key.
+    pub(crate) fn references(&self, column: usize) -> impl Iterator<Item = &[u8]> {
+        self.indexes
+            .iter()
+            .filter(move |i| i.order == Order::Reference(column))
+            .flat_map(Secondary::values)
+    }
+    /// Keys of the rows whose foreign key in this column points to a key.
+    pub(crate) fn referrers(&self, column: usize, parent: &Key) -> Vec<Key> {
+        let span = Span::prefix(parent.bytes.clone());
+        self.indexes
+            .iter()
+            .filter(|i| i.order == Order::Reference(column))
+            .flat_map(|i| i.range(&span))
+            .map(|k| Key {
+                partition: 0,
+                bytes: k.to_vec(),
+            })
+            .collect()
     }
     fn learn_row(&mut self, row: &Row) {
         let Some(m) = self.schema.measurement() else {
@@ -1158,6 +1506,19 @@ impl Table {
             crate::scan_stats::tally(self.schema.series, 1, usize::from(e.is_some()));
             if let Some(e) = e {
                 emit(materialize(&self.schema, std::iter::once(e), cols)?)?;
+            }
+            return Ok(());
+        }
+        if let Some(access) = &filter.access {
+            let mut keys = self.keys_in(access).collect::<Vec<_>>();
+            keys.sort_unstable();
+            for chunk in keys.chunks(self.batch_size(cols)) {
+                let rows = self.read_keys(chunk, cols)?;
+                #[cfg(feature = "test-controls")]
+                crate::scan_stats::tally(false, chunk.len(), rows.len());
+                if !rows.is_empty() && !emit(rows)? {
+                    break;
+                }
             }
             return Ok(());
         }
@@ -1332,6 +1693,7 @@ impl Table {
                     (day, cold::Day { live, slices })
                 })
                 .collect(),
+            purges: self.purges.clone(),
         }
     }
     pub fn load(
@@ -1352,6 +1714,7 @@ impl Table {
             table.add_part(day, part);
         }
         table.load_runs(image, height, verify)?;
+        table.reindex()?;
         Ok(table)
     }
     /// The table of an image without any rows.
@@ -1359,8 +1722,14 @@ impl Table {
         let mut s = (*image.schema).clone();
         s.validate()?;
         let mut table = Self::new(s);
+        // Built once all rows are there, and only from the current ones.
+        table.indexes.clear();
         table.last_write = image.last_write;
         table.measurements = image.measurements.clone();
+        table.purges = image.purges.clone();
+        if !image.purges.0.is_sorted_by(|a, b| a.0 > b.0 && a.1 < b.1) {
+            return Err(Error::internal("invalid deletions in manifest"));
+        }
         if image.widths.len() > table.schema.columns.len() {
             return Err(Error::internal("too many column widths in manifest"));
         }
@@ -1406,7 +1775,10 @@ impl Table {
             if p.cold.values().any(|s| s.meta.end >= meta.start) {
                 return Err(Error::internal("overlapping time slices"));
             }
-            let slice = Slice::load(meta, day, height, verify)?;
+            let mut slice = Slice::load(meta, day, height, verify)?;
+            if let Some(end) = self.purges.end(meta.height) {
+                slice = slice.cut(end);
+            }
             p.cold.insert(meta.start, Arc::new(slice));
         }
         // Later segments supersede earlier ones, so index them in order.
@@ -1424,13 +1796,16 @@ impl Table {
                 {
                     return Ok(());
                 }
+                if version > 0 && ts.is_some_and(|t| version <= self.purges.height(t)) {
+                    return Ok(());
+                }
                 let known = p.index.get(key.as_slice()).map(|v| v.version);
-                // Tombstones are written again when their file goes away.
+                // Tombstones are written again when their file goes away. This
+                // happens beside slices, which a deletion by time can remove.
+                let once = p.cold.is_empty() && self.purges.0.is_empty();
                 if version == 0
                     || version > height
-                    || known.is_some_and(|v| {
-                        v > version || (v == version && (p.cold.is_empty() || !deleted))
-                    })
+                    || known.is_some_and(|v| v > version || (v == version && (once || !deleted)))
                 {
                     return Err(Error::internal("out of order or invalid key revision"));
                 }
@@ -1667,6 +2042,11 @@ impl Table {
                 .slices(start, end)
                 .map(Arc::as_ptr)
                 .eq(done.inputs.iter().map(Arc::as_ptr))
+            // Points that were deleted in the meantime would come back.
+            || self
+                .purges
+                .end(done.slice.meta.height + 1)
+                .is_some_and(|t| t > start)
         {
             return false;
         }
@@ -1686,62 +2066,58 @@ impl Table {
                 .collect::<Vec<_>>();
             gone.push((minute, old.len() == keys.len(), old));
         }
-        let count: usize = gone.iter().map(|(_, _, keys)| keys.len()).sum();
-        if count == 0 {
-            return true;
-        }
-        for (minute, all, keys) in &gone {
-            if *all {
-                p.minutes.remove(minute);
-            } else if let Some(left) = p.minutes.get_mut(minute) {
-                for k in keys {
-                    left.remove(k);
-                }
-            }
-        }
-        for k in gone.iter().flat_map(|(_, _, keys)| keys) {
-            p.bytes -= weight(k);
-            p.dirty.remove(k);
-        }
-        if count * 2 > p.index.len() {
-            let left = p.index.iter().filter(|(k, e)| {
-                e.version > height || unsigned_time(k).is_none_or(|t| !(start..=end).contains(&t))
-            });
-            p.index = left.map(|(k, e)| (k.clone(), e.clone())).collect();
-        } else {
-            for k in gone.iter().flat_map(|(_, _, keys)| keys) {
-                p.index.remove(k);
-            }
-        }
-        let mut series = OrdSet::new();
-        let mut previous: &[u8] = &[];
-        for k in p.index.keys() {
-            let prefix = &k[..k.len() - 8];
-            if prefix != previous {
-                let shared = p.series.get(prefix).cloned();
-                series.insert(shared.unwrap_or_else(|| SharedKey::from(prefix)));
-                previous = prefix;
-            }
-        }
-        p.series = series;
-        // Drop files without a current row. A tombstone does not know its file,
-        // so write those that remain once more.
-        let used = p
-            .index
-            .values()
-            .filter_map(|e| e.file())
-            .map(|b| b.meta.hash.clone())
-            .collect::<datafusion::common::HashSet<_>>();
-        let files = p.blocks.len();
-        p.blocks.retain(|b| used.contains(&b.meta.hash));
-        if p.blocks.len() < files {
-            let deleted = p
-                .index
-                .iter()
-                .filter(|(_, e)| matches!(e.location, Location::Deleted));
-            p.dirty.extend(deleted.map(|(k, _)| k.clone()));
-        }
+        p.forget(gone);
         true
+    }
+    /// Delete all points before a time and return their number. Whole days go
+    /// at once, only files of the last day have to be read.
+    pub(crate) fn purge(&mut self, before: i64, index: u64) -> Result<u64> {
+        let last = before.div_euclid(DAY);
+        if let Some(run) = self.runs.values().find(|r| r.starts_before(before)) {
+            return Err(run.uncut());
+        }
+        if self.purges.0.iter().filter(|p| p.0 > before).count() >= Purges::MOST {
+            return Err(Error::limit("too many deletions with an earlier end"));
+        }
+        let mut rows = 0;
+        if let Some(p) = self.parts.get(&last) {
+            rows = p
+                .count_before(&self.schema, before)
+                .map_err(Error::storage)?;
+        }
+        if let Some(p) = self.parts.get_mut(&last) {
+            let p = Arc::make_mut(p);
+            p.cut(before, index);
+            p.live -= rows;
+        }
+        let days = self
+            .parts
+            .range(..last)
+            .map(|(d, _)| *d)
+            .collect::<Vec<_>>();
+        for day in days {
+            rows += self.parts.remove(&day).map_or(0, |p| p.live);
+        }
+        let runs = self.runs.range(..before).map(|(t, _)| *t);
+        let runs = runs.collect::<Vec<_>>();
+        if !runs.is_empty() {
+            self.directory = Default::default();
+        }
+        for start in runs {
+            let run = self.runs.remove(&start);
+            rows += run.map_or(0, |r| r.meta.segment.rows as u64);
+        }
+        self.rows -= rows;
+        self.purges.add(before, index);
+        self.last_write = index;
+        Ok(rows)
+    }
+    /// The log index of the last deletion that covers a point, or 0.
+    pub(crate) fn purged(&self, k: &Key) -> u64 {
+        if self.purges.0.is_empty() {
+            return 0;
+        }
+        unsigned_time(&k.bytes).map_or(0, |t| self.purges.height(t))
     }
     /// Move the oldest indexed rows of a day that was just loaded into slices.
     pub(crate) fn shed(
@@ -1773,14 +2149,16 @@ impl Table {
     }
     /// Persist pending rows and merge small files. The choice of files is local
     /// to this node. Keys, versions and tombstones stay the same, so replicas
-    /// may merge at different times without diverging.
+    /// may merge at different times without diverging. Only an ordinary table
+    /// forgets keys that were deleted at or before the horizon.
     pub(crate) fn checkpoint(
         &self,
         dir: &Path,
         compact: bool,
         budget: &MergeBudget,
+        horizon: u64,
     ) -> Result<Self> {
-        self.checkpoint_within(dir, compact, budget, &LIMITS)
+        self.checkpoint_within(dir, compact, budget, &LIMITS, horizon)
     }
     fn checkpoint_within(
         &self,
@@ -1788,8 +2166,10 @@ impl Table {
         compact: bool,
         budget: &MergeBudget,
         limits: &Limits,
+        horizon: u64,
     ) -> Result<Self> {
         let mut out = self.clone();
+        let old = |e: &Entry| !self.schema.series && e.deleted() && e.version <= horizon;
         let cols = self.columns();
         let now = SystemTime::now();
         let today = crate::value::now().div_euclid(DAY);
@@ -1806,21 +2186,38 @@ impl Table {
                 part.superseded.clear();
                 out.parts.insert(day, Arc::new(part));
             }
-            if part.dirty.is_empty() && !compact && !finished {
+            // Many deleted keys cost as much memory as rows. Without this rule
+            // an emptied queue would keep them until its next merge.
+            let dead = part.index.len().saturating_sub(part.live as usize);
+            let bury = !self.schema.series
+                && dead > DEAD_KEYS.max(part.live as usize / 2)
+                && part.index.values().filter(|e| old(e)).count() > dead / 2;
+            if part.dirty.is_empty() && !compact && !finished && !bury {
                 continue;
             }
-            let merge = !part.blocks.is_empty() && (compact || finished || part.crowded(limits));
+            let merge =
+                !part.blocks.is_empty() && (compact || finished || bury || part.crowded(limits));
             if part.dirty.is_empty() && !merge {
                 continue;
             }
             let keys = if merge {
-                part.index.keys().collect::<Vec<_>>()
+                // All files are replaced, so no older version of a dropped key
+                // can come back.
+                part.index
+                    .iter()
+                    .filter(|(_, e)| !old(e))
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>()
             } else {
                 part.dirty.iter().collect()
             };
             let mut updated = (**part).clone();
             if merge {
-                updated.blocks.clear()
+                updated.blocks.clear();
+                for (k, _) in part.index.iter().filter(|(_, e)| old(e)) {
+                    updated.index.remove(k);
+                    updated.bytes -= weight(k);
+                }
             }
             let mut keys = keys.as_slice();
             while !keys.is_empty() {
@@ -1904,6 +2301,13 @@ impl Table {
             if let Some(current) = self.parts.get(&day) {
                 if Arc::ptr_eq(current, persisted) {
                     continue;
+                }
+                let mut persisted = persisted.clone();
+                // Deletions since then also apply to the stored state.
+                for &(before, index) in self.purges.0.iter().filter(|p| p.1 > height) {
+                    if before > day * DAY {
+                        Arc::make_mut(&mut persisted).cut(before, index);
+                    }
                 }
                 let mut next = persisted.clone();
                 // Rows that the checkpoint moved to a slice stay there. Then

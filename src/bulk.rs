@@ -284,6 +284,18 @@ pub async fn import(
         json!({"hash":hash,"affected":result.affected,"index":result.index}),
     ))
 }
+impl Run {
+    /// Whether a time lies within this run, so that a part of it is older.
+    pub(crate) fn starts_before(&self, before: i64) -> bool {
+        self.meta.start < before && self.meta.end >= before
+    }
+    pub(crate) fn uncut(&self) -> Error {
+        let start = crate::value::Value::Time(self.meta.start);
+        Error::unsupported(format!(
+            "the limit is within imported history, which is only deleted as a whole, use {start}"
+        ))
+    }
+}
 impl Table {
     fn available(&self, m: &Meta) -> Result<bool> {
         if m.start > m.end || !self.schema.series || m.segment.columns > self.schema.columns.len() {

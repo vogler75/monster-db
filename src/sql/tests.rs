@@ -24,7 +24,13 @@ impl Backend for Local {
         let index = s.index + 1;
         s.apply(&command, index)
     }
+    async fn numbers(&self, db: &str, table: &str, column: usize, count: i64) -> Result<i64> {
+        let end = super::session::reserve(self, db, table, column, 7, count).await?;
+        Ok(end - count + 1)
+    }
 }
+#[path = "broker_tests.rs"]
+mod broker;
 fn setup() -> (Local, Session, Session) {
     (
         Local(Mutex::new(State::initial("lab"))),

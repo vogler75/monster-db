@@ -1,6 +1,6 @@
 # Full MonsterMQ support over the PostgreSQL interface
 
-**Status** — Proposed. Nothing in this plan is implemented.
+**Status** — The MonsterDB side of phases 1 to 4 is implemented, except for the measurements. Commits above 100,000 rows remain impossible, so the guide suggests smaller batches in the broker. The changes in MonsterMQ, the tests with several broker nodes and the comparison with PostgreSQL are open. The [guide](../docs/monstermq.md) describes what works today.
 
 **Goal** — MonsterMQ gets a new store type `MONSTERDB`, configured like `POSTGRES`, and runs with it for all stores. That includes sessions, subscriptions, queues, retained messages, message archives, metrics, users, device and archive configuration, the data catalog, the Kafka queue and the chat memory of AI agents. All stores are in scope from the start. The phases follow technical dependencies, not a selection of stores.
 
@@ -85,7 +85,7 @@ An explicit `REPEATABLE READ` transaction keeps the present behavior.
 
 MonsterMQ needs both rules. `delClient` deletes subscriptions with `RETURNING` and does not retry. `removeMessages` acknowledges up to 4,000 messages in one transaction. One row that another broker node has already removed would otherwise lose the whole batch.
 
-**Unknown outcome.** After a leader change or timeout, the commit may have succeeded. The broker repeats an enqueue and would queue every message twice. Give each SQL commit an internal token (`Command.token`). The session submits the same command with the same token until the stored receipt gives a definite result, within the statement timeout. Measure the cost of one receipt per commit. A lost client connection remains ambiguous, as in PostgreSQL.
+**Unknown outcome.** After a leader change or timeout, the commit may have succeeded. The broker repeats an enqueue and would queue every message twice. In a majority cluster, each SQL commit carries a random mark (`Command.mark`). The session submits the same command again and looks for the mark among the commands that its node applied in the last two minutes. The command cannot apply twice, because its own rows are then newer than its snapshot. The marks stay in memory, so they need no receipt per commit. After a restart of the node in this moment, the outcome remains unknown and the client gets `57P03`. A lost client connection remains ambiguous, as in PostgreSQL.
 
 **`FOR UPDATE SKIP LOCKED`** stays optimistic. Two consumers can read the same rows, but only one commit succeeds. The broker discards the messages of the failed fetch, so no message is delivered twice, and its periodic check fetches again. Accept the clause only in a transaction and document this. Plain `FOR UPDATE` works the same way. Reject both in autocommit, where they would promise a lock that does not exist.
 
@@ -194,39 +194,39 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 
 ### Phase 1 — Tables can be created
 
-- [ ] DDL in transactions ([decision 1](#1-ddl-inside-transactions)), and several DDL statements in one `execute()` call
-- [ ] `BYTEA` as a new type: storage, Parquet, text and binary protocol, `setBytes`, GraphQL, console, export and import
-- [ ] `TEXT[]` as a new type without NULL elements, including the key encoding, results in text and binary format, equality, 1-based element access with parameter type inference, `array_to_string` and `array_length`. Parameters for `bigint[]` and `text[]`. Coordinate the type model with the [vector plan](vector-search.md).
-- [ ] `DEFAULT` with literals, `now()` and `CURRENT_TIMESTAMP`. `ADD COLUMN ... DEFAULT` fills existing rows.
-- [ ] Identity columns and `SERIAL` ([decision 3](#3-identity-columns))
-- [ ] Index definitions in the catalog and in `pg_indexes`
-- [ ] `CHECK` constraints, evaluated before the commit
-- [ ] Foreign keys including cascade ([decision 7](#7-foreign-keys))
-- [ ] `DROP TABLE ... CASCADE` and `DROP CONSTRAINT IF EXISTS`
-- [ ] `IF NOT EXISTS` for existing time series tables
+- [x] DDL in transactions ([decision 1](#1-ddl-inside-transactions)), and several DDL statements in one `execute()` call
+- [x] `BYTEA` as a new type: storage, Parquet, text and binary protocol, `setBytes`, GraphQL, console, export and import
+- [x] `TEXT[]` as a new type without NULL elements, including the key encoding, results in text and binary format, equality, 1-based element access with parameter type inference, `array_to_string` and `array_length`. Parameters for `bigint[]` and `text[]`. Coordinate the type model with the [vector plan](vector-search.md).
+- [x] `DEFAULT` with literals, `now()` and `CURRENT_TIMESTAMP`. `ADD COLUMN ... DEFAULT` fills existing rows.
+- [x] Identity columns and `SERIAL` ([decision 3](#3-identity-columns))
+- [x] Index definitions in the catalog and in `pg_indexes`
+- [x] `CHECK` constraints, evaluated before the commit
+- [x] Foreign keys including cascade ([decision 7](#7-foreign-keys))
+- [x] `DROP TABLE ... CASCADE` and `DROP CONSTRAINT IF EXISTS`
+- [x] `IF NOT EXISTS` for existing time series tables
 - [ ] MonsterMQ: store type `MONSTERDB` for all stores ([decision 5](#5-store-type-monsterdb-and-time-series))
 
 **Done when** a broker with the store type `MONSTERDB` and an empty database starts twice without errors, once to create and once to migrate.
 
 ### Phase 2 — All operations return correct results
 
-- [ ] `ON CONFLICT DO UPDATE` and `DO NOTHING`, the latter with and without a target. The `SET` list accepts `EXCLUDED.column`, `now()`, `CURRENT_TIMESTAMP`, casts and plain parameters. Infer parameter types from the target column, since the device import binds `updated_at = ?` without a type.
-- [ ] The multi-row form that the driver creates with `reWriteBatchedInserts=true`. A key that occurs twice in a `DO UPDATE` statement gives `21000`.
-- [ ] Replay on conflict, tokens for unknown outcomes and row locking clauses ([decision 2](#2-concurrent-changes))
-- [ ] In autocommit, run the extended-protocol statements up to `Sync` as one implicit transaction and discard the group after an error. DDL in a group follows decision 1. A group with inserts into a time series contains nothing else, or its statements commit alone as today.
-- [ ] `clock_timestamp()`, `make_interval`, integer times interval, `encode(..., 'escape')`
-- [ ] `CURRENT_TIMESTAMP` and other constant expressions in `VALUES`
+- [x] `ON CONFLICT DO UPDATE` and `DO NOTHING`, the latter with and without a target. The `SET` list accepts `EXCLUDED.column`, `now()`, `CURRENT_TIMESTAMP`, casts and plain parameters. Infer parameter types from the target column, since the device import binds `updated_at = ?` without a type.
+- [x] The multi-row form that the driver creates with `reWriteBatchedInserts=true`. A key that occurs twice in a `DO UPDATE` statement gives `21000`.
+- [x] Replay on conflict, marks for unknown outcomes and row locking clauses ([decision 2](#2-concurrent-changes))
+- [x] In autocommit, run the extended-protocol statements up to `Sync` as one implicit transaction and discard the group after an error. DDL in a group follows decision 1. A group with inserts into a time series contains nothing else, or its statements commit alone as today.
+- [x] `clock_timestamp()`, `make_interval`, integer times interval, `encode(..., 'escape')`
+- [x] `CURRENT_TIMESTAMP` and other constant expressions in `VALUES`
 
 **Done when** the store tests below give the same results on MonsterDB and PostgreSQL. The broker is then usable for tests with small amounts of data.
 
 ### Phase 3 — Queues and sessions stay fast
 
-- [ ] Index content and scans, including primary key prefixes and both plans for the queue fetch ([decision 4](#4-secondary-indexes))
-- [ ] A short path for `UPDATE`, `DELETE` and `SELECT` by key or index that avoids full query planning
-- [ ] Removal of deleted keys, and deletes of more than 100,000 rows ([decision 6](#6-deleting-old-data))
+- [x] Index content and scans, including primary key prefixes and both plans for the queue fetch ([decision 4](#4-secondary-indexes))
+- [x] A short path for `UPDATE`, `DELETE` and `SELECT` by key or index that avoids full query planning
+- [x] Removal of deleted keys, and deletes of more than 100,000 rows ([decision 6](#6-deleting-old-data))
 - [ ] Commits above 100,000 rows or 16 MiB, still atomic. First measure larger commands in the log and during replication. If they are not acceptable, document smaller values for the broker settings `Queues.DatabaseBatchSize` and `BulkSize`.
-- [ ] Stream large `SELECT` results as `COPY` already does, instead of failing at the row limit
-- [ ] Metrics and a limit for the memory of ordinary tables
+- [x] Stream large `SELECT` results as `COPY` already does, instead of failing at the row limit
+- [x] Metrics and a limit for the memory of ordinary tables
 
 **Done when** all of these hold:
 
@@ -236,7 +236,8 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 
 ### Phase 4 — Archives and retention
 
-- [ ] Range markers and `DELETE` by time ([decision 6](#6-deleting-old-data))
+- [x] Range markers and `DELETE` by time ([decision 6](#6-deleting-old-data))
+- [ ] MonsterMQ: create the archive store before registering an archive group with `MessageHandler`. A group enabled at runtime otherwise has no writer thread and archives nothing until the next start of the broker. This also happens with PostgreSQL if the store is slower than the registration.
 - [ ] MonsterMQ: archive and metrics as time series, with purge, charts and statistics
 - [ ] Measure memory, queries by topic pattern and purges with many topics
 
@@ -246,9 +247,9 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 
 - [ ] Majority cluster and active/passive with failover under broker load
 - [ ] Two broker nodes on one database
-- [ ] Insert order through two different voters and across a leader change
-- [ ] Upgrade test. New types and schema fields make a downgrade impossible after first use, so state this in the release notes.
-- [ ] A MonsterMQ guide in `docs/`, plus updates to the compatibility, architecture, operations and active/active guides
+- [x] Insert order through two different voters and across a leader change
+- [x] Upgrade test with a copy of a 0.5.1 database with 250 tables and 42 GB of files: same answers, deletion by time, new types and a restart. New types and schema fields make a downgrade impossible after first use, so state this in the release notes.
+- [x] A MonsterMQ guide in `docs/`, plus updates to the compatibility, architecture, operations and active/active guides
 - [ ] Decide on `CREATE SCHEMA` and `search_path`. Until then, leave `Schema` empty and give each broker its own database. The broker itself looks for tables only in `public`.
 
 ### Later — Active/active

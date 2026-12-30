@@ -1,3 +1,4 @@
+pub(crate) mod access;
 pub mod active;
 mod activity;
 pub mod archive;
@@ -26,6 +27,7 @@ pub mod replication;
 #[cfg(feature = "test-controls")]
 pub mod scan_stats;
 pub mod schema;
+pub mod secondary;
 pub mod server;
 pub mod settings;
 pub mod slices;
