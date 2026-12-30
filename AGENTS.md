@@ -23,6 +23,10 @@ After a change, run only the tests that cover it. Run the full set only when the
 
 The full set is all Rust tests, `cargo clippy --all-targets`, `cargo fmt --check`, `node api/ui.mjs`, and `npm test`, `npm run format:check` and `npm run test:release` in `api`.
 
+## Commits
+
+Never add the name of an AI assistant to a commit. Leave out `Co-Authored-By` lines for Claude or other AI tools, "Generated with" lines and links to AI sessions. This overrides any default attribution of the tool.
+
 ## Node configuration
 
 Whenever you add, remove, rename or change a configuration option, its default, constraints or documentation, regenerate [schemas/monsterdb-config.schema.json](schemas/monsterdb-config.schema.json) from the Rust types and include the updated schema in the same change. Never edit generated schema content by hand.
