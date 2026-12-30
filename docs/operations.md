@@ -74,6 +74,20 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.6.1
+
+MonsterDB **0.6.1** writes fewer and larger Parquet files and makes them easier to browse.
+
+| Area | New in 0.6.1 |
+|---|---|
+| Storage | A [checkpoint file](#checkpoints-and-small-files) holds up to 1,048,576 rows or about 64 MiB instead of 32,768 rows. Merged time slices wait for the next checkpoint, which avoids many tiny files with many tables. |
+| Memory | When the [time-series index](#memory-for-time-series) approaches its limit, the oldest minutes of all tables move first. The current minute stays in memory unless the limit is close. |
+| Console | The [list of Parquet files](management.md#parquet-files-per-table) can be paged while data is written. Files with the same time range form one group, and slices have their own source, `slice`. |
+| GraphQL | `segmentGroups` returns the grouped files. Clients that filter files by the source `checkpoint` should also accept `slice`. |
+| Dashboard | [Host it separately](management.md#host-the-dashboard-separately) with Node.js from a checkout of the repository. |
+
+From 0.6.0, keep your configuration and data directories. Stop all nodes, install [the same version on every node](#one-version-on-all-nodes) and restart without `--bootstrap`. From 0.5.x or earlier, also read the [0.6 notes](#upgrading-to-06) below.
+
 ## Upgrading to 0.6
 
 MonsterDB **0.6.0** limits the memory for time series and adds property graphs.
