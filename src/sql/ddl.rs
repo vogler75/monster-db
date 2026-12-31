@@ -53,9 +53,30 @@ struct Definition {
     key: bool,
     extras: Extras,
 }
+/// Whether an expression is `EXTRACT(EPOCH FROM now())`, also with a cast to an integer.
+fn is_epoch(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => is_epoch(e),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let kind = Kind::from_name(&data_type.to_string());
+            matches!(kind, Ok(Kind::I32 | Kind::I64)) && is_epoch(expr)
+        }
+        Expr::Extract {
+            field: ast::DateTimeField::Epoch,
+            expr,
+            ..
+        } => dml::is_clock(expr),
+        _ => false,
+    }
+}
 /// The default of a column, or none for `DEFAULT NULL`.
 fn fill(e: &Expr, kind: Kind) -> Result<Option<Fill>> {
     // The time of the insert, not of this statement.
+    if matches!(kind, Kind::I32 | Kind::I64) && is_epoch(e) {
+        return Ok(Some(Fill::Epoch));
+    }
     if dml::has_clock(e) {
         let mut inner = e;
         while let Expr::Nested(e) | Expr::Cast { expr: e, .. } = inner {
@@ -443,11 +464,7 @@ fn change_schema(state: &State, db: &str, mut schema: Schema) -> Result<Command>
     if backfill && t.rows != 0 {
         let mut fills = vec![];
         for c in &added {
-            fills.push(match &c.default {
-                Some(Fill::Literal(s)) => c.kind.parse(s)?,
-                Some(Fill::Now) => Value::Time(super::types::now()),
-                _ => Value::Null,
-            });
+            fills.push(dml::default(c)?);
         }
         let mut rows = vec![];
         let mut size = 0;

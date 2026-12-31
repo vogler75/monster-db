@@ -116,6 +116,10 @@ pub(crate) fn default(c: &Column) -> Result<Value> {
     match &c.default {
         Some(Fill::Literal(s)) => c.kind.parse(s),
         Some(Fill::Now) => Ok(Value::Time(types::now())),
+        // PostgreSQL rounds the fraction in the cast to an integer.
+        Some(Fill::Epoch) => c.kind.cast(Value::Int(
+            (types::now() + 500_000_000).div_euclid(1_000_000_000),
+        )),
         Some(Fill::Identity { .. }) | None => Ok(Value::Null),
     }
 }

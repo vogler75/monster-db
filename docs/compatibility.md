@@ -38,12 +38,14 @@ Use a normal driver, set the database and username explicitly, and configure ver
 | Relational changes | `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT ... ON CONFLICT DO NOTHING` or `DO UPDATE`, ordinary single-table `UPDATE` and `DELETE`, including supported `RETURNING` projections. Existing keys give `23505` without `ON CONFLICT`. |
 | Queries | Read-only DataFusion plans over registered local sources, projections, predicates, aggregates, sorting, joins, CTEs, grouping and time buckets with `date_bin` or [`time_bucket`](#time-buckets). External file and network table functions are disabled. |
 | Text patterns | `LIKE`, `~` and `SUBSTRING(text FROM 'pattern')`. The latter returns the first group of the regular expression, or the whole match without a group. Patterns use the [Rust syntax](https://docs.rs/regex/latest/regex/#syntax), which has no back references. |
+| Conversions | `to_char(time, 'pattern')` with years, months, days, hours, minutes, seconds and quoted text, such as `'YYYY-MM-DD"T"HH24:MI:SS'`. Other patterns such as `Month` give `0A000`. `convert_from(bytes, 'UTF8')` reads binary data as text. |
 | Transactions | `BEGIN`, `BEGIN READ ONLY`, `COMMIT` and `ROLLBACK`. A snapshot is pinned at begin and includes the session's own writes. An explicit transaction can read time series and write ordinary tables. Autocommit treats each statement independently, including semicolon-separated simple commands. In the extended protocol, all changes of ordinary tables up to `Sync` commit together, as a JDBC batch expects. |
 | Conflicts | Written keys are checked against the read index. After a concurrent change to the same key, MonsterDB [runs the statements again](#concurrent-changes). If their results differ, the commit fails with `40001`. Retry the entire transaction then. Disjoint writes can exhibit write skew. Serializable isolation, distributed transactions and savepoints are outside this profile. |
 | Time series | Use Line Protocol or SQL `INSERT` in autocommit. The point key is timestamp plus its complete tag set. A supplied field replaces the prior value. An omitted field survives. An explicit nullable SQL field can be cleared with `NULL`. Tags cannot be empty. Omit absent optional tags. Explicit NULL tags are rejected. `DELETE FROM t WHERE time < x` in autocommit [removes old points](#deleting-old-points). |
 | Session features | UTF-8, UTC, supported `SET` and `SHOW` options, `RESET`, `DEALLOCATE` and `DISCARD ALL`. See the [actual settings](../src/sql/preferences.rs). |
 | Binary export | `COPY (SELECT …) TO STDOUT (FORMAT binary)` and `COPY table (columns) TO STDOUT (FORMAT binary)` stream rows from a single read snapshot. Send COPY as its own command. See [limits and examples](duckdb.md#binary-copy). |
-| Scope | The current engine has no unique indexes besides the primary key, custom PostgreSQL extensions, procedural language such as `DO` blocks, COPY FROM, text or CSV COPY, server-side COPY files or cross-database queries. It uses its own control plane for identities and settings. |
+| Binary import | `COPY table (columns) FROM STDIN (FORMAT binary)`, as `CopyFrom` of the Go driver pgx sends it. All rows are one commit of up to 100,000 rows and 16 MiB, or part of an open transaction. |
+| Scope | The current engine has no unique indexes besides the primary key, custom PostgreSQL extensions, procedural language such as `DO` blocks, text or CSV COPY, server-side COPY files or cross-database queries. It uses its own control plane for identities and settings. |
 
 SQL types include `BOOLEAN`, `INTEGER`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE PRECISION`, `DECIMAL(p,s)`, `TEXT`, `TIMESTAMPTZ`, `JSON`, `JSONB`, `BYTEA`, `TEXT[]` and `BIGINT[]`. Decimal precision is at most 38. Unqualified `NUMERIC` defaults to precision 38 and scale 12. `SMALLINT` uses the 32-bit type and `VARCHAR(n)` uses text storage. The length modifier does not impose a character limit. PostgreSQL binary timestamps are microsecond values while native timestamps and point identity use signed UTC nanoseconds. Do not use a round trip through a microsecond timestamp to identify points closer together than a microsecond.
 
@@ -53,7 +55,7 @@ Ordinary tables support the following in `CREATE TABLE`. Time series accept none
 
 | Rule | Behavior |
 |---|---|
-| `DEFAULT` | A constant, `now()` or `CURRENT_TIMESTAMP`. `ALTER TABLE ... ADD COLUMN` also accepts it. |
+| `DEFAULT` | A constant, `now()` or `CURRENT_TIMESTAMP`, or `EXTRACT(EPOCH FROM now())::BIGINT` for the time in seconds. `ALTER TABLE ... ADD COLUMN` also accepts it. |
 | `SERIAL`, `BIGSERIAL`, `GENERATED ... AS IDENTITY` | Increasing numbers. The leader reserves blocks of 1,000, so gaps are normal, for example after a restart. |
 | `CHECK` | A condition on the columns of one row |
 | `REFERENCES` | One column that refers to the primary key of another table, with `ON DELETE CASCADE` or without an action |

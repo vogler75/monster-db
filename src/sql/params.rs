@@ -12,7 +12,9 @@ use crate::{
     value::{Kind, Value},
 };
 use sqlparser::{
-    ast::{self, AssignmentTarget, Expr, SetExpr, Statement, TableFactor, TableObject, VisitMut},
+    ast::{
+        self, AssignmentTarget, Expr, SetExpr, Statement, TableFactor, TableObject, Visit, VisitMut,
+    },
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
@@ -138,6 +140,18 @@ fn index(e: &Expr) -> Result<Option<usize>> {
     }
     Ok(None)
 }
+/// The LIMIT and OFFSET of a statement and its subqueries.
+struct RowCounts(Vec<Expr>);
+impl ast::Visitor for RowCounts {
+    type Break = ();
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+        if let Some(ast::LimitClause::LimitOffset { limit, offset, .. }) = &q.limit_clause {
+            self.0.extend(limit.clone());
+            self.0.extend(offset.as_ref().map(|o| o.value.clone()));
+        }
+        ControlFlow::Continue(())
+    }
+}
 pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec<Kind>> {
     let Some(s) = sql.statement() else {
         return Ok(vec![]);
@@ -191,13 +205,6 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
                 }
             }
         }
-        Statement::Query(q) => {
-            if let Some(ast::LimitClause::LimitOffset { limit, offset, .. }) = &q.limit_clause {
-                for e in limit.iter().chain(offset.iter().map(|o| &o.value)) {
-                    expect(e, Some(Kind::I64))?
-                }
-            }
-        }
         Statement::Update(u) => {
             let table = &db.table(&table(&u.table.relation)?)?.schema;
             for a in &u.assignments {
@@ -210,6 +217,11 @@ pub fn infer(sql: &Sql, db: &Database, requested: &[Option<Kind>]) -> Result<Vec
             }
         }
         _ => (),
+    }
+    let mut counts = RowCounts(vec![]);
+    let _ = s.visit(&mut counts);
+    for e in &counts.0 {
+        expect(e, Some(Kind::I64))?
     }
     let visit = ast::visit_expressions(s, |e| {
         let result = (|| -> Result<()> {

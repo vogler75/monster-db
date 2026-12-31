@@ -200,8 +200,40 @@ async fn queue_statements() {
     assert_eq!(text(&run(&b, &mut a, fetch).await).len(), 1);
     let out = run(&b, &mut a, "SELECT read_ct FROM queue ORDER BY msg_id").await;
     assert_eq!(text(&out), [["1"], ["0"], ["1"]]);
+    // The edge broker locks and reads its messages in one statement.
+    let take = syntax::one(
+        "UPDATE queue SET read_ct = read_ct + 1 WHERE msg_id IN (SELECT msg_id FROM queue
+            WHERE client_id = $1 ORDER BY msg_id LIMIT $2 OFFSET $3 FOR UPDATE SKIP LOCKED) RETURNING msg_id",
+    )
+    .unwrap();
+    let (kinds, _) = a.describe(&b, &take, &[]).await.unwrap();
+    assert_eq!(kinds, [Kind::Text, Kind::I64, Kind::I64]);
+    let bind = [
+        (Kind::Text, Value::Text("c".into())),
+        (Kind::I64, Value::Int(1)),
+        (Kind::I64, Value::Int(1)),
+    ];
+    let out = a.execute(&b, &take, &bind).await.unwrap();
+    assert_eq!(text(&out), [["2"]]);
     let sql = "DELETE FROM queue WHERE client_id = 'c' AND message_uuid = ANY (ARRAY['u1','u2']) RETURNING msg_id";
     assert_eq!(run(&b, &mut a, sql).await.rows.len(), 2);
+    // Columns that differ only in a parameter, as in the archive of the edge broker.
+    let sums = syntax::one(
+        "SELECT client_id AS bucket, count(CASE WHEN client_id = $1 THEN 1 END), count(CASE WHEN client_id = $2 THEN 1 END)
+            FROM queue GROUP BY bucket ORDER BY bucket",
+    )
+    .unwrap();
+    let (kinds, fields) = a.describe(&b, &sums, &[]).await.unwrap();
+    assert_eq!((kinds.len(), fields.len()), (2, 3));
+    assert_eq!(fields[2].name, "count");
+    let bind = ["d", "c"].map(|v| (Kind::Text, Value::Text(v.into())));
+    let out = a.execute(&b, &sums, &bind).await.unwrap();
+    assert_eq!(text(&out), [["d", "1", "0"]]);
+    let out = run(&b, &mut a, "SELECT qty, qty, 1, 1 FROM (VALUES (5)) t(qty)").await;
+    assert_eq!(text(&out), [["5", "5", "1", "1"]]);
+    // An unknown pattern must not end up in the result.
+    let sql = "SELECT to_char(now(), 'Month')";
+    assert_eq!(code(&b, &mut a, sql).await, "0A000");
     // Subscriptions have an array in the key.
     let sql =
         "INSERT INTO subscriptions VALUES ('c', ARRAY['a','+'], 1, true), ('gone', '{b}', 0, false)
@@ -901,6 +933,29 @@ async fn rules_keep_their_meaning_in_special_cases() {
         assert!(matches!(v, Value::Time(t) if *t >= start), "{v}");
     }
     let sql = "CREATE TABLE e (id INT PRIMARY KEY, x TEXT DEFAULT now())";
+    assert_eq!(code(&b, &mut a, sql).await, "0A000");
+    // The same in seconds, as the edge broker keeps the visibility of a message.
+    let epoch = "BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT";
+    run(
+        &b,
+        &mut a,
+        &format!(
+            "ALTER TABLE d ADD COLUMN s {epoch}; INSERT INTO d (id) VALUES (2);
+             INSERT INTO d (id, s) VALUES (3, 0); UPDATE d SET s = DEFAULT WHERE id = 3"
+        ),
+    )
+    .await;
+    let old = run(&b, &mut a, "SELECT s FROM d").await.rows;
+    let seconds = start / 1_000_000_000;
+    assert_eq!(old.len(), 3);
+    for v in old {
+        assert!(
+            matches!(v[0], Value::Int(s) if (seconds..seconds + 60).contains(&s)),
+            "{v:?}"
+        );
+    }
+    let sql =
+        "CREATE TABLE e (id INT PRIMARY KEY, x TEXT DEFAULT EXTRACT(EPOCH FROM now())::BIGINT)";
     assert_eq!(code(&b, &mut a, sql).await, "0A000");
 
     // Subqueries of DO UPDATE use their own columns and all rows.

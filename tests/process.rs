@@ -181,7 +181,10 @@ async fn binary_copy_out() -> Result<()> {
         "COPY items TO STDOUT (FORMAT binary, HEADER)",
         "COPY items TO 'forbidden' (FORMAT binary)",
         "COPY items FROM 'forbidden' (FORMAT binary)",
-        "COPY items FROM STDIN (FORMAT binary)",
+        "COPY items FROM STDIN",
+        "COPY items FROM STDIN (FORMAT csv)",
+        "COPY missing FROM STDIN (FORMAT binary)",
+        "COPY items (missing) FROM STDIN (FORMAT binary)",
         "COPY (SELECT * FROM read_parquet('forbidden')) TO STDOUT (FORMAT binary)",
         "DELETE FROM items; COPY items TO STDOUT (FORMAT binary)",
     ] {
@@ -232,6 +235,134 @@ async fn binary_copy_out() -> Result<()> {
     c.batch_execute("ROLLBACK").await?;
     c.simple_query("SELECT 1").await?;
     Ok(())
+}
+
+/// Rows of the binary COPY format as the Go and Python drivers send them.
+#[tokio::test]
+async fn binary_copy_in() -> Result<()> {
+    use futures::{SinkExt, pin_mut};
+    use tokio_postgres::{binary_copy::BinaryCopyInWriter, types::Type};
+
+    let d = tempfile::tempdir()?;
+    let addresses = configure(d.path())?;
+    let mut server = spawn(d.path(), true)?;
+    let port = addresses[3].port();
+    let c = wait(&mut server, port).await?;
+    c.batch_execute(
+        "CREATE TABLE queue (id BIGSERIAL PRIMARY KEY, client TEXT NOT NULL, payload BYTEA, qos INTEGER NOT NULL,
+           vt BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT, at TIMESTAMPTZ);
+         CREATE TIMESERIES TABLE points (time TIMESTAMPTZ NOT NULL, tag TEXT NOT NULL, value DOUBLE PRECISION)
+           TIME time TAGS (tag)",
+    )
+    .await?;
+    let count = async |table: &str| -> Result<i64> {
+        let sql = format!("SELECT count(*) FROM {table}");
+        Ok(c.query_one(&sql, &[]).await?.get(0))
+    };
+    const COPY: &str = "COPY queue (client, payload, qos, at) FROM STDIN (FORMAT binary)";
+    let types = [Type::TEXT, Type::BYTEA, Type::INT4, Type::TIMESTAMPTZ];
+    let now = std::time::SystemTime::now();
+    let fill = async |rows: i32| -> Result<u64> {
+        let writer = BinaryCopyInWriter::new(c.copy_in(COPY).await?, &types);
+        pin_mut!(writer);
+        for n in 0..rows {
+            let payload = (n % 2 == 0).then(|| vec![0u8, 255, n as u8]);
+            writer.as_mut().write(&[&"ü", &payload, &n, &now]).await?;
+        }
+        Ok(writer.finish().await?)
+    };
+    ensure!(fill(3000).await? == 3000 && fill(0).await? == 0);
+    let row = c
+        .query_one(
+            "SELECT client, payload, abs(vt - EXTRACT(EPOCH FROM at)) < 60, payload IS NULL FROM queue WHERE qos = 2",
+            &[],
+        )
+        .await?;
+    ensure!(row.get::<_, &str>(0) == "ü" && row.get::<_, &[u8]>(1) == [0, 255, 2]);
+    ensure!(row.get::<_, bool>(2) && !row.get::<_, bool>(3));
+
+    // As part of a transaction.
+    c.batch_execute("BEGIN").await?;
+    fill(5).await?;
+    ensure!(count("queue").await? == 3005);
+    c.batch_execute("ROLLBACK").await?;
+    ensure!(count("queue").await? == 3000);
+
+    let sink = c.copy_in("COPY points FROM STDIN (FORMAT binary)").await?;
+    let writer = BinaryCopyInWriter::new(sink, &[Type::TIMESTAMPTZ, Type::TEXT, Type::FLOAT8]);
+    pin_mut!(writer);
+    writer.as_mut().write(&[&now, &"a", &1.5f64]).await?;
+    ensure!(writer.finish().await? == 1 && count("points").await? == 1);
+
+    // One bad row rejects all, and the connection stays usable.
+    let header = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+    let short = [&header[..], &[0, 4, 0, 0, 0, 9, b'x']].concat();
+    let narrow = [&header[..], &[0, 1, 0, 0, 0, 1, b'x', 0xff, 0xff]].concat();
+    for (data, expected) in [
+        (b"text\n".to_vec(), "22P04"),
+        (short, "22P04"),
+        (narrow, "22P04"),
+        (vec![0; 17 << 20], "54000"),
+    ] {
+        let sink = c.copy_in::<_, bytes::Bytes>(COPY).await?;
+        pin_mut!(sink);
+        // The server can report the error before it has all data.
+        let sent = sink.send(data.into()).await;
+        let error = match sent {
+            Ok(()) => sink.finish().await.map(drop),
+            sent => sent,
+        }
+        .unwrap_err();
+        ensure!(
+            error.code().is_some_and(|code| code.code() == expected),
+            "{error:?}"
+        );
+    }
+    ensure!(count("queue").await? == 3000);
+    drop(c.copy_in::<_, bytes::Bytes>(COPY).await?);
+    ensure!(count("queue").await? == 3000);
+
+    // Drivers for Go and Python start COPY with a simple query.
+    let rows = [&header[..], &[0, 1, 0, 0, 0, 1, b'x', 0xff, 0xff]].concat();
+    c.batch_execute("CREATE TABLE names (name TEXT PRIMARY KEY)")
+        .await?;
+    let reply = simple_copy(port, "COPY names FROM STDIN BINARY;", &rows).await?;
+    ensure!(reply.contains("COPY 1"), "{reply}");
+    let reply = simple_copy(port, "COPY names FROM STDIN BINARY;", &rows).await?;
+    ensure!(reply.contains("23505"), "{reply}");
+    ensure!(count("names").await? == 1);
+    Ok(())
+}
+/// Send COPY as a simple query, and SELECT on the same connection after it.
+/// Gives everything the server has answered.
+async fn simple_copy(port: u16, sql: &str, rows: &[u8]) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let message = |kind: &[u8], body: &[u8]| {
+        let len = (body.len() as u32 + 4).to_be_bytes();
+        [kind, &len, body].concat()
+    };
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let startup = [
+        &196_608u32.to_be_bytes()[..],
+        b"user\0lab\0database\0lab\0\0",
+    ]
+    .concat();
+    let query = |sql: &str| message(b"Q", &[sql.as_bytes(), b"\0"].concat());
+    let all = [
+        message(b"", &startup),
+        query(sql),
+        message(b"d", &rows[..7]),
+        message(b"d", &rows[7..]),
+        message(b"c", b""),
+        query("SELECT 'still ' || 'here'"),
+        message(b"X", b""),
+    ];
+    socket.write_all(&all.concat()).await?;
+    let mut reply = vec![];
+    timeout(Duration::from_secs(10), socket.read_to_end(&mut reply)).await??;
+    let reply = String::from_utf8_lossy(&reply).into_owned();
+    ensure!(reply.contains("still here"), "{reply}");
+    Ok(reply)
 }
 
 /// Results and deletions above the limit of one insert, as an MQTT broker with

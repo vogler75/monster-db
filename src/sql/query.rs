@@ -27,7 +27,7 @@ use datafusion::{
     sql::parser::Statement as DFStatement,
 };
 use futures::TryStreamExt;
-use sqlparser::ast::{SelectItem, SetExpr, Statement};
+use sqlparser::ast::{self, SelectItem, SetExpr, Statement};
 use std::sync::Arc;
 
 pub const MAX_RESULT_BYTES: usize = 32 << 20;
@@ -440,6 +440,43 @@ pub async fn execute(
     execute_as(db, statement, limit, describe, "monsterdb", None, None).await
 }
 
+/// The planner rejects a result with two equal expressions. PostgreSQL allows it,
+/// and a description has them where only the parameters differ. Give the later
+/// ones a name of their own, and return what the client sees instead.
+fn name_repeated(statement: &mut Statement) -> Vec<(String, String)> {
+    let Statement::Query(q) = statement else {
+        return vec![];
+    };
+    let SetExpr::Select(select) = q.body.as_mut() else {
+        return vec![];
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut labels = vec![];
+    for (i, item) in select.projection.iter_mut().enumerate() {
+        let SelectItem::UnnamedExpr(expr) = item else {
+            continue;
+        };
+        if seen.insert(expr.to_string()) {
+            continue;
+        }
+        let label = match &*expr {
+            ast::Expr::Identifier(name) => syntax::ident(name),
+            ast::Expr::CompoundIdentifier(path) => {
+                path.last().map(syntax::ident).unwrap_or_default()
+            }
+            ast::Expr::Function(f) => f.name.to_string().to_lowercase(),
+            _ => "?column?".into(),
+        };
+        let alias = format!("__mdb_column_{i}");
+        *item = SelectItem::ExprWithAlias {
+            expr: expr.clone(),
+            alias: ast::Ident::new(alias.clone()),
+        };
+        labels.push((alias, label));
+    }
+    labels
+}
+
 struct PlannedRead {
     ctx: SessionContext,
     plan: LogicalPlan,
@@ -458,7 +495,8 @@ async fn prepare_read(
     let hints = hints(&statement, db);
     let ctx = context(db)?;
     super::views::register(&ctx, db, &statement, describe).await?;
-    let labels = super::catalog::register(&ctx, db, user, log, &mut statement)?;
+    let mut labels = super::catalog::register(&ctx, db, user, log, &mut statement)?;
+    labels.extend(name_repeated(&mut statement));
     let graph = crate::graph::sql::register(&ctx, db, &mut statement, describe, selection).await?;
     let plan = plan(&ctx, statement).await?;
     let fields = plan

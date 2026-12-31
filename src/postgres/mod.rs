@@ -22,6 +22,7 @@ use pgwire::{
         RandomPidSecretKeyGenerator, Type,
         auth::{self as startup, DefaultServerParameterProvider, StartupHandler},
         cancel::{CancelHandler, DefaultCancelHandler},
+        copy::CopyHandler,
         portal::{Format, Portal, PortalExecutionState},
         query::{ExtendedQueryHandler, SimpleQueryHandler, send_query_response},
         results::{FieldInfo, Response, Tag},
@@ -69,6 +70,8 @@ struct Pg {
     /// alone and commits by itself. Otherwise it starts a group that commits
     /// as one transaction at Sync, as in PostgreSQL.
     delayed: Arc<parking_lot::Mutex<Option<Delayed>>>,
+    /// The rows of a COPY FROM STDIN in progress.
+    incoming: Arc<parking_lot::Mutex<Option<copy::Incoming>>>,
 }
 type Delayed = (Execute, Arc<Portal<Prepared>>);
 struct Handlers(Arc<Pg>);
@@ -80,6 +83,9 @@ impl PgWireServerHandlers for Handlers {
         self.0.clone()
     }
     fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        self.0.clone()
+    }
+    fn copy_handler(&self) -> Arc<impl CopyHandler> {
         self.0.clone()
     }
     fn cancel_handler(&self) -> Arc<impl CancelHandler> {
@@ -545,6 +551,10 @@ impl SimpleQueryHandler for Pg {
             if !single {
                 return Err(pg(Error::unsupported("send COPY as a separate statement")));
             }
+            if copy::is_copy_in(&statements[0]) {
+                let response = self.copy_in(&s, text, &statements[0]).await?;
+                return Ok(vec![Response::CopyIn(response)]);
+            }
             // Keep socket writes inside pgwire's cancellation future.
             self.copy_out(client, &s, text, &statements[0]).await?;
             return Ok(vec![]);
@@ -605,7 +615,7 @@ impl QueryParser for Pg {
             if !requested.is_empty() {
                 return Err(pg(Error::unsupported("COPY parameters are not supported")));
             }
-            copy::source(&sql)
+            copy::check(&sql)
                 .inspect_err(|e| self.log(&s, text, 0).fail(e))
                 .map_err(pg)?;
             // COPY describes no result columns. The response carries its own formats.
@@ -970,6 +980,7 @@ pub async fn listen(
             slots: slots.clone(),
             prepared: Default::default(),
             delayed: Default::default(),
+            incoming: Default::default(),
         }));
         let tls = tls.clone();
         tokio::spawn(async move {

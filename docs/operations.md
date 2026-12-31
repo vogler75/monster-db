@@ -360,7 +360,7 @@ Lowering the limit takes effect at the next start, which then moves the oldest r
 
 Every key of an ordinary table stays in memory, together with the values of its indexes. Expect about 250 bytes per row and roughly the same again for each index. Use a time series for data that grows without an end.
 
-- **Deleted keys** stay in memory for about ten minutes, so that older transactions still notice the deletion. The next checkpoint that merges the table then removes them.
+- **Deleted keys** stay in memory for 10 to 20 minutes, so that older transactions still notice the deletion. The next checkpoint that merges the table then removes them.
 - **`storage.table_memory_bytes`** limits the total of all ordinary tables. Beyond it, new rows fail with `53200`, while updates and deletes still work. In a majority cluster, the leader applies its own value to the writes of all clients. Set the same value on every node.
 - **`tableKeyBytes` and `tableKeyLimitBytes`** in the metrics show the current size and the limit.
 

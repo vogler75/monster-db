@@ -8,7 +8,7 @@ use crate::{
 use arrow_schema::{DataType as D, IntervalUnit, TimeUnit};
 use datafusion::{
     arrow::{
-        array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, PrimitiveArray},
+        array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, PrimitiveArray, StringArray},
         datatypes::IntervalMonthDayNanoType,
     },
     common::{DataFusionError, Result as DfResult, ScalarValue, exec_err, plan_err},
@@ -96,8 +96,89 @@ pub(super) fn rewrite(f: &Function) -> Result<Option<Expr>> {
                     if v.value.clone().into_string().is_some_and(|s| s.eq_ignore_ascii_case("escape")))
             })
             .map(|mut a| call("mdb_escape", vec![a.swap_remove(0)])),
+        "convert_from" => plain()
+            .filter(|a| {
+                matches!(a.as_slice(), [_, Expr::Value(v)]
+                    if v.value.clone().into_string().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("utf8") || s.eq_ignore_ascii_case("utf-8")
+                    }))
+            })
+            .map(|mut a| call("mdb_decode", vec![a.swap_remove(0)])),
+        "to_char" => match plain().as_deref() {
+            // The planner's own function has the patterns of strftime.
+            Some([value, Expr::Value(v)])
+                if let Some(pattern) = v.value.clone().into_string()
+                    && !pattern.contains('%') =>
+            {
+                let pattern = ast::Value::SingleQuotedString(time_pattern(&pattern)?);
+                Some(call(
+                    "to_char",
+                    vec![value.clone(), Expr::Value(pattern.into())],
+                ))
+            }
+            _ => None,
+        },
         _ => None,
     })
+}
+
+/// Translate a pattern of PostgreSQL's to_char for times to strftime. A pattern
+/// without a translation is an error, because it would end up in the result.
+fn time_pattern(pattern: &str) -> Result<String> {
+    // A longer name comes before its own beginning.
+    const PARTS: [(&str, &str); 19] = [
+        ("YYYY", "%Y"),
+        ("IYYY", "%G"),
+        ("YY", "%y"),
+        ("HH24", "%H"),
+        ("HH12", "%I"),
+        ("HH", "%I"),
+        ("MM", "%m"),
+        ("MI", "%M"),
+        ("MS", "%3f"),
+        ("DDD", "%j"),
+        ("DD", "%d"),
+        ("SSSS", ""),
+        ("SS", "%S"),
+        ("US", "%6f"),
+        ("IW", "%V"),
+        ("ID", "%u"),
+        ("AM", "%p"),
+        ("PM", "%p"),
+        ("TZ", "UTC"),
+    ];
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' {
+            let (text, after) = rest[1..].split_once('"').unwrap_or((&rest[1..], ""));
+            out.push_str(text);
+            rest = after;
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let part = PARTS.iter().find(|(name, to)| {
+            let found = rest.get(..name.len());
+            // The case of these decides about the case of the result.
+            let exact = matches!(*to, "%p" | "UTC");
+            found.is_some_and(|f| f == *name || !exact && f.eq_ignore_ascii_case(name))
+        });
+        match part {
+            Some((name, to)) if !to.is_empty() => {
+                out.push_str(to);
+                rest = &rest[name.len()..];
+            }
+            _ => {
+                let text = format!("pattern {rest} in to_char");
+                return Err(crate::error::Error::unsupported(text));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +187,8 @@ enum F {
     /// Give binary data and arrays their PostgreSQL text before a cast to text.
     Plain,
     Escape,
+    /// Binary data as UTF-8 text.
+    Decode,
     Length,
     Cardinality,
     Interval,
@@ -289,7 +372,7 @@ impl ScalarUDFImpl for Local {
                 }
                 _ => wrong(),
             },
-            F::Escape => match one(&types[0]) {
+            F::Escape | F::Decode => match one(&types[0]) {
                 Some(D::Binary | D::Utf8) => Ok(vec![D::Binary]),
                 _ => wrong(),
             },
@@ -304,7 +387,7 @@ impl ScalarUDFImpl for Local {
         Ok(match self.f {
             F::Cast(kind) => kind.arrow(),
             F::Plain if special(&types[0]).is_none() => types[0].clone(),
-            F::Plain | F::Escape => D::Utf8,
+            F::Plain | F::Escape | F::Decode => D::Utf8,
             F::Length | F::Cardinality => D::Int32,
             F::Interval | F::Scale => D::Interval(IntervalUnit::MonthDayNano),
             F::Clock(_) => D::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
@@ -335,6 +418,18 @@ impl ScalarUDFImpl for Local {
                     .map(|b| b.map_or(Value::Null, |b| Value::Text(escape(b))))
                     .collect::<Vec<_>>();
                 array(Kind::Text, text.iter()).map_err(external)?
+            }
+            F::Decode => {
+                let text = first
+                    .as_binary::<i32>()
+                    .iter()
+                    .map(|b| b.map(std::str::from_utf8).transpose())
+                    .collect::<std::result::Result<StringArray, _>>()
+                    .map_err(|_| {
+                        let message = "invalid byte sequence for encoding \"UTF8\"";
+                        external(crate::error::Error::new("22021", message))
+                    })?;
+                Arc::new(text)
             }
             F::Length | F::Cardinality => {
                 let lists = first.as_list::<i32>();
@@ -380,6 +475,7 @@ pub(super) fn register(ctx: &SessionContext) {
         ("mdb_int_array", F::Cast(Kind::IntArray), vec![]),
         ("mdb_plain", F::Plain, vec![]),
         ("mdb_escape", F::Escape, vec![]),
+        ("mdb_decode", F::Decode, vec![]),
         ("mdb_array_length", F::Length, vec![]),
         ("mdb_cardinality", F::Cardinality, vec![]),
         ("mdb_interval", F::Interval, vec![]),
@@ -428,6 +524,20 @@ mod tests {
                 text(r"A\000\\\377"),
             ),
             (r"encode('\x4142'::bytea, 'hex')", text("4142")),
+            (r"convert_from('\xc3bc'::bytea, 'UTF8')", text("ü")),
+            ("convert_from(NULL::bytea, 'UTF8')", Value::Null),
+            (
+                r#"convert_from('{"v":7}'::bytea, 'UTF8')::jsonb->>'v'"#,
+                text("7"),
+            ),
+            (
+                r#"to_char('2026-03-04 15:06:07Z'::timestamptz, 'YYYY-MM-DD"T"HH24:MI:00"Z"')"#,
+                text("2026-03-04T15:06:00Z"),
+            ),
+            (
+                "to_char('2026-03-04 15:06:07.089Z'::timestamptz, 'dd.mm.yy HH12:MI:SS.MS PM')",
+                text("04.03.26 03:06:07.089 PM"),
+            ),
             ("'{a,NULL}'::text[]::text", text("{a,NULL}")),
             ("array_length('{a,b}'::text[], 1)", Value::Int(2)),
             ("array_length('{}'::text[], 1)", Value::Null),

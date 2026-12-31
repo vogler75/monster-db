@@ -83,6 +83,8 @@ pub enum Fill {
     Now,
     /// The next number of a sequence. `always` rejects other values.
     Identity { always: bool },
+    /// The start of the transaction in whole seconds since 1970.
+    Epoch,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
@@ -366,6 +368,7 @@ impl Schema {
                 let fits = match fill {
                     Fill::Literal(s) => c.kind.parse(s).is_ok(),
                     Fill::Now => c.kind == Kind::Time,
+                    Fill::Epoch => matches!(c.kind, Kind::I32 | Kind::I64),
                     Fill::Identity { .. } => matches!(c.kind, Kind::I32 | Kind::I64) && !c.nullable,
                 };
                 if self.series || c.generated.is_some() || !fits {
