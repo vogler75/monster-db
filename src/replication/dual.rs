@@ -460,6 +460,8 @@ impl Replica {
                         | Change::Schema { .. }
                         | Change::CreateInflux(_)
                         | Change::DropInflux { .. }
+                        | Change::CreateExternal(_)
+                        | Change::DropExternal { .. }
                         | Change::CreateSqlView { .. }
                         | Change::DropSqlView { .. }
                 )

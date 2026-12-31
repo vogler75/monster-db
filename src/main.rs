@@ -90,6 +90,7 @@ enum Action {
     /// In other modes bootstrap only node 1 of a fresh deployment.
     /// Standalone, local-pair and local-active-active support scoped LAN grants.
     /// A passive rejects writes. Both active-active writers accept eligible points.
+    /// Set storage.external_dir in the YAML file to enable read-only external Parquet tables.
     Serve {
         /// Local immutable Parquet archive directory, provisioned separately on each host.
         #[arg(long)]

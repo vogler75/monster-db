@@ -32,6 +32,12 @@ use std::sync::Arc;
 
 pub const MAX_RESULT_BYTES: usize = 32 << 20;
 pub fn df_error(e: DataFusionError) -> Error {
+    // Preserve the SQLSTATE from a table provider even through plan context.
+    if let DataFusionError::External(source) = e.find_root()
+        && let Some(err) = source.downcast_ref::<Error>()
+    {
+        return err.clone();
+    }
     let msg = e.to_string();
     let code = if msg.contains("No field") || msg.contains("column") && msg.contains("not found") {
         "42703"
@@ -119,6 +125,13 @@ fn context(db: &Database) -> Result<SessionContext> {
         ctx.register_table(
             TableReference::bare(v.name.clone()),
             db.measurement(v)?.provider(),
+        )
+        .map_err(df_error)?;
+    }
+    for (name, definition) in &db.external {
+        ctx.register_table(
+            TableReference::bare(name.clone()),
+            definition.source(&db.files),
         )
         .map_err(df_error)?;
     }
@@ -378,6 +391,7 @@ pub async fn inspect(db: &Database, sql: &str) -> Result<Stored> {
     let _ = sqlparser::ast::visit_relations(&statement, |name| {
         if let Ok(name) = syntax::name(name)
             && (db.tables.contains_key(&name)
+                || db.external.contains_key(&name)
                 || db.sql_views.contains_key(&name)
                 || db.views.get(&name).is_some_and(|v| v.join.is_some()))
         {

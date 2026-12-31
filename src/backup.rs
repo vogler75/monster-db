@@ -105,6 +105,12 @@ pub async fn export(State(app): State<App>, headers: HeaderMap) -> Result<Respon
     image.receipts.clear();
     image.retry_pages = Default::default();
     image.settings.retain(|&node, _| node == 0);
+    for db in &image.databases {
+        for t in db.external.values() {
+            tracing::warn!(database=%db.name, table=%t.schema.name, location=%t.location,
+                "backup includes only the external table definition, back up this file separately");
+        }
+    }
     let meta = Header {
         origin: n.config.cluster_id.clone(),
         default_database: n.config.database.clone(),
@@ -196,10 +202,23 @@ pub fn verify(archive: &Path) -> anyhow::Result<()> {
     let h = Header::read(&mut src)?;
     let tmp = tempfile::tempdir()?;
     extract(&h, &mut src, tmp.path())?;
+    let external = h
+        .image
+        .databases
+        .iter()
+        .flat_map(|db| {
+            db.external.values().map(|t| {
+                serde_json::json!({
+                    "database":db.name, "table":t.schema.name, "location":t.location,
+                    "bytes":t.identity.bytes, "footerSha256":storage::hex(&t.identity.footer)
+                })
+            })
+        })
+        .collect::<Vec<_>>();
     println!(
         "{}",
         serde_json::json!({"origin":h.origin,"created":value::timestamp(h.created),"index":h.image.index,
-        "files":h.files().len(),"databases":h.image.databases.len(),"verified":true})
+        "files":h.files().len(),"databases":h.image.databases.len(),"verified":true,"externalFiles":external})
     );
     Ok(())
 }

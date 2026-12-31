@@ -39,6 +39,8 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/live.mjs` | Real GraphQL operations and WebSocket updates, SQL and time-series interfaces, transactions and failure cases |
 | `node api/data.mjs` | Types, document edge cases and projections, client protocol behavior, Influx mapping, sparse updates, scan parity |
 | `node api/recovery.mjs` | Durability gates, partition, crash points, corruption, checkpoint and snapshot restart |
+| `node api/external.mjs` | [External tables](external-parquet.md) with local and shared files, three nodes, both pair modes, offline restore and a simulated stalled mount. The path test creates a temporary directory link inside the lab. |
+| `node api/external-types.mjs --duckdb` | Check type conversion and row group pruning against PyArrow and DuckDB files. Set `MDB_PYTHON` for Python with PyArrow and `MDB_DUCKDB` for the DuckDB CLI, or omit `--duckdb` for PyArrow only. |
 | `node api/slices.mjs` | Compare SQL, InfluxQL and PromQL on indexed and sliced data, including restart, restore, snapshot installation, active/passive and active/active. Inject a storage-full error while writing a slice and stop at individual files, a merge and both sides of the manifest switch. |
 | `node api/membership.mjs` | Abort an offline learner, verify a new replica, promote it and replace a failed member |
 | `node api/cluster-faults.mjs` | Leader handover under write load, a slow snapshot installation with an interruption, refused versions and custom election timing |
@@ -125,7 +127,7 @@ $env:MONSTERDB_BIN = (Resolve-Path target/release/monsterdb.exe).Path
 node api/release.mjs
 ```
 
-Run `node api/suite.mjs production` with that path to exercise the actual distribution with the external tools. This runs nine suites, including the release check, TLS, backups, generated documents, independent Parquet reads and client compatibility. The production variant waits for automatic checkpoints and stops actual processes for the routing test. Use the instrumented build separately to test blocked flushes and network isolation.
+Run `node api/suite.mjs production` with that path to exercise the distribution with the external tools. This includes the release check, TLS, backups, generated documents, independent Parquet reads, external tables and client compatibility. The production variant waits for automatic checkpoints and stops actual processes for the routing test. Use the instrumented build separately to test blocked flushes and network isolation.
 
 Run `node api/soak.mjs` to fill an entire five-minute chart interval with real activity. This uses the selected binary, logs its SHA-256, performs SQL checks as points arrive, retries writes, stops the leader and verifies the console sees both the missing member and its recovery. The run finishes with a JSONB join and compares aggregates on all three nodes before and after a full restart. Find the results and screenshots under `.local/soak-release/`. Set `MDB_SOAK_SECONDS` between 60 and 3,600 to adjust the duration.
 

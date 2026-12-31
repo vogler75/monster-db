@@ -1,6 +1,6 @@
 // Real browser, embedded resources and GraphQL on a follower. No mock API.
 import assert from "node:assert/strict"
-import { readFile, readdir, mkdir } from "node:fs/promises"
+import { readFile, readdir, mkdir, rename, writeFile } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { dirname, join } from "node:path"
 import { chromium } from "playwright-core"
@@ -41,13 +41,45 @@ try {
           arguments: args,
         })
         assert.equal(await details.getByRole("button", { name: "Open in query editor" }).count(), 0)
+        await details.getByRole("button", { name: "Close", exact: true }).click()
         console.info("PASS dashboard MCP language filter, tool arguments and non-executable details")
+        const pg = await node.pg()
+        await pg.query("CREATE TABLE sensors(id INT PRIMARY KEY)")
+        await pg.query("INSERT INTO sensors VALUES(1)")
+        const file = join(node.dir, "inputs", "sensors.parquet")
+        await mkdir(dirname(file))
+        const response = await fetch(node.admin + "/tables/export?db=lab&table=sensors")
+        assert.equal(response.status, 200)
+        await writeFile(file, Buffer.from(await response.arrayBuffer()))
+        await pg.query("CREATE EXTERNAL TABLE historic STORED AS PARQUET LOCATION 'sensors.parquet'")
+        await page.getByRole("link", { name: "Databases", exact: true }).click()
+        await page.getByRole("button", { name: "External", exact: true }).click()
+        await page.getByRole("button", { name: "historic", exact: true }).click()
+        const detail = page.locator(".table-detail")
+        await detail.getByText("Available", { exact: true }).waitFor()
+        await detail.getByText("sensors.parquet", { exact: true }).waitFor()
+        assert.equal(await detail.getByRole("button", { name: /Add column|Publish measurement/ }).count(), 0)
+        await rename(file, file + ".offline")
+        await detail.getByRole("button", { name: "Check again" }).click()
+        await detail.getByText("Missing or inaccessible").waitFor()
+        await detail.getByRole("button", { name: "Drop table" }).click()
+        await page
+          .getByRole("dialog")
+          .getByText(/Parquet file will be kept/)
+          .waitFor()
+        await details.getByLabel("Type historic to confirm").fill("historic")
+        await details.getByRole("button", { name: "Drop table", exact: true }).click()
+        await details.waitFor({ state: "hidden" })
+        await page.getByRole("button", { name: "External", exact: true }).waitFor({ state: "detached" })
+        await assert.rejects(pg.query("SELECT * FROM historic"), { code: "42P01" })
+        assert.equal((await readFile(file + ".offline")).subarray(-4).toString(), "PAR1")
+        console.info("PASS dashboard external file state, recheck and drop without deleting the file")
       } finally {
         await client.close()
         await page.close()
       }
     },
-    { size: 1, controls: false, settings: { mcp } }
+    { size: 1, controls: false, settings: { mcp, external_dir: "inputs" } }
   )
   await testLab(async (lab, leader) => {
     const follower = lab.nodes.find((n) => n !== leader)

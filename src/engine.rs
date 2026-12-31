@@ -29,6 +29,8 @@ pub struct Database {
     /// this process-local value to decide the result of a replicated command.
     pub(crate) loaded_at_index: u64,
     pub tables: BTreeMap<String, Table>,
+    pub external: BTreeMap<String, Arc<crate::external::Definition>>,
+    pub(crate) files: Arc<crate::external::Files>,
     pub views: BTreeMap<String, View>,
     pub influx: BTreeMap<String, InfluxName>,
     pub sql_views: BTreeMap<String, SqlView>,
@@ -65,6 +67,8 @@ impl Database {
             revision: 1,
             loaded_at_index,
             tables: BTreeMap::new(),
+            external: BTreeMap::new(),
+            files: Default::default(),
             views: BTreeMap::new(),
             influx: BTreeMap::new(),
             sql_views: BTreeMap::new(),
@@ -82,6 +86,7 @@ impl Database {
     fn check_names(&self, s: &Schema) -> Result<()> {
         for i in &s.extras.indexes {
             let taken = self.tables.contains_key(&i.name)
+                || self.external.contains_key(&i.name)
                 || self.tables.values().any(|t| {
                     t.schema.id != s.id && t.schema.extras.indexes.iter().any(|o| o.name == i.name)
                 });
@@ -205,7 +210,9 @@ impl Database {
     }
     pub fn table(&self, name: &str) -> Result<&Table> {
         self.tables.get(name).ok_or_else(|| {
-            if self.sql_views.contains_key(name) {
+            if self.external.contains_key(name) {
+                Error::new("25006", format!("external table {name} is read-only"))
+            } else if self.sql_views.contains_key(name) {
                 Error::new("42809", format!("{name} is a read-only view, not a table"))
             } else {
                 Error::missing(name)
@@ -419,6 +426,12 @@ pub enum Change {
         id: String,
         column: usize,
         first: i64,
+    },
+    CreateExternal(Arc<crate::external::Definition>),
+    DropExternal {
+        name: String,
+        id: String,
+        revision: u64,
     },
 }
 impl Change {
@@ -659,6 +672,8 @@ impl Command {
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    /// Local file access is never serialized or used in replicated decisions.
+    pub(crate) files: Arc<crate::external::Files>,
     pub dual: Option<crate::active::Journal>,
     pub index: u64,
     pub databases: BTreeMap<String, Database>,
@@ -686,12 +701,16 @@ pub struct DatabaseImage {
     pub graphs: BTreeMap<String, crate::graph::Definition>,
     #[serde(default)]
     pub sequences: BTreeMap<String, Sequence>,
+    #[serde(default)]
+    pub external: BTreeMap<String, Arc<crate::external::Definition>>,
 }
 // See `Applied`: only trailing fields may be left out.
 impl Serialize for DatabaseImage {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let len = if !self.sequences.is_empty() {
+        let len = if !self.external.is_empty() {
+            9
+        } else if !self.sequences.is_empty() {
             8
         } else if !self.graphs.is_empty() {
             7
@@ -710,6 +729,9 @@ impl Serialize for DatabaseImage {
         }
         if len >= 8 {
             out.serialize_field("sequences", &self.sequences)?;
+        }
+        if len >= 9 {
+            out.serialize_field("external", &self.external)?;
         }
         out.end()
     }
@@ -828,6 +850,10 @@ impl Image {
             d.views = db.views.clone();
             d.influx = db.influx.clone();
             d.sql_views = db.sql_views.clone();
+            for (name, definition) in &db.external {
+                definition.validate(name)?;
+            }
+            d.external = db.external.clone();
             d.graphs = db.graphs.clone();
             d.sequences = db.sequences.clone();
             d.revision = db.revision;
@@ -898,6 +924,12 @@ impl Image {
 }
 
 impl State {
+    pub(crate) fn attach_external(&mut self, files: &Arc<crate::external::Files>) {
+        self.files = files.clone();
+        for db in self.databases.values_mut() {
+            db.files = files.clone();
+        }
+    }
     pub fn initial(db: &str) -> Self {
         let mut state = Self::default();
         state.databases.insert(db.into(), Database::new(db, 0));
@@ -1054,7 +1086,8 @@ impl State {
                         "an Influx database with this name already exists",
                     ));
                 }
-                let db = Database::new(&cmd.db, self.index);
+                let mut db = Database::new(&cmd.db, self.index);
+                db.files = self.files.clone();
                 applied.resource = Some(db.id());
                 applied.revision = Some(db.revision);
                 self.databases.insert(cmd.db.clone(), db);
@@ -1265,6 +1298,26 @@ impl State {
                     }
                     applied.resource = Some(s.id);
                     applied.revision = Some(s.revision);
+                }
+                Change::CreateExternal(definition) => {
+                    let s = &definition.schema;
+                    db.check_external_name(&s.name)?;
+                    definition.validate(&s.name)?;
+                    db.external.insert(s.name.clone(), definition.clone());
+                    applied.resource = Some(s.id.clone());
+                    applied.revision = Some(s.revision);
+                }
+                Change::DropExternal { name, id, revision } => {
+                    if db
+                        .external
+                        .get(name)
+                        .is_none_or(|t| t.schema.id != *id || t.schema.revision != *revision)
+                    {
+                        return Err(Error::conflict());
+                    }
+                    db.check_unused(name)?;
+                    db.external.remove(name);
+                    applied.resource = Some(id.clone());
                 }
                 Change::DropTable { name, id, revision } => {
                     if name == crate::graph::REGISTRY {
@@ -1500,6 +1553,7 @@ impl State {
                     views: db.views.clone(),
                     influx: db.influx.clone(),
                     sql_views: db.sql_views.clone(),
+                    external: db.external.clone(),
                     graphs: db.graphs.clone(),
                     sequences: db.sequences.clone(),
                     tables: db.tables.values().map(Table::image).collect(),
@@ -1536,6 +1590,9 @@ impl State {
         }
         self.receipts.hash_into(&mut hash)?;
         for db in self.databases.values() {
+            if !db.external.is_empty() {
+                hash.update(rmp_serde::to_vec(&db.external).map_err(Error::internal)?);
+            }
             if !db.graphs.is_empty() {
                 hash.update(rmp_serde::to_vec(&db.graphs).map_err(Error::internal)?);
             }

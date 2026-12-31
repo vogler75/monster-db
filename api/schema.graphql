@@ -43,6 +43,8 @@ type Query {
   databases(first: Int! = 50, after: String): DatabasePage!
   tables(databaseId: ID!, first: Int! = 50, after: String): TablePage!
   table(id: ID!): Table
+  "Check the external file on the responding node without probing any other table."
+  externalFile(tableId: ID!): ExternalFile!
   """
   Parquet files referenced by this table on the responding node.
   A year YYYY, month YYYY-MM or day YYYY-MM-DD selects files whose time bounds touch it.
@@ -386,7 +388,13 @@ type Database {
   defaultRetentionPolicy: String!
 }
 
-enum TableKind { RELATIONAL TIME_SERIES }
+enum TableKind { RELATIONAL TIME_SERIES EXTERNAL }
+enum ExternalFileState { AVAILABLE MISSING MISMATCH NOT_CONFIGURED }
+type ExternalFile {
+  nodeId: ID!
+  location: String!
+  state: ExternalFileState!
+}
 enum ColumnRole { ATTRIBUTE TIME TAG FIELD }
 enum DataType { BOOLEAN INT32 INT64 UINT64 FLOAT32 FLOAT64 TEXT TIMESTAMP_NS DECIMAL JSON JSONB BYTES TEXT_ARRAY INT64_ARRAY }
 enum JsonValuePolicy { NULL_VALUE ERROR }
@@ -540,6 +548,8 @@ type Table {
   databaseId: ID!
   name: String!
   kind: TableKind!
+  "Relative path for a read-only external table. Reading this field does not access the file."
+  externalLocation: String
   "Whether both nodes accept writes. Null outside active-active mode."
   sharedWrites: Boolean
   "LAST_WRITE_WINS by primary key or NEWEST_FIELD_WINS for measurements. Null outside active-active mode."
@@ -634,6 +644,7 @@ input CreateTable {
   databaseId: ID!
   expectedCatalogRevision: UInt64!
   name: String!
+  "RELATIONAL or TIME_SERIES. Register external files with CREATE EXTERNAL TABLE in SQL."
   kind: TableKind!
   columns: [ColumnSpec!]!
   "Relational: non-null key columns by name. Time series: derived from tags and time."

@@ -49,7 +49,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase`, `RemoveDatabase` | Paginated databases and tables, sizes and estimated row counts. [Dropping a database](operations.md#dropping-a-database) is available through the API and SQL. |
 | Influx databases | `ExploreDatabase` | [Influx database names](architecture.md#influx-database-names) of the selected database with their target and access. Create and drop them with SQL. |
 | Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
-| Tables | `InspectTable`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys and indexes. Confirm name and revision before dropping a table. |
+| Tables | `InspectTable`, `ExternalFileStatus`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, indexes and external file state. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
 | [Graphs](graphs.md) | `Graphs`, `Graph`, `GraphNodes`, `Neighborhood`, `GraphLinks`, `Memberships` | Browse a tree or network at a UTC instant and look up a signal across projections. |
 | Graph editing | `GraphSources`, `PreviewBinding`, `NewMappedGraph`, `PreviewGraph`, `ApplyGraph`, `DropGraph`, `CheckGraphOperation` | Inspect and validate bindings, apply a batch and recover its receipt. |
@@ -81,6 +81,8 @@ For external clients, start with the [examples and fragments](../api/examples/da
 A resolved SQL template covers all qualifying signals. Keep its parameters separate from the SQL text. Pagination limits the visible inventory, independent of how many signals the SQL query evaluates. If a revision changes, reload the selection before replay. See [diagnostics](graphs.md#inventory-and-diagnostics) for invalid links, missing data and stale readers.
 
 ## Parquet files per table
+
+For [external tables](external-parquet.md), select **External** under **Databases**. The detail panel shows the file path and status on this node. Use **Check again** after a repair. In GraphQL, filter the items from `tables` by `kind: EXTERNAL` and call `externalFile(tableId: ...)` on each node for its local status. Use the query editor to register a file with SQL.
 
 Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. **Influx databases** lists the names created with `CREATE INFLUX DATABASE`. Select one to see its table or query. A table shows the names that use it, which must be dropped before the table. The table list shows compressed Parquet bytes. The **Parquet files** section at the bottom is collapsed and shows the number of files and their size. Open it to browse them.
 

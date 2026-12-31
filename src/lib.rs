@@ -11,6 +11,7 @@ pub mod config;
 pub mod document;
 pub mod engine;
 pub mod error;
+pub mod external;
 #[cfg(feature = "test-controls")]
 pub mod faults;
 pub mod graph;

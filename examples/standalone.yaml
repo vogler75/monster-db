@@ -16,6 +16,8 @@ storage:
   data_dir: data
   # Parquet exports go to data/exports unless set.
   # export_dir: exports
+  # Read-only Parquet root for CREATE EXTERNAL TABLE, separate from data and exports.
+  # external_dir: external
   checkpoint_interval: 2048
   retained_logs: 512
   checkpoint_seconds: 30

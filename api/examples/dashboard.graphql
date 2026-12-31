@@ -121,9 +121,13 @@ mutation CancelExport($id: ID!) {
   cancelExport(id: $id) { ...ExportState }
 }
 
+query ExternalFileStatus($id: ID!) {
+  externalFile(tableId: $id) { nodeId location state }
+}
+
 query InspectTable($id: ID!) {
   table(id: $id) {
-    name revision primaryKey
+    name revision primaryKey externalLocation
     columns {
       id name role dataType nullable
       generatedJson { sourceColumnId path onEmpty onError }

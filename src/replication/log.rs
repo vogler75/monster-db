@@ -85,6 +85,7 @@ pub struct Disk {
     pub active: Option<crate::active::Policy>,
     /// Memory in bytes for the key index of time series.
     pub index_limit: usize,
+    pub(crate) external: Arc<crate::external::Files>,
     /// Memory in bytes for the keys of ordinary tables.
     pub table_limit: usize,
     pub durable: AtomicU64,
@@ -248,6 +249,7 @@ impl Disk {
             cluster: cfg.cluster_id.clone(),
             active: crate::active::Policy::new(cfg),
             id: cfg.node_id,
+            external: crate::external::Files::new(cfg),
             index_limit: usize::try_from(cfg.index_memory_bytes).unwrap_or(usize::MAX),
             table_limit: match cfg.table_memory_bytes {
                 0 => usize::MAX,

@@ -248,6 +248,9 @@
   "CancelExport": {
     "id": "export-1-example"
   },
+  "ExternalFileStatus": {
+    "id": "ext-weather"
+  },
   "InspectTable": {
     "id": "tbl-log"
   },

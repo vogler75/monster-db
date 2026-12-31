@@ -491,7 +491,9 @@ impl Value {
             (Self::Null, _) => serde_json::Value::Null,
             (Self::Bool(v), _) => serde_json::json!(v),
             (Self::Int(v), Kind::I32) => serde_json::json!(v),
-            (Self::Float(v), _) => serde_json::json!(v),
+            // External Parquet can contain non-finite floats. JSON numbers
+            // cannot represent these and serializing them directly yields null.
+            (Self::Float(v), _) if v.is_finite() => serde_json::json!(v),
             _ => serde_json::Value::String(self.to_string()),
         }
     }
@@ -504,6 +506,8 @@ impl fmt::Display for Value {
             Self::Bool(v) => write!(f, "{v}"),
             Self::Int(v) => write!(f, "{v}"),
             Self::Uint(v) => write!(f, "{v}"),
+            Self::Float(v) if *v == f64::INFINITY => f.write_str("Infinity"),
+            Self::Float(v) if *v == f64::NEG_INFINITY => f.write_str("-Infinity"),
             Self::Float(v) => write!(f, "{v}"),
             Self::Time(v) => f.write_str(&timestamp(*v)),
             Self::Text(s) | Self::Decimal(s) | Self::Json(s) | Self::Jsonb(s) => f.write_str(s),

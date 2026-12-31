@@ -66,7 +66,7 @@ Open [the console](http://127.0.0.1:8089/ui/). On later starts omit `--bootstrap
 | Root | `profile` selects the deployment mode. `database` names the initial database. |
 | `cluster` | `cluster_id`, one-based `node_id`, ordered Raft `voters`, optional `peers` keyed by integer IDs and optional [`election` timing](#election-timing). |
 | `network` | `http`, `postgres`, `raft`, `admin` as IP and port. Optional `bind_address` overrides client listeners. Use a concrete `advertise_address` for wildcard listeners. |
-| `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range) and optional [checkpoint, retention, snapshot, scrub and startup verification settings](operations.md#startup-verification). |
+| `storage` | `data_dir`, optional `export_dir` for [time-range exports](management.md#export-a-time-range), optional `external_dir` for [read-only Parquet tables](external-parquet.md) and optional [checkpoint, retention, snapshot, scrub and startup verification settings](operations.md#startup-verification). |
 | `security` | Optional `accounts`, `tls`, `anonymous_read_access`, `anonymous_write_access`, [`password_access`](#password-logins-without-tls), [`min_password_length`](#passwords-of-your-own) and `test_controls`. Fault injection defaults to off. Enabling `test_controls` requires an instrumented test build. |
 | `query_log` | Optional `entries`, the size of the [query log](#query-log). |
 | `graphql` | [Browser origins](management.md#graphql-cors) in `allowed_origins`. Defaults to same origin. Quote the wildcard as `"*"`. |
@@ -202,6 +202,10 @@ query_log:
 | Key under `query_log` | Default | Meaning |
 | --- | ---: | --- |
 | `entries` | 1,000 | Number of entries to keep, 0 through 10,000. Each tool call and each statement it runs count separately. 0 turns the log off. The largest log needs about 50 MB if all statements are long. |
+
+## External file access
+
+Set `storage.external_dir` to a dedicated directory, absolute or relative to the YAML file. Omit it to disable access. The directory must be separate from `storage.data_dir` and `storage.export_dir` and cannot contain either one or be inside them. Restart the node after changing the setting. The server checks links and file availability when accessing a file so startup can proceed with the mount offline. See [local copies and shared mounts](external-parquet.md#local-copies-and-shared-mounts).
 
 ## Editor validation
 

@@ -94,7 +94,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         id: "changes",
-        syntax: "CREATE TABLE t (..., PRIMARY KEY (...)) | ALTER TABLE t ADD COLUMN name type | INSERT INTO t (columns) VALUES (...) | INSERT INTO t SELECT ... | UPDATE t SET col=value [WHERE ...] | DELETE FROM t [WHERE ...] | CREATE DATABASE name | DROP DATABASE name",
+        syntax: "CREATE TABLE t (..., PRIMARY KEY (...)) | CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION 'file.parquet' | ALTER TABLE t ADD COLUMN name type | INSERT INTO t (columns) VALUES (...) | INSERT INTO t SELECT ... | UPDATE t SET col=value [WHERE ...] | DELETE FROM t [WHERE ...] | CREATE DATABASE name | DROP DATABASE name",
         result: "Preview, then APPLIED, REJECTED or PENDING with a request ID. A pending attempt may already be committed. Check get_operation on the original writer. New nullable columns start as SQL NULL. No foreign keys or arbitrary secondary indexes.",
         permissions: "catalog.read and data.read plus the operation grant. Relational rows use the primary key. Use PostgreSQL for explicit transaction boundaries. Active-active uses row clocks for eligible data and restricts schema changes.",
         related: &["time", "influx", "views"],
@@ -103,6 +103,7 @@ const TOPICS: &[Topic] = &[
         examples: &[
             "CREATE DATABASE plant",
             "CREATE TABLE machines (id TEXT PRIMARY KEY, properties JSONB)",
+            "CREATE EXTERNAL TABLE weather STORED AS PARQUET LOCATION 'weather.parquet'",
             "INSERT INTO machines (id, properties) VALUES ($1, $2)",
             "UPDATE machines SET properties=$1 WHERE id=$2",
             "ALTER TABLE machines ADD COLUMN region TEXT",

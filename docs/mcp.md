@@ -143,7 +143,7 @@ The issuer must serve its OpenID configuration and a same-origin HTTPS JWKS endp
 | `catalog.read` | Names, signatures, dependencies and definitions in the granted databases. |
 | `data.read` | Queries, plans, tag values, storage and own jobs. Requires `catalog.read`. |
 | `data.write` | Inserts, ordinary table updates and deletes. |
-| `catalog.write` | Supported table creation and alterations, SQL views, measurements and Influx names. |
+| `catalog.write` | Supported table creation and alterations, registration of external files, SQL views, measurements and Influx names. |
 | `catalog.drop` | Explicit object removal subject to dependency checks. |
 | `database.create`, `database.drop` | Native lifecycle actions restricted to exact `database_targets` in the same grant. |
 
@@ -171,6 +171,8 @@ All change scopes also require `catalog.read`, `data.read` and `mcp.auto_approve
 | `get_operation` | Look up a receipt by `database` and `requestId`, or retrieve chunks of a large preview. |
 
 ## Query a measurement
+
+Use `kind: "EXTERNAL"` with `list_objects` and `describe_object` for [external Parquet tables](external-parquet.md). Read them with `run_query`. The catalog shows the registered rows and bytes even when a file is offline. `get_storage_summary` reports the whole file. Grant `catalog.write` only to administrators who can publish files below `storage.external_dir` to readers of that database.
 
 Start with `list_objects` and `describe_object`. A measurement can be a time-series table, a projection over a relational source or a lookup join. In a shared Influx table, include a measurement predicate. In the example below, `"Meter_Input.Watt"` is one table name including a dot. The tag `"Type"` is case-sensitive.
 

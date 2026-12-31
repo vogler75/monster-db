@@ -96,6 +96,7 @@ async fn limited(dir: &Path, limits: [u64; 3]) -> (Vec<Replica>, Vec<JoinHandle<
             peers: peers.clone(),
             data_dir: dir.join(id.to_string()),
             export_dir: None,
+            external_dir: None,
             database: "lab".into(),
             profile: "local-test".into(),
             anonymous_read_access: None,

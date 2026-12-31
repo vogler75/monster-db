@@ -91,6 +91,7 @@ fn ids(db: &Database) -> BTreeMap<String, i32> {
     db.tables
         .values()
         .map(|t| (&t.schema.id, &t.schema.name))
+        .chain(db.external.values().map(|t| (&t.schema.id, &t.schema.name)))
         .chain(db.joined().map(|v| (&v.id, &v.name)))
         .chain(db.sql_views.values().map(|v| (&v.id, &v.name)))
         .map(|(id, name)| {
@@ -225,11 +226,13 @@ impl Catalog<'_> {
         use Value::Null;
         let mut rows = vec![];
         let db = self.db;
-        let schemas = || {
+        let tables = || {
             db.tables
                 .values()
-                .map(|t| (&*t.schema, self.ids[&t.schema.name]))
+                .map(|t| (&t.schema, t.rows))
+                .chain(db.external.values().map(|t| (&t.schema, t.rows)))
         };
+        let schemas = || tables().map(|(s, _)| (&**s, self.ids[&s.name]));
         let views = || self.views.iter().map(|s| (&**s, self.ids[&s.name]));
         let definition = match name {
             "pg_namespace" => {
@@ -285,7 +288,7 @@ impl Catalog<'_> {
                 "oid:i typname typnamespace:i typowner:i typlen:i typtype typcategory typrelid:i typelem:i typarray:i typbasetype:i typreceive:i typnotnull:b typisdefined:b typalign typstorage typndims:i typtypmod:i typdefault typdefaultbin typbyval:b typinput:i typoutput:i typdelim typcollation:i typmodin:i typmodout:i"
             }
             "pg_class" => {
-                let tables = db.tables.values().map(|t| (&t.schema, t.rows as i64, "r"));
+                let tables = tables().map(|(s, rows)| (s, rows as i64, "r"));
                 // PostgreSQL reports -1 while the number of rows is unknown.
                 let views = self.views.iter().map(|s| (s, -1, "v"));
                 for (s, count, kind) in tables.chain(views) {
@@ -516,13 +519,13 @@ impl Catalog<'_> {
             "pg_foreign_table" => "ftrelid:i ftserver:i ftoptions",
             "pg_partitioned_table" => "partrelid:i partstrat partnatts:i partattrs partdefid:i",
             "pg_stat_user_tables" | "pg_stat_all_tables" => {
-                for t in db.tables.values() {
-                    let id = self.ids[&t.schema.name];
+                for (s, count) in tables() {
+                    let id = self.ids[&s.name];
                     rows.push(row![
                         id,
                         "public",
-                        t.schema.name.clone(),
-                        t.rows as i64,
+                        s.name.clone(),
+                        count as i64,
                         0,
                         Null,
                         Null,
@@ -767,14 +770,23 @@ impl Rewrite<'_> {
     /// Published Parquet bytes of each table.
     fn table_sizes(&self) -> impl Iterator<Item = (&str, u64)> {
         let archive = crate::archive::mounted(self.db);
-        self.db.tables.values().map(move |t| {
-            let name = t.schema.name.as_str();
-            let bytes = match archive {
-                Some(a) if a.catalog.schema.name == name => a.bytes,
-                _ => t.bytes(),
-            };
-            (name, bytes)
-        })
+        self.db
+            .tables
+            .values()
+            .map(move |t| {
+                let name = t.schema.name.as_str();
+                let bytes = match archive {
+                    Some(a) if a.catalog.schema.name == name => a.bytes,
+                    _ => t.bytes(),
+                };
+                (name, bytes)
+            })
+            .chain(
+                self.db
+                    .external
+                    .values()
+                    .map(|t| (t.schema.name.as_str(), t.identity.bytes)),
+            )
     }
     /// Sizes by object ID. Indexes are part of the table files and views store
     /// nothing, so both have no size of their own.
@@ -1223,7 +1235,11 @@ impl VisitorMut for Rewrite<'_> {
         let Some(name) = n.0.last().and_then(|p| p.as_ident()).map(syntax::ident) else {
             return ControlFlow::Continue(());
         };
-        if n.0.len() == 1 && name.starts_with("pg_") && !self.db.tables.contains_key(&name) {
+        if n.0.len() == 1
+            && name.starts_with("pg_")
+            && !self.db.tables.contains_key(&name)
+            && !self.db.external.contains_key(&name)
+        {
             n.0.insert(0, ast::ObjectNamePart::Identifier(Ident::new("pg_catalog")));
         }
         if n.0.len() == 2
@@ -1353,6 +1369,18 @@ fn segments(db: &Database) -> Result<Arc<MemTable>> {
                 file.bounds.map_or(Value::Null, |(_, end)| Value::Time(end)),
             ]);
         }
+    }
+    for t in db.external.values() {
+        rows.push(row![
+            db.name.as_str(),
+            t.schema.name.as_str(),
+            t.location.as_str(),
+            "external",
+            t.rows as i64,
+            t.identity.bytes as i64,
+            Value::Null,
+            Value::Null
+        ]);
     }
     mem(
         "database_name table_name file_name source row_count:l size_bytes:l min_time:t max_time:t",

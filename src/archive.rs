@@ -67,9 +67,11 @@ pub fn install(root: &Path) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("duplicate archive"))
 }
 pub fn mounted(db: &Database) -> Option<&'static Arc<Archive>> {
-    MOUNT
-        .get()
-        .filter(|a| a.database == db.name && !db.tables.contains_key(&a.catalog.schema.name))
+    MOUNT.get().filter(|a| {
+        a.database == db.name
+            && !db.tables.contains_key(&a.catalog.schema.name)
+            && !db.external.contains_key(&a.catalog.schema.name)
+    })
 }
 impl Archive {
     pub(crate) fn segments(&self) -> impl Iterator<Item = crate::table::SegmentInfo> {

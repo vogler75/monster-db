@@ -378,7 +378,10 @@ function impact(statement) {
   const sql = uncommented(statement)
   const verb = sql.match(/^\w+/)?.[0].toUpperCase()
   if (verb === "DROP")
-    return { danger: true, text: "This deletes the object and its data. This cannot be undone." }
+    return {
+      danger: true,
+      text: "This removes the object and any data it owns. External Parquet files are kept.",
+    }
   if (["UPDATE", "DELETE"].includes(verb) && !/\bwhere\b/i.test(sql))
     return { danger: true, text: "There is no WHERE clause. This affects every row in the table." }
   if (verb === "DELETE")

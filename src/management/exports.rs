@@ -221,16 +221,24 @@ pub(super) async fn start(app: &App, id: &Identity, input: &J) -> Result<J> {
     // Report a usable location even if the server was started with a relative path.
     let dir = std::path::absolute(app.node.config.exports()).map_err(Error::internal)?;
     let state = app.node.read().await?;
-    let (db, table) = catalog::find_table(&state, id, str_field(input, "tableId")?)?;
-    let schema = &table.schema;
+    let raw = str_field(input, "tableId")?;
+    let (db, schema, source): (_, _, Arc<dyn TableProvider>) =
+        match catalog::find_external(&state, id, raw) {
+            Some((db, t)) => (db, &t.schema, t.source(&db.files)),
+            None => {
+                let (db, table) = catalog::find_table(&state, id, raw)?;
+                let source: Arc<dyn TableProvider> =
+                    match crate::archive::mounted(db).filter(|a| a.catalog.schema.id == raw) {
+                        Some(a) => a.clone(),
+                        None => Arc::new(Source::new(table)),
+                    };
+                (db, &table.schema, source)
+            }
+        };
     let time = time_column(schema, input)?;
-    let archived = crate::archive::mounted(db).filter(|a| a.catalog.schema.id == schema.id);
     let name = |i: usize| schema.columns[i].name.clone();
     let plan = Plan {
-        source: match archived {
-            Some(a) => a.clone(),
-            None => Arc::new(Source::new(table)),
-        },
+        source,
         time: name(time),
         then: if schema.series {
             schema.indices(Role::Tag).map(name).collect()

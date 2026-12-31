@@ -101,6 +101,11 @@ pub struct Storage {
     /// Directory for Parquet exports, absolute or relative to this YAML file. Defaults to exports inside data_dir.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     export_dir: Option<PathBuf>,
+    /// Read-only root for CREATE EXTERNAL TABLE, relative to this YAML file or absolute.
+    /// Must be separate from data_dir and export_dir. Omit to disable external file access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    external_dir: Option<PathBuf>,
     /// Applied entries between automatic checkpoints.
     #[serde(default = "checkpoint_interval")]
     #[schemars(range(min = 1))]
@@ -253,6 +258,7 @@ impl NodeFile {
             storage: Storage {
                 data_dir: "data".into(),
                 export_dir: None,
+                external_dir: None,
                 checkpoint_interval: checkpoint_interval(),
                 retained_logs: retention(),
                 checkpoint_seconds: checkpoint_seconds(),
@@ -315,6 +321,13 @@ impl NodeFile {
                 .is_none_or(|dir| !dir.as_os_str().is_empty()),
             "storage.export_dir cannot be empty"
         );
+        anyhow::ensure!(
+            file.storage
+                .external_dir
+                .as_ref()
+                .is_none_or(|dir| !dir.as_os_str().is_empty()),
+            "storage.external_dir cannot be empty"
+        );
         Ok(file)
     }
 }
@@ -352,6 +365,7 @@ impl From<NodeFile> for Config {
         let Storage {
             data_dir,
             export_dir,
+            external_dir,
             checkpoint_interval,
             retained_logs,
             checkpoint_seconds,
@@ -403,6 +417,7 @@ impl From<NodeFile> for Config {
             advertise_address,
             data_dir,
             export_dir,
+            external_dir,
             checkpoint_interval,
             retained_logs,
             checkpoint_seconds,

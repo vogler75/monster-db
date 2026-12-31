@@ -62,6 +62,10 @@ pub enum Sql {
     /// Table and name of a new optional tag.
     AddTag(String, String),
     CreateSqlView(NewView),
+    CreateExternal {
+        name: String,
+        location: String,
+    },
     DropSqlView {
         name: String,
         if_exists: bool,
@@ -245,6 +249,31 @@ fn parse_tokens(tokens: &[Token], spans: &[Span]) -> Result<Sql> {
     }
     let mut t = Cursor(tokens);
     if t.accept("CREATE") {
+        if t.accept("EXTERNAL") {
+            t.require("TABLE")?;
+            let name = t.name()?;
+            if name.table.as_deref().is_some_and(|s| s != "public") {
+                return Err(Error::unsupported("expected a table in the public schema"));
+            }
+            if matches!(t.0.first(), Some(Token::LParen)) {
+                return Err(Error::unsupported(
+                    "external table columns come from the Parquet file",
+                ));
+            }
+            t.require("STORED")?;
+            t.require("AS")?;
+            t.require("PARQUET")?;
+            t.require("LOCATION")?;
+            let [Token::SingleQuotedString(location)] = t.0 else {
+                return Err(Error::syntax(
+                    "expected one quoted relative Parquet path after LOCATION",
+                ));
+            };
+            return Ok(Sql::CreateExternal {
+                name: name.column,
+                location: location.clone(),
+            });
+        }
         if t.influx_database() {
             let name = t.id()?;
             let target = if t.accept("AS") {

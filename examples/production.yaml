@@ -18,6 +18,8 @@ storage:
   data_dir: data
   # Parquet exports go to data/exports unless set.
   # export_dir: exports
+  # Mount the same read-only files on every node, separate from data and exports.
+  # external_dir: /mnt/monsterdb/external
 security:
   accounts:
     - id: operator

@@ -449,6 +449,8 @@ To cancel admission of an unpromoted learner, pass its node ID to `remove` with 
 
 ## Backup and restore
 
+Back up [external Parquet files](external-parquet.md#back-up-replace-or-remove) separately. A database backup contains their definitions and file identities. The verification report lists their relative paths under `externalFiles`.
+
 Back up a healthy, current voter in a majority cluster or the active node in an active/passive pair. For [active/active](active-active.md#backup-and-recovery), wait for both writers to be connected, both queues to drain and the common state to be verified before exporting.
 
 The exporter pins one checkpoint and streams a checksummed manifest and every referenced Parquet file. It includes catalog state, row versions, tombstones, projections, views and cluster settings. It excludes client credentials, votes, source membership, retry receipts and node-specific overrides. Protect the backup as sensitive data. It is an unencrypted snapshot. Store protected copies outside the cluster and record the verified index, origin and creation time.

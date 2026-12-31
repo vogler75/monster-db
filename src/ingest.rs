@@ -268,6 +268,12 @@ pub fn prepare(state: &State, db: &str, body: &str, unit: &str, now: i64) -> Res
             .map_err(|_| Error::invalid(format!("invalid Line Protocol at point {}", n + 1)))?;
         let measurement = line.series.measurement.as_str();
         let name = shared.map_or(measurement, |t| &t.schema.name);
+        if database.external.contains_key(name) {
+            return Err(Error::new(
+                "25006",
+                format!("external table {name} is read-only"),
+            ));
+        }
         let original = shared.or_else(|| database.tables.get(name));
         if state.dual.is_some() {
             let t = original.ok_or_else(|| {

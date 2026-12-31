@@ -798,6 +798,7 @@ tbody tr:hover {
   color: var(--muted);
 }
 .kind-filter {
+  flex-wrap: wrap;
   margin: 0 12px 10px;
 }
 .kind-filter .segment {

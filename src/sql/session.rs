@@ -30,6 +30,15 @@ pub trait Backend: Send + Sync {
     }
     async fn read(&self) -> Result<Arc<State>>;
     async fn commit(&self, command: Command) -> Result<Applied>;
+    /// Resolve file metadata before a proposal, never while applying one.
+    async fn external(
+        &self,
+        db: &crate::engine::Database,
+        name: &str,
+        location: &str,
+    ) -> Result<(Arc<crate::external::Definition>, bool)> {
+        Ok((db.files.define(name, location).await?, false))
+    }
     /// Take consecutive new numbers of an identity column and return the first.
     async fn numbers(&self, _db: &str, _table: &str, _column: usize, _count: i64) -> Result<i64> {
         Err(Error::unsupported(
@@ -802,7 +811,7 @@ impl Session {
         let mut attempt = 0;
         let mut changed = false;
         let out = loop {
-            let (mut out, cmd) = self.catalog_change(&state, sql).await?;
+            let (mut out, cmd) = self.catalog_change(backend, &state, sql).await?;
             let Some(cmd) = cmd else { break out };
             if written {
                 return Err(Error::new(
@@ -859,8 +868,39 @@ impl Session {
         }
         Ok(out)
     }
-    async fn catalog_change(&self, state: &State, sql: &Sql) -> Result<(Output, Option<Command>)> {
-        if let Sql::CreateInflux(name, target) = sql {
+    async fn catalog_change(
+        &mut self,
+        backend: &dyn Backend,
+        state: &State,
+        sql: &Sql,
+    ) -> Result<(Output, Option<Command>)> {
+        if let Sql::CreateExternal { name, location } = sql {
+            let db = state.database(&self.db)?;
+            db.check_external_name(name)?;
+            if crate::archive::mounted(db).is_some_and(|a| a.catalog.schema.name == *name) {
+                return Err(Error::new(
+                    "42P07",
+                    "a mounted archive already uses this name",
+                ));
+            }
+            if let Some(j) = &state.dual
+                && j.policy.writer != j.policy.owner
+            {
+                return Err(Error::new(
+                    "25006",
+                    format!(
+                        "operation requires active-active catalog owner {}",
+                        j.policy.owner
+                    ),
+                ));
+            }
+            let (definition, warn) = backend.external(db, name, location).await?;
+            if warn {
+                self.notices.push("External file could not be verified on every peer. Check the external table state on each node.");
+            }
+            let cmd = Command::ddl(db, state.index, Change::CreateExternal(definition));
+            Ok((Output::command("CREATE TABLE"), Some(cmd)))
+        } else if let Sql::CreateInflux(name, target) = sql {
             let cmd = ddl::create_influx(state, &self.db, name, target).await?;
             Ok((Output::command("CREATE INFLUX DATABASE"), Some(cmd)))
         } else if let Sql::CreateSqlView(input) = sql {

@@ -38,7 +38,10 @@ const editable = () => {
   const p = state.status.activeActive
   return can("CATALOG_WRITE") && (!p || (p.nodeId === p.catalogOwnerId && p.connected))
 }
-const droppable = () => can("CATALOG_DROP") && !state.status.activeActive
+const droppable = (external = false) => {
+  const p = state.status.activeActive
+  return can("CATALOG_DROP") && (!p || (external && p.nodeId === p.catalogOwnerId && p.connected))
+}
 const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
 
@@ -408,7 +411,9 @@ function drop(item, reload) {
       note(
         view
           ? "The SQL table and its data will remain available."
-          : "All rows in this table will be deleted. This cannot be undone."
+          : item.kind === "EXTERNAL"
+            ? "Only the external table definition will be removed. The Parquet file will be kept."
+            : "All rows in this table will be deleted. This cannot be undone."
       ),
       note("Revision " + item.revision),
       field("Type " + name + " to confirm", confirmName),
@@ -480,10 +485,37 @@ function inspectInflux(target, db, n, tables, open) {
   )
 }
 
+// Probe only the selected file. A slow mount must not hold up the catalog.
+function externalFile(t) {
+  const status = div("actions")
+  async function check() {
+    status.replaceChildren(note("Checking file on this node…"))
+    try {
+      const { externalFile: file } = await api("ExternalFileStatus", { id: t.id })
+      const labels = {
+        AVAILABLE: "Available",
+        MISSING: "Missing or inaccessible",
+        MISMATCH: "Different file",
+        NOT_CONFIGURED: "External directory not configured",
+      }
+      status.replaceChildren(
+        note("Node " + file.nodeId),
+        pill(labels[file.state], file.state === "AVAILABLE" ? "green" : "amber")
+      )
+    } catch (e) {
+      status.replaceChildren(note(e.message))
+    }
+    status.append(button("Check again", check, "undo", "small"))
+  }
+  check()
+  return section("Read-only Parquet file", mono(t.externalLocation), status)
+}
+
 async function inspect(target, db, summary, { views, tables, influx }, reload, open) {
   const { table: t } = await api("InspectTable", { id: summary.id })
   if (!t) throw Error("This table changed. Refresh the catalog and try again.")
   Object.assign(t, { id: summary.id, kind: summary.kind })
+  const external = t.kind === "EXTERNAL"
   const name = (id) => t.columns.find((c) => c.id === id)?.name ?? "Unknown"
   const rows = t.columns.map((c) => {
     const g = c.generatedJson
@@ -558,10 +590,10 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
     can("DATA_EXPORT") &&
       t.columns.some((c) => c.dataType === "TIMESTAMP_NS") &&
       button("Export", () => exportRange(t), "download"),
-    droppable() && tool("Drop table", () => drop(t, reload), "trash", "destructive")
+    droppable(external) && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
-  const files = parquetFiles(t.id)
-  if (can("DATA_READ")) actions.append(graphLink(t.name))
+  const files = external ? null : parquetFiles(t.id)
+  if (!external && can("DATA_READ")) actions.append(graphLink(t.name))
   const sections = [
     div(
       "detail-head",
@@ -589,29 +621,32 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ? "Both nodes accept SQL writes. The newest whole row or delete wins per primary key."
           : "Both nodes accept timestamped observations. The newest value wins per field."
       ),
+    external && externalFile(t),
     t.kind === "TIME_SERIES" && rowsOverTime(t, files.show),
     section(
       "Columns",
       table(["Name", "Type", "Role", "Nullable", "Generated from"], rows),
-      !state.status.activeActive &&
+      !external &&
+        !state.status.activeActive &&
         editable() &&
         button("Add column", () => defineTable(db, t, reload), "add", "small")
     ),
-    section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
-    section(
-      "Measurements",
-      mapped.length
-        ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows)
-        : empty("No measurements published."),
-      !state.status.activeActive &&
-        editable() &&
-        button(
-          t.kind === "TIME_SERIES" ? "Join with lookup table" : "Publish measurement",
-          () => publish(t, tables, reload),
-          "link",
-          "small"
-        )
-    ),
+    !external && section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
+    !external &&
+      section(
+        "Measurements",
+        mapped.length
+          ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows)
+          : empty("No measurements published."),
+        !state.status.activeActive &&
+          editable() &&
+          button(
+            t.kind === "TIME_SERIES" ? "Join with lookup table" : "Publish measurement",
+            () => publish(t, tables, reload),
+            "link",
+            "small"
+          )
+      ),
     names.length > 0 &&
       section(
         "Influx databases",
@@ -624,7 +659,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ])
         )
       ),
-    files.panel,
+    files?.panel,
   ]
   target.replaceChildren(...sections.filter(Boolean))
 }
@@ -672,6 +707,7 @@ export async function catalog(root, reload) {
     ["ALL", "All"],
     ["TIME_SERIES", "Time series"],
     ["RELATIONAL", "Relational"],
+    ...(tables.some((t) => t.kind === "EXTERNAL") ? [["EXTERNAL", "External"]] : []),
   ].map(([kind, name]) => {
     const choose = () => {
       shownKind = kind
@@ -679,6 +715,7 @@ export async function catalog(root, reload) {
     }
     return [kind, button(name, choose, null, "segment")]
   })
+  if (!kinds.some(([kind]) => kind === shownKind)) shownKind = "ALL"
   const kindFilter = div("segments kind-filter", ...kinds.map(([, tab]) => tab))
   kindFilter.setAttribute("role", "group")
   kindFilter.setAttribute("aria-label", "Table kind")

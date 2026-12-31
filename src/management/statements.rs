@@ -66,6 +66,14 @@ impl Backend for Tagged<'_> {
     async fn read(&self) -> Result<Arc<State>> {
         Ok(self.state.clone())
     }
+    async fn external(
+        &self,
+        db: &crate::engine::Database,
+        name: &str,
+        location: &str,
+    ) -> Result<(Arc<crate::external::Definition>, bool)> {
+        self.node.external(db, name, location).await
+    }
     async fn commit(&self, mut command: Command) -> Result<Applied> {
         command.token = Some(self.token.clone());
         self.submitted.store(true, Ordering::Release);

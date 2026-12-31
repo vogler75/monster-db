@@ -302,6 +302,8 @@ impl Journal {
                     if cmd.changes.len() == 1 => {}
                 Change::CreateInflux(_)
                 | Change::DropInflux { .. }
+                | Change::CreateExternal(_)
+                | Change::DropExternal { .. }
                 | Change::CreateSqlView { .. }
                 | Change::DropSqlView { .. }
                     if cmd.changes.len() == 1 => {}
@@ -337,6 +339,9 @@ impl State {
         );
         hash.update(rmp_serde::to_vec(&j.sql.order(&j.heads)).map_err(Error::internal)?);
         for db in self.databases.values() {
+            if !db.external.is_empty() {
+                hash.update(rmp_serde::to_vec(&db.external).map_err(Error::internal)?);
+            }
             if !db.graphs.is_empty() {
                 hash.update(rmp_serde::to_vec(&db.graphs).map_err(Error::internal)?);
             }

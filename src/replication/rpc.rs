@@ -78,7 +78,10 @@ async fn admit(node: Replica, source: Option<u64>, req: Request, next: Next) -> 
                 != Some(node.net.contract.as_str())
             || !matches!(
                 req.uri().path(),
-                "/internal/sync" | "/internal/observe" | "/internal/status"
+                "/internal/sync"
+                    | "/internal/observe"
+                    | "/internal/status"
+                    | "/internal/external-probe"
             )
         {
             return StatusCode::CONFLICT.into_response();
@@ -97,6 +100,7 @@ async fn admit(node: Replica, source: Option<u64>, req: Request, next: Next) -> 
         if matches!(
             path,
             "/internal/submit"
+                | "/internal/external-definition"
                 | "/internal/barrier"
                 | "/internal/membership"
                 | "/internal/handover"
@@ -121,6 +125,7 @@ async fn admit(node: Replica, source: Option<u64>, req: Request, next: Next) -> 
     if matches!(
         req.uri().path(),
         "/internal/submit"
+            | "/internal/external-definition"
             | "/internal/barrier"
             | "/internal/control"
             | "/internal/membership"
@@ -177,6 +182,15 @@ pub async fn dispatch(n: &Replica, method: &str, body: &[u8]) -> io::Result<Vec<
         "handover" => {
             let (id, request) = decode(body)?;
             encode(&super::handover::transfer(n, &id, &request).await)
+        }
+        "external-definition" => {
+            let (name, location): (String, String) = decode(body)?;
+            encode(&n.inspect_external(&name, &location).await)
+        }
+        "external-probe" => {
+            let (location, identity) = decode(body)?;
+            let available = n.store.disk.external.status(location, identity).await == "AVAILABLE";
+            encode(&available)
         }
         "barrier" => encode(&n.barrier().await),
         "submit" => encode(&n.submit(decode(body)?).await),

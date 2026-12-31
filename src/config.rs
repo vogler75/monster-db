@@ -258,6 +258,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Destination of time-range exports. See [`Config::exports`] for the default.
     pub export_dir: Option<PathBuf>,
+    /// Node-local read-only root for external Parquet tables.
+    pub external_dir: Option<PathBuf>,
     pub database: String,
     pub profile: String,
     pub pair_timeout: Option<u64>,
@@ -361,8 +363,13 @@ impl Config {
         if cfg.data_dir.is_relative() {
             cfg.data_dir = path.parent().unwrap_or(Path::new(".")).join(&cfg.data_dir)
         }
-        if let Some(dir) = cfg.export_dir.as_mut().filter(|p| p.is_relative()) {
-            *dir = path.parent().unwrap_or(Path::new(".")).join(&*dir)
+        for dir in [&mut cfg.export_dir, &mut cfg.external_dir]
+            .into_iter()
+            .flatten()
+        {
+            if dir.is_relative() {
+                *dir = path.parent().unwrap_or(Path::new(".")).join(&*dir)
+            }
         }
         if let Some(t) = &mut cfg.tls {
             for p in [
@@ -441,6 +448,10 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.graphql.validate()?;
+        if let Some(dir) = &self.external_dir {
+            // Do not probe a network mount at startup. Resolve links on the file worker.
+            crate::external::check_roots(dir, &self.data_dir, &self.exports())?;
+        }
         if let Some(mcp) = &self.mcp {
             mcp.validate(self)?;
         }
@@ -743,6 +754,12 @@ mod tests {
         std::fs::write(&path, valid).unwrap();
         let config = Config::load(&path).unwrap();
         assert_eq!(config.data_dir, dir.path().join("data"));
+        assert!(config.external_dir.is_none());
+        std::fs::write(&path, format!("{valid}  external_dir: offline/files\n")).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().external_dir,
+            Some(dir.path().join("offline/files"))
+        );
         assert_eq!(config.exports(), dir.path().join("data").join("exports"));
         assert_eq!(config.checkpoint_interval, checkpoint_interval());
         assert!(config.graphql.allowed_origins.is_empty());
@@ -761,6 +778,10 @@ mod tests {
             format!("{valid}  typo: true\n"),
             format!("{valid}  data_dir: duplicate\n"),
             format!("{valid}  export_dir: ''\n"),
+            format!("{valid}  external_dir: ''\n"),
+            format!("{valid}  external_dir: data/inputs\n"),
+            format!("{valid}  external_dir: .\n"),
+            format!("{valid}  export_dir: out\n  external_dir: files/../out\n"),
             format!("{valid}  checkpoint_seconds: 0\n"),
             format!("{valid}---\n{valid}"),
             format!("{valid}data_dir: flat\n"),

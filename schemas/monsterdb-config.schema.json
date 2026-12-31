@@ -850,6 +850,14 @@
             "null"
           ]
         },
+        "external_dir": {
+          "description": "Read-only root for CREATE EXTERNAL TABLE, relative to this YAML file or absolute. Must be separate from data_dir and export_dir. Omit to disable external file access.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
         "index_memory_bytes": {
           "description": "Memory in bytes for the key index of time series on this node, 1 GiB by default. Before the index reaches it, the oldest rows move to files that are searched without the index. Allow about 250 bytes for each recent point. Members of a cluster can use different values.",
           "default": 1073741824,

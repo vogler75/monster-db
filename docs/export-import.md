@@ -1,5 +1,7 @@
 # Export and import tables
 
+You can also [read existing Parquet files in place](external-parquet.md). An external table can be exported but cannot receive imports. Its exported rows have no primary key. To load them into a writable table, create that table with a key first.
+
 `monsterdb export` writes tables to Parquet files. `monsterdb import` loads Parquet files into tables. Both connect to a **running** server, which keeps serving reads and writes. They work with ordinary tables and time series.
 
 ```powershell

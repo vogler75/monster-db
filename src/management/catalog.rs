@@ -32,6 +32,39 @@ pub(crate) fn col(s: &Schema, i: usize) -> J {
         }))
     })
 }
+pub(crate) fn external(db: &Database, t: &crate::external::Definition) -> J {
+    let s = &t.schema;
+    json!({
+        "id":s.id,"databaseId":db.id(),"name":s.name,"kind":"EXTERNAL",
+        "revision":s.revision.to_string(),"primaryKey":[],"indexes":[],
+        "columns":(0..s.columns.len()).map(|i|col(s,i)).collect::<Vec<_>>(),
+        "estimatedRows":t.rows.to_string(),"parquetBytes":t.identity.bytes.to_string(),
+        "partitionCount":"1","readOnly":true,"externalLocation":t.location
+    })
+}
+
+pub(super) fn find_external<'a>(
+    s: &'a State,
+    id: &Identity,
+    raw: &str,
+) -> Option<(
+    &'a Database,
+    &'a std::sync::Arc<crate::external::Definition>,
+)> {
+    if !raw.starts_with("ext-") || !id.can_read() {
+        return None;
+    }
+    s.databases
+        .values()
+        .filter(|d| id.visible(&d.name))
+        .find_map(|d| {
+            d.external
+                .values()
+                .find(|t| t.schema.id == raw)
+                .map(|t| (d, t))
+        })
+}
+
 pub(crate) fn table(db: &Database, t: &Table, dual: bool) -> J {
     let s = &t.schema;
     let archived = crate::archive::mounted(db).filter(|a| a.catalog.schema.id == s.id);
@@ -139,8 +172,13 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
         "segmentPeriods" => super::files::periods(s, id, args),
         "segments" => super::files::list(s, id, args),
         "segmentGroups" => super::files::groups(s, id, args),
-        "table" => Ok(find_table(s, id, str_field(args, "id")?)
-            .map_or(J::Null, |(d, t)| table(d, t, s.dual.is_some()))),
+        "table" => {
+            let raw = str_field(args, "id")?;
+            if let Some((db, t)) = find_external(s, id, raw) {
+                return Ok(external(db, t));
+            }
+            Ok(find_table(s, id, raw).map_or(J::Null, |(d, t)| table(d, t, s.dual.is_some())))
+        }
         "tables" | "measurements" => {
             let d = database(s, id, str_field(args, "databaseId")?)?;
             let scope = format!("{op}/{}/{}", d.id(), d.revision);
@@ -150,6 +188,7 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                     .filter(|t| !crate::graph::internal(&t.schema))
                     .count()
                     + usize::from(crate::archive::mounted(d).is_some())
+                    + d.external.len()
             } else {
                 d.views.len()
             };
@@ -159,9 +198,10 @@ pub(super) fn query(s: &State, id: &Identity, op: &str, args: &J) -> Result<J> {
                     .values()
                     .filter(|t| !crate::graph::internal(&t.schema))
                     .chain(crate::archive::mounted(d).map(|a| &a.catalog))
+                    .map(|t| table(d, t, s.dual.is_some()))
+                    .chain(d.external.values().map(|t| external(d, t)))
                     .skip(r.start)
                     .take(r.len())
-                    .map(|t| table(d, t, s.dual.is_some()))
                     .collect::<Vec<_>>()
             } else {
                 d.views
@@ -219,7 +259,16 @@ fn column(spec: &J, names: &[&str]) -> Result<Column> {
     Ok(c)
 }
 fn make_schema(input: &J) -> Result<Schema> {
-    let series = str_field(input, "kind")? == "TIME_SERIES";
+    let series = match str_field(input, "kind")? {
+        "TIME_SERIES" => true,
+        "RELATIONAL" => false,
+        "EXTERNAL" => {
+            return Err(Error::unsupported(
+                "use CREATE EXTERNAL TABLE in SQL to register a Parquet file",
+            ));
+        }
+        _ => return Err(Error::invalid("unknown table kind")),
+    };
     let specs = items(input, "columns")?;
     let names = specs
         .iter()
@@ -281,7 +330,14 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
             ddl::create(s, &db.name, make_schema(input)?)
         }
         "addColumn" | "createMeasurement" => {
-            let (db, t) = find_table(s, id, str_field(input, "tableId")?)?;
+            let raw = str_field(input, "tableId")?;
+            if let Some((_, t)) = find_external(s, id, raw) {
+                return Err(Error::new(
+                    "25006",
+                    format!("external table {} is read-only", t.schema.name),
+                ));
+            }
+            let (db, t) = find_table(s, id, raw)?;
             let sc = &t.schema;
             if sc.revision != uint(input, "expectedTableRevision")? {
                 return Err(Error::conflict());
@@ -360,9 +416,16 @@ pub(super) fn command(s: &State, id: &Identity, op: &str, input: &J) -> Result<C
             ddl::drop_database(s, &db.name)
         }
         "dropTable" => {
-            let (db, t) = find_table(s, id, str_field(input, "id")?)?;
-            confirm(input, &t.schema.name, t.schema.revision)?;
-            ddl::drop_table(s, &db.name, &t.schema.name)
+            let raw = str_field(input, "id")?;
+            let (db, schema) = match find_external(s, id, raw) {
+                Some((db, t)) => (db, &t.schema),
+                None => {
+                    let (db, t) = find_table(s, id, raw)?;
+                    (db, &t.schema)
+                }
+            };
+            confirm(input, &schema.name, schema.revision)?;
+            ddl::drop_table(s, &db.name, &schema.name)
         }
         "dropMeasurement" => {
             let raw = str_field(input, "id")?;

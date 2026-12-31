@@ -87,6 +87,11 @@ impl Definition {
             ));
         }
         let t = self.table;
+        if t.id.starts_with("ext-") && t.primary.is_empty() {
+            return Err(Error::unsupported(
+                "external tables have no primary key, create the destination table with a key before importing",
+            ));
+        }
         if t.columns
             .iter()
             .any(|c| matches!(c.kind, Kind::Decimal(p, s) if p == 0 || p > 38 || s > p))
@@ -161,6 +166,7 @@ async fn list(
         .values()
         .chain(crate::archive::mounted(db).map(|a| &a.catalog))
         .map(|t| t.schema.name.as_str())
+        .chain(db.external.keys().map(String::as_str))
         .collect::<BTreeSet<_>>();
     Ok(Json(json!({ "tables": tables })))
 }
@@ -175,6 +181,10 @@ fn plan(state: &State, q: &Export) -> Result<Plan> {
     let archived = crate::archive::mounted(db).filter(|a| a.catalog.schema.name == q.table);
     let (source, schema): (Arc<dyn TableProvider>, _) = match archived {
         Some(a) => (a.clone(), &a.catalog.schema),
+        None if db.external.contains_key(&q.table) => {
+            let t = &db.external[&q.table];
+            (t.source(&db.files), &t.schema)
+        }
         None => {
             let table = db.table(&q.table)?;
             (Arc::new(Source::new(table)), &table.schema)
@@ -327,6 +337,13 @@ async fn create(
     let id = admin(&app, remote, &headers, &q.db).await?;
     app.node.allow_write().map_err(Error::public_write_gate)?;
     let state = app.node.read().await?;
+    let db = state.database(&q.db)?;
+    if db.external.contains_key(&q.table) {
+        return Err(Error::new(
+            "25006",
+            format!("external table {} is read-only", q.table),
+        ));
+    }
     let command = ddl::create(&state, &q.db, definition.schema(&q.table)?)?;
     drop(state);
     let applied = app

@@ -51,7 +51,7 @@ impl Series {
                         Value::Null => Json::Null,
                         Value::Int(i) => json!(i),
                         Value::Uint(i) => json!(i),
-                        Value::Float(x) => json!(x),
+                        Value::Float(x) if x.is_finite() => json!(x),
                         Value::Bool(b) => json!(b),
                         Value::Time(t) => {
                             if let Some(unit) = precision {

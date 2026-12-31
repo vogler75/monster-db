@@ -263,6 +263,17 @@ pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Res
     }
     let s = app.node.read().await?;
     match op {
+        "externalFile" => {
+            let raw = str_field(args, "tableId")?;
+            let (db, t) = catalog::find_external(&s, id, raw).ok_or_else(|| Error::missing(raw))?;
+            let status = db
+                .files
+                .status(t.location.clone(), t.identity.clone())
+                .await;
+            Ok(
+                json!({"nodeId":app.node.config.node_id.to_string(), "location":t.location, "state":status}),
+            )
+        }
         "databases" | "tables" | "table" | "segments" | "segmentGroups" | "segmentPeriods"
         | "measurements" | "influxDatabases" => catalog::query(&s, id, op, args),
         "settings" | "validateSettings" if id.cluster_admin() => {

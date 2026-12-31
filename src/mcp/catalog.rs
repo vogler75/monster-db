@@ -197,6 +197,7 @@ fn describe(db: &Database, kind: &str, name: &str, dual: bool) -> Result<J> {
             j
         }
         "INFLUX_DATABASE" => mapping(&db.influx[name], true),
+        "EXTERNAL" => catalog::external(db, &db.external[name]),
         _ => catalog::table(db, table(db, name)?, dual),
     };
     j["kind"] = json!(kind);
@@ -231,6 +232,9 @@ fn objects<'a>(db: &'a Database, a: &J, detail: bool) -> Result<Vec<Entry<'a>>> 
             s.name.as_str(),
             s.id.as_str(),
         ));
+    }
+    for t in db.external.values() {
+        all.push(("EXTERNAL", &t.schema.name, &t.schema.id));
     }
     for g in db.graphs.values() {
         all.push(("GRAPH", g.name(), g.id.as_str()))
@@ -271,11 +275,17 @@ fn objects<'a>(db: &'a Database, a: &J, detail: bool) -> Result<Vec<Entry<'a>>> 
 
 fn signature(db: &Database, k: &str, n: &str, id: &str) -> Result<J> {
     let mut item = json!({"kind":k,"id":id,"name":n,"quotedName":quote(n)});
-    if matches!(k, "RELATIONAL" | "TIME_SERIES") {
-        let t = table(db, n)?;
-        item["estimatedRows"] = json!(t.rows.to_string());
+    if matches!(k, "RELATIONAL" | "TIME_SERIES" | "EXTERNAL") {
+        let (schema, rows) = if let Some(t) = db.external.get(n) {
+            item["readOnly"] = json!(true);
+            (&t.schema, t.rows)
+        } else {
+            let t = table(db, n)?;
+            (&t.schema, t.rows)
+        };
+        item["estimatedRows"] = json!(rows.to_string());
         item["signature"] = json!(
-            t.schema
+            schema
                 .columns
                 .iter()
                 .map(|c| json!([c.name, c.kind.api(), c.role, c.nullable]))
@@ -301,7 +311,21 @@ fn table<'a>(db: &'a Database, name: &str) -> Result<&'a crate::table::Table> {
 }
 
 fn storage(db: &Database, a: &J) -> Result<J> {
-    let t = table(db, a["table"].as_str().unwrap())?;
+    let name = a["table"].as_str().unwrap();
+    if let Some(t) = db.external.get(name) {
+        if a["within"].is_string() || a["histogram"] == true {
+            return Err(Error::unsupported(
+                "external table storage is reported for the whole file",
+            ));
+        }
+        return Ok(
+            json!({"table":name,"tableId":t.schema.id,"tagIndex":"NOT_APPLICABLE",
+            "physical":{"segments":"1","compressedBytes":t.identity.bytes.to_string(),"storedRows":t.rows.to_string(),
+            "minTime":null,"maxTime":null,"within":null,"note":"External file metadata recorded at creation."},
+            "logical":{"estimatedTableRows":t.rows.to_string()}}),
+        );
+    }
+    let t = table(db, name)?;
     let range = a["within"]
         .as_str()
         .map(management::files::days)

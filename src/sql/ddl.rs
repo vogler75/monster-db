@@ -763,16 +763,18 @@ pub async fn create_sql_view(state: &State, db: &str, input: &syntax::NewView) -
 fn drop_sql_view(state: &State, db: &str, name: &str) -> Result<Command> {
     let d = state.database(db)?;
     let Some(v) = d.sql_views.get(name) else {
-        return Err(if d.tables.contains_key(name) {
-            Error::new("42809", format!("{name} is not a view, use DROP TABLE"))
-        } else if d.views.contains_key(name) {
-            Error::new(
-                "42809",
-                format!("{name} is a measurement, use DROP MEASUREMENT"),
-            )
-        } else {
-            Error::missing(name)
-        });
+        return Err(
+            if d.tables.contains_key(name) || d.external.contains_key(name) {
+                Error::new("42809", format!("{name} is not a view, use DROP TABLE"))
+            } else if d.views.contains_key(name) {
+                Error::new(
+                    "42809",
+                    format!("{name} is a measurement, use DROP MEASUREMENT"),
+                )
+            } else {
+                Error::missing(name)
+            },
+        );
     };
     Ok(Command::ddl(
         d,
@@ -802,6 +804,17 @@ pub fn drop_influx(state: &State, db: &str, name: &str) -> Result<Command> {
 }
 pub fn drop_table(state: &State, db: &str, name: &str) -> Result<Command> {
     let d = state.database(db)?;
+    if let Some(t) = d.external.get(name) {
+        return Ok(Command::ddl(
+            d,
+            state.index,
+            Change::DropExternal {
+                name: name.to_owned(),
+                id: t.schema.id.clone(),
+                revision: t.schema.revision,
+            },
+        ));
+    }
     let s = &d.table(name)?.schema;
     Ok(Command::ddl(
         d,
@@ -940,6 +953,9 @@ pub fn prepare(state: &State, db: &str, sql: &Sql) -> Result<(Output, Option<Com
         ),
         Sql::CreateInflux(..) => return Err(Error::internal("expected create_influx")),
         Sql::CreateSqlView(_) => return Err(Error::internal("expected create_sql_view")),
+        Sql::CreateExternal { .. } => {
+            return Err(Error::internal("expected external table planning"));
+        }
         Sql::DropSqlView { name, if_exists } => {
             let cmd = drop_sql_view(state, db, name);
             if *if_exists && missing(&cmd) {

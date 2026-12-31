@@ -89,10 +89,19 @@ impl Database {
         if let Some(v) = self.joined().find(|v| v.name == name) {
             return Ok(names(&self.measurement(v)?.schema.columns));
         }
+        if let Some(t) = self.external.get(name) {
+            return Ok(names(&t.schema.columns));
+        }
         Ok(names(&self.table(name)?.schema.columns))
     }
     /// Tables, measurements and views share one namespace.
     pub fn check_no_sql_view(&self, name: &str) -> Result<()> {
+        if self.external.contains_key(name) {
+            return Err(Error::new(
+                "42P07",
+                format!("external table {name} already exists"),
+            ));
+        }
         if self.sql_views.contains_key(name) {
             return Err(Error::new(
                 "42P07",
@@ -114,7 +123,10 @@ impl Database {
     /// replica does this again when it applies the change.
     pub fn check_sql_view(&self, v: &SqlView) -> Result<()> {
         validate_name(&v.name)?;
-        if self.tables.contains_key(&v.name) || self.views.contains_key(&v.name) {
+        if self.tables.contains_key(&v.name)
+            || self.external.contains_key(&v.name)
+            || self.views.contains_key(&v.name)
+        {
             return Err(Error::new(
                 "42P07",
                 format!(
@@ -263,6 +275,9 @@ impl<'a> Planner<'a> {
         }
         if let Some(v) = self.db.joined().find(|v| v.name == name) {
             return Ok(self.db.measurement(v)?.provider());
+        }
+        if let Some(source) = self.db.external_source(name) {
+            return Ok(source);
         }
         Ok(Arc::new(Source::new(self.db.table(name)?)))
     }

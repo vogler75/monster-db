@@ -300,6 +300,54 @@ impl Replica {
         .map_err(|_| Error::unavailable("leader could not confirm read quorum"))?;
         Ok(self.store.state.load().index)
     }
+    /// Inspect the file on the writer before acquiring any proposal locks.
+    /// A slow or offline peer only affects the optional client notice.
+    pub(super) async fn inspect_external(
+        &self,
+        name: &str,
+        location: &str,
+    ) -> Result<(Arc<crate::external::Definition>, bool)> {
+        self.allow_write()?;
+        if self.leader()? != self.config.node_id {
+            return Err(moved());
+        }
+        let definition = self.store.disk.external.define(name, location).await?;
+        // Include learners and the second writer or passive node in pair modes.
+        let request = (location, &definition.identity);
+        let probes = crate::management::metrics::members(self)
+            .into_iter()
+            .filter(|&id| id != self.config.node_id)
+            .map(|id| {
+                let request = &request;
+                async move {
+                    let Ok(peer) = self.peer(id) else {
+                        return false;
+                    };
+                    self.net
+                        .post::<_, bool>(
+                            id,
+                            &peer,
+                            "external-probe",
+                            request,
+                            Duration::from_millis(300),
+                        )
+                        .await
+                        .unwrap_or(false)
+                }
+            });
+        let warn = futures::future::join_all(probes).await.contains(&false);
+        if warn {
+            tracing::warn!(
+                table = name,
+                "external file could not be verified on all peers"
+            );
+        }
+        if self.leader()? != self.config.node_id {
+            return Err(moved());
+        }
+        Ok((definition, warn))
+    }
+
     pub async fn submit(&self, command: Command) -> Result<Applied> {
         let proposal = self.proposals.read().await;
         self.propose(proposal, command).await
@@ -505,6 +553,34 @@ impl Backend for Replica {
         })
         .await
         .map_err(|_| Error::unavailable("local replica still catching up"))
+    }
+    async fn external(
+        &self,
+        _: &crate::engine::Database,
+        name: &str,
+        location: &str,
+    ) -> Result<(Arc<crate::external::Definition>, bool)> {
+        self.allow_write()?;
+        let leader = self.leader()?;
+        if leader == self.config.node_id {
+            return self.inspect_external(name, location).await;
+        }
+        if self.config.pair() || self.config.dual() {
+            return Err(Error::new(
+                "25006",
+                "create the external table on the catalog writer",
+            ));
+        }
+        self.net
+            .post(
+                leader,
+                &self.peer(leader)?,
+                "external-definition",
+                &(name, location),
+                crate::external::TIMEOUT + Duration::from_secs(1),
+            )
+            .await
+            .map_err(|_| Error::unavailable("cannot inspect external file on leader"))?
     }
     async fn numbers(&self, db: &str, table: &str, column: usize, count: i64) -> Result<i64> {
         self.allow_write()?;

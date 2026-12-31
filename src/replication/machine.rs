@@ -127,10 +127,11 @@ impl Manifest {
         verify: &(dyn Fn(&crate::storage::Segment) -> crate::error::Result<PathBuf> + Sync),
     ) -> io::Result<Package> {
         self.check(disk)?;
-        let state = self
+        let mut state = self
             .image
             .load_with(&disk.tables(), disk.index_limit, verify)
             .map_err(err)?;
+        state.attach_external(&disk.external);
         Ok(Package {
             manifest: Arc::new(self),
             state: Arc::new(state),
@@ -193,7 +194,11 @@ impl Store {
         let (meta, mut state) = current
             .as_ref()
             .map(|p| (p.manifest.meta.clone(), p.state.clone()))
-            .unwrap_or_else(|| (Meta::default(), Arc::new(State::initial(db))));
+            .unwrap_or_else(|| {
+                let mut state = State::initial(db);
+                state.attach_external(&disk.external);
+                (Meta::default(), Arc::new(state))
+            });
         if current.is_none()
             && let Some(policy) = &disk.active
         {

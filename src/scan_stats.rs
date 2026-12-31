@@ -170,6 +170,15 @@ pub fn bulk_project(block: &Block, columns: impl Iterator<Item = String>, groups
     s.groups
         .extend(groups.iter().map(|&g| (block.meta.hash.clone(), g)));
 }
+pub fn external(id: &str, columns: impl Iterator<Item = String>, groups: &[usize]) {
+    if recording(false) {
+        let mut s = STATS.lock();
+        s.reads += 1;
+        s.files.insert(id.to_owned());
+        s.columns.extend(columns);
+        s.groups.extend(groups.iter().map(|&g| (id.to_owned(), g)));
+    }
+}
 pub fn bulk_decoded(rows: usize) {
     if recording(true) {
         STATS.lock().scanned += rows as u64;

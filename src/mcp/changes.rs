@@ -33,6 +33,7 @@ impl Intent {
             Sql::DropGraph(n) => (n.clone(), Scope::Drop),
             Sql::Series(t, _) => (syntax::name(&t.name)?, Scope::Ddl),
             Sql::AddTag(t, _) => (t.clone(), Scope::Ddl),
+            Sql::CreateExternal { name, .. } => (name.clone(), Scope::Ddl),
             Sql::CreateView(v) => (v.name.clone(), Scope::Ddl),
             Sql::DropView(n) | Sql::DropInflux(n) | Sql::DropSqlView { name: n, .. } => {
                 (n.clone(), Scope::Drop)
@@ -106,6 +107,18 @@ impl Intent {
                     self.warnings
                         .push("Also creates the shared time-series table.");
                 }
+            }
+            Sql::Standard(s)
+                if matches!(
+                    s.as_ref(),
+                    Statement::Drop {
+                        object_type: ObjectType::Table,
+                        ..
+                    }
+                ) && db.external.contains_key(&self.target) =>
+            {
+                self.warnings =
+                    vec!["Removes the external table definition. The source file is preserved."];
             }
             Sql::Standard(s)
                 if matches!(s.as_ref(), Statement::Insert(_))
@@ -322,6 +335,8 @@ fn effects(cmd: Option<&Command>) -> Vec<J> {
             Change::Observe(o) => json!({"table":o.table,"points":o.size().0}),
             Change::DropInflux { name, .. } => json!({"removeInfluxName":name,"preservesSource":true}),
             Change::DropTable { name, .. } => json!({"removeTable":name,"deletesData":true}),
+            Change::CreateExternal(t) => json!({"externalTable":t.schema.name,"location":t.location,"readOnly":true}),
+            Change::DropExternal { name, .. } => json!({"removeTable":name,"deletesData":false,"preservesSource":true}),
             Change::DropSqlView { name, .. } => json!({"removeView":name,"preservesSource":true}),
             Change::DropView { name, .. } => json!({"removeMeasurement":name,"preservesSource":true}),
             Change::DropDatabase => json!({"removeDatabase":cmd.db,"deletesData":true}),

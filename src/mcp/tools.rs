@@ -105,6 +105,7 @@ pub fn definitions() -> &'static [Tool] {
         let kind = choices(&[
             "RELATIONAL",
             "TIME_SERIES",
+            "EXTERNAL",
             "SQL_VIEW",
             "MEASUREMENT",
             "INFLUX_DATABASE",
