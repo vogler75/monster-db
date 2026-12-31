@@ -1,6 +1,6 @@
 # Full MonsterMQ support over the PostgreSQL interface
 
-**Status** — The MonsterDB side of phases 1 to 4 is implemented, except for the measurements. Commits above 100,000 rows remain impossible, so the guide suggests smaller batches in the broker. The changes in MonsterMQ, the tests with several broker nodes and the comparison with PostgreSQL are open. The [guide](../docs/monstermq.md) describes what works today.
+**Status** — Done on the side of MonsterDB. Sessions, queues, retained messages and users of both brokers run on it with the store type `POSTGRES`. The store type `MONSTERDB` with archives and metrics as time series is now a [separate issue](https://github.com/vogler75/monster-mq/issues/255) of the broker, and so are the comparison with PostgreSQL and the measurements with release builds. The [guide](../docs/monstermq.md) describes what works today.
 
 **Goal** — MonsterMQ gets a new store type `MONSTERDB`, configured like `POSTGRES`, and runs with it for all stores. That includes sessions, subscriptions, queues, retained messages, message archives, metrics, users, device and archive configuration, the data catalog, the Kafka queue and the chat memory of AI agents. All stores are in scope from the start. The phases follow technical dependencies, not a selection of stores.
 
@@ -194,6 +194,8 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 
 ### Phase 1 — Tables can be created
 
+MonsterMQ Edge needed further statements, which are also done: binary `COPY FROM STDIN`, `to_char`, `convert_from` and a default in epoch seconds.
+
 - [x] DDL in transactions ([decision 1](#1-ddl-inside-transactions)), and several DDL statements in one `execute()` call
 - [x] `BYTEA` as a new type: storage, Parquet, text and binary protocol, `setBytes`, GraphQL, console, export and import
 - [x] `TEXT[]` as a new type without NULL elements, including the key encoding, results in text and binary format, equality, 1-based element access with parameter type inference, `array_to_string` and `array_length`. Parameters for `bigint[]` and `text[]`. Coordinate the type model with the [vector plan](vector-search.md).
@@ -204,7 +206,7 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 - [x] Foreign keys including cascade ([decision 7](#7-foreign-keys))
 - [x] `DROP TABLE ... CASCADE` and `DROP CONSTRAINT IF EXISTS`
 - [x] `IF NOT EXISTS` for existing time series tables
-- [ ] MonsterMQ: store type `MONSTERDB` for all stores ([decision 5](#5-store-type-monsterdb-and-time-series))
+- MonsterMQ: store type `MONSTERDB` for all stores ([decision 5](#5-store-type-monsterdb-and-time-series)), moved to the [issue](https://github.com/vogler75/monster-mq/issues/255)
 
 **Done when** a broker with the store type `MONSTERDB` and an empty database starts twice without errors, once to create and once to migrate.
 
@@ -224,7 +226,7 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 - [x] Index content and scans, including primary key prefixes and both plans for the queue fetch ([decision 4](#4-secondary-indexes))
 - [x] A short path for `UPDATE`, `DELETE` and `SELECT` by key or index that avoids full query planning
 - [x] Removal of deleted keys, and deletes of more than 100,000 rows ([decision 6](#6-deleting-old-data))
-- [ ] Commits above 100,000 rows or 16 MiB, still atomic. First measure larger commands in the log and during replication. If they are not acceptable, document smaller values for the broker settings `Queues.DatabaseBatchSize` and `BulkSize`.
+- [x] Queue writes above 100,000 rows or 16 MiB: both brokers now split them. The guide describes smaller values of `Queues.DatabaseBatchSize` for older brokers and of `BulkSize` for archives.
 - [x] Stream large `SELECT` results as `COPY` already does, instead of failing at the row limit
 - [x] Metrics and a limit for the memory of ordinary tables
 
@@ -237,24 +239,24 @@ Until then, reject identity columns and foreign keys in this mode with a clear e
 ### Phase 4 — Archives and retention
 
 - [x] Range markers and `DELETE` by time ([decision 6](#6-deleting-old-data))
-- [ ] MonsterMQ: create the archive store before registering an archive group with `MessageHandler`. A group enabled at runtime otherwise has no writer thread and archives nothing until the next start of the broker. This also happens with PostgreSQL if the store is slower than the registration.
-- [ ] MonsterMQ: archive and metrics as time series, with purge, charts and statistics
-- [ ] Measure memory, queries by topic pattern and purges with many topics
+- MonsterMQ, moved to the same issue: create the archive store before registering an archive group with `MessageHandler`. A group enabled at runtime otherwise has no writer thread and archives nothing until the next start of the broker. This also happens with PostgreSQL if the store is slower than the registration.
+- MonsterMQ, moved: archive and metrics as time series, with purge, charts and statistics
+- Moved: measure memory, queries by topic pattern and purges with release builds
 
 **Done when** an archive larger than memory can be written, queried, aggregated and purged.
 
 ### Phase 5 — Clusters and release
 
-- [ ] Majority cluster and active/passive with failover under broker load
-- [ ] Two broker nodes on one database
+- [x] Majority cluster and active/passive with failover under broker load: no message was lost. After a planned switch, the broker stays on the read-only node until its connection is closed.
+- [x] Two broker nodes on one database, with session moves and failures of a broker
 - [x] Insert order through two different voters and across a leader change
 - [x] Upgrade test with a copy of a 0.5.1 database with 250 tables and 42 GB of files: same answers, deletion by time, new types and a restart. New types and schema fields make a downgrade impossible after first use, so state this in the release notes.
 - [x] A MonsterMQ guide in `docs/`, plus updates to the compatibility, architecture, operations and active/active guides
-- [ ] Decide on `CREATE SCHEMA` and `search_path`. Until then, leave `Schema` empty and give each broker its own database. The broker itself looks for tables only in `public`.
+- [x] `CREATE SCHEMA` and `search_path` stay unsupported. Leave `Schema` empty and give each broker its own database. The broker itself looks for tables only in `public`.
 
 ### Later — Active/active
 
-- [ ] The work listed in [decision 8](#8-activeactive), starting with archives
+- The work listed in [decision 8](#8-activeactive), starting with archives
 
 ## Dependencies
 
