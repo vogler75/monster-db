@@ -76,6 +76,17 @@ impl Gate {
         self.waiting.store(0, Ordering::SeqCst);
     }
 }
+
+/// When the last committed log ID must reach disk.
+enum CommitPolicy {
+    /// The local node is permanently the only voter.
+    SingleVoter,
+    /// The last position confirmed by Raft, to include in the next append.
+    Quorum(Mutex<Option<LogId>>),
+    /// A disconnected passive must still serve its last applied state.
+    Pair,
+}
+
 pub struct Disk {
     #[cfg(feature = "test-controls")]
     pub log_bytes_appended: AtomicU64,
@@ -89,6 +100,9 @@ pub struct Disk {
     /// Memory in bytes for the keys of ordinary tables.
     pub table_limit: usize,
     pub durable: AtomicU64,
+    position: CommitPolicy,
+    /// A quorum journal may have applied beyond its saved commit position.
+    pub(super) recover_through: Option<LogId>,
     pub fault: Arc<std::sync::OnceLock<String>>,
     pub gate: Gate,
     pub latency: Mutex<VecDeque<f64>>,
@@ -142,6 +156,7 @@ impl Disk {
         let mut tx = db.begin_write().map_err(err)?;
         tx.set_durability(Durability::Immediate).map_err(err)?;
         let last;
+        let recover_through;
         {
             let log = tx.open_table(LOG).map_err(err)?;
             let mut meta = tx.open_table(META).map_err(err)?;
@@ -196,6 +211,13 @@ impl Disk {
                 .map(|v| decode::<Option<LogId>>(v.value()))
                 .transpose()?
                 .flatten();
+            // This is an integrity check, never authority to replay the tail.
+            // Older databases and journals with synchronous positions omit it.
+            let appended = meta
+                .get("appended")
+                .map_err(err)?
+                .map(|v| decode::<LogId>(v.value()))
+                .transpose()?;
             if let Some(first) = purged
                 && checkpoint.is_none_or(|last| last.index < first.index)
             {
@@ -214,6 +236,9 @@ impl Disk {
                 if committed.is_some_and(|id| id.index == expected && id != entry.log_id) {
                     return Err(invalid("committed log identity mismatch"));
                 }
+                if appended.is_some_and(|id| id.index == expected && id != entry.log_id) {
+                    return Err(invalid("appended log identity mismatch"));
+                }
                 expected = expected
                     .checked_add(1)
                     .ok_or_else(|| invalid("invalid log index"))?;
@@ -226,6 +251,16 @@ impl Disk {
             {
                 return Err(invalid("missing committed Raft log tail"));
             }
+            if let Some(id) = appended
+                && id.index >= expected
+                && checkpoint.is_none_or(|s| s.index < id.index)
+            {
+                return Err(invalid("missing appended Raft log tail"));
+            }
+            recover_through = appended.filter(|id| {
+                committed.is_none_or(|c| c.index < id.index)
+                    && checkpoint.is_none_or(|s| s.index < id.index)
+            });
             last = expected
                 .saturating_sub(1)
                 .max(checkpoint.map_or(0, |s| s.index));
@@ -258,6 +293,14 @@ impl Disk {
             dir: dir.clone(),
             db,
             durable: AtomicU64::new(last),
+            position: if cfg.single() || cfg.dual() {
+                CommitPolicy::SingleVoter
+            } else if cfg.pair() {
+                CommitPolicy::Pair
+            } else {
+                CommitPolicy::Quorum(Mutex::new(None))
+            },
+            recover_through,
             fault: Arc::default(),
             _lock: lock,
             gate: Gate::default(),
@@ -325,6 +368,25 @@ impl Disk {
         }
         samples.push_back(elapsed.as_secs_f64() * 1000.);
         Ok(elapsed)
+    }
+    // Include the position in the same immediate transaction as the entries.
+    // A quorum journal can record only a previously confirmed prefix.
+    fn append_position(&self, tx: &redb::WriteTransaction, last: LogId) -> io::Result<()> {
+        let committed = match &self.position {
+            CommitPolicy::SingleVoter if last.leader_id.node_id == self.id => Some(last),
+            CommitPolicy::Quorum(position) => *position.lock(),
+            _ => return Ok(()),
+        };
+        let mut meta = tx.open_table(META).map_err(err)?;
+        if matches!(self.position, CommitPolicy::Quorum(_)) {
+            meta.insert("appended", encode(&last)?.as_slice())
+                .map_err(err)?;
+        }
+        if let Some(id) = committed {
+            meta.insert("committed", encode(&Some(id))?.as_slice())
+                .map_err(err)?;
+        }
+        Ok(())
     }
     fn last(&self) -> io::Result<LogState<Types>> {
         let tx = self.db.begin_read().map_err(err)?;
@@ -421,9 +483,28 @@ impl RaftLogStorage<Types> for Log {
         self.store("vote", *vote).await
     }
     async fn save_committed(&mut self, id: Option<LogId>) -> io::Result<()> {
+        match (&self.0.position, id) {
+            // In these fixed one-voter journals a local append and its
+            // quorum become durable in the very same transaction.
+            (CommitPolicy::SingleVoter, Some(id)) if id.leader_id.node_id == self.0.id => {
+                return Ok(());
+            }
+            (CommitPolicy::Quorum(position), id) => {
+                *position.lock() = id;
+                if id.is_some() {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
         self.store("committed", id).await
     }
     async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        if let CommitPolicy::Quorum(position) = &self.0.position
+            && let Some(id) = *position.lock()
+        {
+            return Ok(Some(id));
+        }
         Ok(self.0.read("committed")?.flatten())
     }
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
@@ -451,6 +532,9 @@ impl RaftLogStorage<Types> for Log {
                         .map_err(err)?;
                 }
                 drop(log);
+                if let Some(last) = batch.last() {
+                    disk.append_position(tx, last.log_id)?;
+                }
                 // Pause after the entire write set is staged and immediately
                 // before committing the durable transaction. No Tokio worker
                 // is blocked. No success can be sent while the gate is armed.
@@ -487,6 +571,15 @@ impl RaftLogStorage<Types> for Log {
                     .map_err(err)?
                     .retain_in(first.., |_, _| false)
                     .map_err(err)?;
+                if matches!(disk.position, CommitPolicy::Quorum(_)) {
+                    let mut meta = tx.open_table(META).map_err(err)?;
+                    if let Some(id) = last {
+                        meta.insert("appended", encode(&id)?.as_slice())
+                            .map_err(err)?;
+                    } else {
+                        meta.remove("appended").map_err(err)?;
+                    }
+                }
                 Ok(())
             })?;
             disk.durable
@@ -642,6 +735,128 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn journal(yaml: &str) -> (tempfile::TempDir, Config, Log) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.yaml");
+        fs::write(&path, yaml).unwrap();
+        let config = Config::load(&path).unwrap();
+        let log = Log(Disk::open(&config).unwrap());
+        (dir, config, log)
+    }
+
+    async fn append(log: &mut Log, node_id: u64, index: u64) -> LogId {
+        let id = LogId::new(
+            openraft::alias::CommittedLeaderIdOf::<Types> { term: 1, node_id },
+            index,
+        );
+        let entry = Entry {
+            log_id: id,
+            payload: openraft::EntryPayload::Blank,
+        };
+        log.append([entry], IOFlushed::noop()).await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn fixed_voter_saves_position_in_the_append() {
+        for yaml in [
+            include_str!("../../examples/standalone.yaml"),
+            include_str!("../../examples/active-active-2.yaml"),
+        ] {
+            let (_dir, cfg, mut log) = journal(yaml);
+            let id = append(&mut log, cfg.node_id, 0).await;
+            log.save_committed(Some(id)).await.unwrap();
+            assert_eq!(log.0.latency.lock().len(), 1);
+            drop(log);
+            let mut reopened = Log(Disk::open(&cfg).unwrap());
+            assert_eq!(reopened.read_committed().await.unwrap(), Some(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn quorum_saves_only_a_confirmed_position_with_the_next_append() {
+        let (_dir, cfg, mut log) = journal(include_str!("../../examples/cluster.yaml"));
+        let first = append(&mut log, 1, 0).await;
+        log.save_committed(Some(first)).await.unwrap();
+        let second = append(&mut log, 1, 1).await;
+        log.save_committed(Some(second)).await.unwrap();
+        assert_eq!(log.read_committed().await.unwrap(), Some(second));
+        assert_eq!(log.0.latency.lock().len(), 2);
+        drop(log);
+        let mut log = Log(Disk::open(&cfg).unwrap());
+        assert_eq!(log.read_committed().await.unwrap(), Some(first));
+        assert_eq!(log.0.recover_through, Some(second));
+        log.save_committed(Some(second)).await.unwrap();
+        let uncommitted = append(&mut log, 1, 2).await;
+        drop(log);
+        let mut log = Log(Disk::open(&cfg).unwrap());
+        assert_eq!(log.read_committed().await.unwrap(), Some(second));
+        assert_eq!(log.0.recover_through, Some(uncommitted));
+        log.truncate_after(Some(second)).await.unwrap();
+        drop(log);
+        let mut log = Log(Disk::open(&cfg).unwrap());
+        assert_eq!(log.0.recover_through, None);
+        assert_eq!(log.get_log_state().await.unwrap().last_log_id, Some(second));
+    }
+
+    #[tokio::test]
+    async fn quorum_detects_loss_of_the_last_append_before_position_sync() {
+        let (_dir, cfg, mut log) = journal(include_str!("../../examples/cluster.yaml"));
+        let id = append(&mut log, 1, 0).await;
+        log.save_committed(Some(id)).await.unwrap();
+        let tx = log.0.db.begin_write().unwrap();
+        tx.open_table(LOG).unwrap().remove(id.index).unwrap();
+        tx.commit().unwrap();
+        drop(log);
+        let e = Disk::open(&cfg).err().unwrap();
+        assert!(e.to_string().contains("missing appended"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn quorum_rejects_a_different_term_at_the_recorded_tail() {
+        let (_dir, cfg, mut log) = journal(include_str!("../../examples/cluster.yaml"));
+        let mut id = append(&mut log, 1, 0).await;
+        id.leader_id.term += 1;
+        log.0.write("appended", &id).unwrap();
+        drop(log);
+        let e = Disk::open(&cfg).err().unwrap();
+        assert!(
+            e.to_string().contains("appended log identity mismatch"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_keeps_its_applied_position_and_promotes_the_received_tail_atomically() {
+        let (_dir, cfg, mut log) = journal(include_str!("../../examples/pair.yaml"));
+        let id = append(&mut log, 2, 0).await;
+        log.save_committed(Some(id)).await.unwrap();
+        let tail = append(&mut log, 2, 1).await;
+        log.save_vote(&Vote::new_committed(3, 2)).await.unwrap();
+        drop(log);
+        let mut log = Log(Disk::open(&cfg).unwrap());
+        assert_eq!(log.read_committed().await.unwrap(), Some(id));
+        assert_eq!(log.0.recover_through, None);
+        log.0.write("pair_promote", &3u64).unwrap();
+        log.0.take_over(&cfg, &3u64).unwrap();
+        drop(log);
+        let mut log = Log(Disk::open(&cfg).unwrap());
+        let promoted = log.read_committed().await.unwrap().unwrap();
+        assert_eq!(promoted.index, tail.index + 1);
+        assert_eq!(promoted.leader_id.term, 4);
+        assert_eq!(
+            log.read_vote().await.unwrap(),
+            Some(Vote::new_committed(4, cfg.node_id))
+        );
+        assert_eq!(
+            log.get_log_state().await.unwrap().last_log_id,
+            Some(promoted)
+        );
+        assert_eq!(log.0.read::<u64>("pair").unwrap(), Some(3));
+        assert_eq!(log.0.read::<u64>("pair_promote").unwrap(), None);
+    }
+
     #[test]
     fn rejects_torn_or_corrupt_record() {
         let mut data = encode(&vec![1, 2, 3]).unwrap();

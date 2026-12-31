@@ -202,6 +202,7 @@ impl Replica {
         let applied = m.last_applied.map_or(0, |v| v.index);
         let isolated = self.net.isolated.load(Ordering::Acquire);
         let ready = m.running_state.is_ok()
+            && self.recovered(&m)
             && self.store.disk.fault.get().is_none()
             && (self.config.pair()
                 || (m.current_leader.is_some()
@@ -230,6 +231,12 @@ impl Replica {
             incompatible_peers: self.net.incompatible(),
         }
     }
+    // Let replication and elections run, but keep clients behind the
+    // pre-crash tail. A higher-term commit can replace a conflicting suffix
+    // at a lower index, so compare full log IDs, not just indexes.
+    fn recovered(&self, m: &RaftMetrics<Types>) -> bool {
+        m.last_applied >= self.store.disk.recover_through
+    }
     pub fn leader(&self) -> Result<u64> {
         let m = self.metrics();
         if self.net.isolated.load(Ordering::Acquire) && !self.config.dual()
@@ -237,6 +244,9 @@ impl Replica {
             || self.store.disk.fault.get().is_some()
         {
             return Err(Error::unavailable("node unavailable"));
+        }
+        if !self.recovered(&m) {
+            return Err(Error::unavailable("recovering Raft log"));
         }
         if !m
             .committed_membership_config

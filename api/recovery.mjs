@@ -244,6 +244,67 @@ async function catchup() {
     { settings: { checkpoint_interval: 8, retained_logs: 1 } }
   )
 }
+async function commitPosition() {
+  await testLab(async (lab, leader) => {
+    const c = await seed(leader)
+    await stage(c)
+    await c.query("COMMIT")
+    const { index } = await same(lab.live())
+    await lab.stop()
+    // The last transaction was acknowledged, but the next log append has
+    // not yet carried its commit position to disk. An isolated voter can
+    // neither assume the entire tail committed nor serve its earlier state.
+    await leader.start()
+    const status = await until(() => leader.status())
+    assert.equal(status.durable_index, index)
+    assert(status.applied_index < index)
+    assert(!status.ready)
+    await assert.rejects(leader.influx("SELECT n FROM points"), /recovering Raft log/)
+    await Promise.all(lab.nodes.filter((n) => n !== leader).map((n) => n.start()))
+    await lab.ready()
+    await same(lab.live())
+    for (const n of lab.live()) await read(await n.pg(), "SQL", true)
+    console.info("PASS isolated restart withheld reads until quorum recovered the acknowledged tail")
+  })
+}
+async function conflictingTail() {
+  await testLab(async (lab, leader) => {
+    const peers = lab.live().filter((n) => n !== leader)
+    const writer = await leader.pg()
+    await writer.query("CREATE TABLE staged (id INTEGER PRIMARY KEY)")
+    const clients = await Promise.all(Array.from({ length: 5 }, () => leader.pg()))
+    await Promise.all(clients.map((c, i) => c.query("BEGIN; INSERT INTO staged VALUES (" + i + ")")))
+    const before = await same(lab.live())
+    const prior = await leader.status()
+    await Promise.all(peers.map((n) => n.control("pause-flush")))
+    const results = Promise.allSettled(clients.map((c) => c.query("COMMIT")))
+    const tail = await until(
+      async () => {
+        const current = await leader.status()
+        if (current.durable_index >= before.index + clients.length) return current.durable_index
+      },
+      4000,
+      "durable suffix on only the leader",
+      10
+    )
+    await leader.kill()
+    await Promise.all(peers.map((n) => n.kill()))
+    assert((await results).every((r) => r.status === "rejected"))
+    // The other two disks elect a leader with a shorter log. The old
+    // leader must accept the higher term without waiting for more writes.
+    await Promise.all(peers.map((n) => n.start()))
+    await lab.ready(peers, prior.term + 1)
+    await leader.start()
+    await lab.ready()
+    assert((await same(lab.live())).index < tail)
+    await restart(lab)
+    for (const n of lab.live()) {
+      const { rows } = await (await n.pg()).query("SELECT id FROM staged")
+      assert.deepEqual(rows, [])
+    }
+    console.info("PASS higher term replaced a longer uncommitted suffix, including after restart")
+  })
+}
 async function lostResponse() {
   await testLab(async (lab, leader) => {
     const body = "retries,device=anon t=1.5"
@@ -375,6 +436,8 @@ const cases = {
   earlyLP: () => twoCopies("LP", true),
   checkpoints,
   catchup,
+  commitPosition,
+  conflictingTail,
   lostResponse,
   partition,
   online,

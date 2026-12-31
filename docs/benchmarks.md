@@ -21,6 +21,29 @@ Both paths run in one release test process against the same table. Timings cover
 
 The former executor converted Arrow batches to owned rows and constructed tag maps per point. [InfluxQL execution](../src/influx/fusion.rs) now uses the SQL provider and DataFusion for data queries. The previous executor and its side-by-side benchmark have been retired. The numbers above describe the original experiment. See [SCADA](scada-import.md) for a bounded sample and live cross-protocol checks.
 
+## Raft commit position on 0.7.0, December 31, 2026
+
+[Issue #12](https://github.com/vogler75/monster-db/issues/12) asked how much it costs to sync Raft's commit position separately. Before the change, with one client, the leader spent 1.00 ms (35.9%) per standalone insert on this step, 1.34 ms (23.6%) with three voters and 1.84 ms (6.5%) in a strict active/passive pair. These are medians across five runs. Each percentage is the share of elapsed client time spent in the leader's `redb` commits that saved only the position. The timer includes redb bookkeeping and the flush. Concurrent requests can share a batch and overlap other work.
+
+For 2,000 inserts from one client, the number of immediate redb commits fell from 4,000 to 2,000 on the standalone node and from 12,000 to 6,000 across three voters. The standalone node saves the position with the append. A majority cluster saves the latest confirmed position with the next append and waits for Raft to resolve the remaining tail on restart. Both members of the strict pair kept 4,000 immediate commits each. Saving the position before applying entries allows the passive to recover its last readable state while disconnected.
+
+Each run used fresh servers communicating over loopback on one Windows x64 host (Core i5-1240P, 63.6 GiB RAM, Node 24.21.0). Each case warmed up with 128 single-row PostgreSQL autocommits, then timed 2,000 more on the leader without checkpoints. The two builds ran in alternating order over five pairs of runs. Latencies are medians of the five per-run p50 / p95 / p99 values in milliseconds. Throughput is the median and range in commits/s. The last column compares the medians.
+
+| Mode | Clients | Before, ms | After, ms | Before, commits/s | After, commits/s | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Standalone | 1 | 2.57 / 4.18 / 4.98 | 1.55 / 2.78 / 3.54 | 355.5 (346.2–358.4) | 576.5 (532.8–613.4) | +62.2% |
+| Standalone | 8 | 8.64 / 13.18 / 15.30 | 6.73 / 10.95 / 13.44 | 906.1 (880.5–925.3) | 1137.5 (1080.8–1153.3) | +25.5% |
+| Three voters | 1 | 5.34 / 7.94 / 9.01 | 4.01 / 6.22 / 7.24 | 174.8 (172.5–176.9) | 229.4 (219.3–233.3) | +31.3% |
+| Three voters | 8 | 17.38 / 23.47 / 26.96 | 13.16 / 18.14 / 20.78 | 451.3 (434.9–458.3) | 595.5 (584.9–608.6) | +32.0% |
+| Strict pair | 1 | 30.55 / 33.46 / 45.56 | 30.69 / 33.22 / 45.08 | 35.2 (33.6–36.4) | 35.0 (34.0–36.1) | -0.8% |
+| Strict pair | 8 | 19.18 / 26.96 / 33.35 | 19.51 / 31.10 / 33.88 | 395.4 (393.9–405.6) | 386.4 (377.7–401.5) | -2.3% |
+
+The strict pair had a higher p95 with eight clients, so we repeated that case for ten more pairs of runs on fresh servers, alternating build order. Throughput was lower in eight of the ten comparisons. The median fell from 403.88 to 392.85 commits/s (−2.7%). Median p95 rose from 25.37 to 28.18 ms, with overlapping ranges of 24.34–30.70 and 24.41–31.62 ms. Both builds kept the separate sync for this mode. The measurements do not identify the cause of the slowdown.
+
+After testing each configuration, the benchmark killed the server processes, restarted them and verified every key on every node. All 160,000 timed inserts across both builds and the additional runs survived. These tests cover process crashes on shared storage. Disk hardware, operating system and network latency can change the results.
+
+To reproduce these measurements, build the [measurement baseline](https://github.com/vogler75/monster-db/commit/a2d16d9ef6da74fabb2c9b7398a660375a15e97c) (`a2d16d9`, based on `68695e5`) and the revision containing this report separately with `cargo build --locked --release --features test-controls --bin monsterdb`. Set `MONSTERDB_BIN` to each executable, run [`node api/bench-commit.mjs`](../api/bench-commit.mjs) and save `.local/bench-commit.json` before the next run. Add `--pair-concurrent` for the extra eight-client strict-pair case, which writes `.local/bench-commit-pair.json`. The [raw reports](../tests/evidence/commit-position-070.jsonl) include executable hashes and per-node sync counts and times.
+
 ## Live time slices and checkpoint files
 
 Select an optimized binary built with `--features test-controls` in `MONSTERDB_BIN`. Run each command separately from the repository root. Each creates fresh loopback servers under `.local`. The two standard commands also run in the benchmark suite. Add `--quick` for a smoke test with smaller inputs.
