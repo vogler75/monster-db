@@ -46,6 +46,23 @@ fn examples() -> Vec<&'static str> {
         .collect()
 }
 #[tokio::test]
+async fn nonbreaking_spaces_in_sql() {
+    let (b, mut session, _) = setup();
+    let sql = "WITH sample AS (\n\u{00a0}SELECT 1 AS n\n)\nSELECT n FROM sample;";
+    let out = session.simple(&b, sql).await.unwrap();
+    assert_eq!(out.fields[0].name, "n");
+    assert_eq!(out.rows, [[Value::Int(1)]]);
+
+    let out = session.simple(&b, "SELECT\u{00a0}1").await.unwrap();
+    assert_eq!(out.rows, [[Value::Int(1)]]);
+
+    let sql = "SELECT\u{00a0}'a\u{00a0}b'\u{00a0}AS\u{00a0}\"x\u{00a0}y\"";
+    let out = session.simple(&b, sql).await.unwrap();
+    assert_eq!(out.fields[0].name, "x\u{00a0}y");
+    assert_eq!(out.rows, [[Value::Text("a\u{00a0}b".into())]]);
+}
+
+#[tokio::test]
 async fn json_manual() {
     let (b, mut a, mut observer) = setup();
     let sql = examples();

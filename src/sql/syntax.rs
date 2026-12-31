@@ -9,7 +9,7 @@ use sqlparser::{
         self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectType,
         SetExpr, SetOperator, SetQuantifier, Statement, VisitMut, VisitorMut,
     },
-    dialect::PostgreSqlDialect,
+    dialect::{Dialect, PostgreSqlDialect},
     parser::Parser,
     tokenizer::{Span, Token, TokenWithSpan, Tokenizer},
 };
@@ -149,11 +149,55 @@ pub fn function(e: &Expr) -> Option<(String, Vec<&Expr>)> {
     }
     Some((f.name.to_string().to_lowercase(), values))
 }
+
+// sqlparser's PostgreSQL dialect accepts every non-ASCII character in
+// unquoted identifiers. Let its tokenizer classify NBSP as whitespace
+// instead, so quoted text and source positions stay intact.
+#[derive(Debug)]
+struct TokenDialect(PostgreSqlDialect);
+
+impl Dialect for TokenDialect {
+    fn is_identifier_start(&self, ch: char) -> bool {
+        ch != '\u{00a0}' && self.0.is_identifier_start(ch)
+    }
+
+    fn is_identifier_part(&self, ch: char) -> bool {
+        ch != '\u{00a0}' && self.0.is_identifier_part(ch)
+    }
+
+    // Keep the remaining PostgreSQL lexer rules. The parser itself uses
+    // PostgreSqlDialect directly.
+    fn dialect(&self) -> std::any::TypeId {
+        self.0.dialect()
+    }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        self.0.is_delimited_identifier_start(ch)
+    }
+    fn is_custom_operator_part(&self, ch: char) -> bool {
+        self.0.is_custom_operator_part(ch)
+    }
+    fn supports_nested_comments(&self) -> bool {
+        self.0.supports_nested_comments()
+    }
+    fn supports_string_escape_constant(&self) -> bool {
+        self.0.supports_string_escape_constant()
+    }
+    fn supports_unicode_string_literal(&self) -> bool {
+        self.0.supports_unicode_string_literal()
+    }
+    fn supports_numeric_literal_underscores(&self) -> bool {
+        self.0.supports_numeric_literal_underscores()
+    }
+    fn supports_geometric_types(&self) -> bool {
+        self.0.supports_geometric_types()
+    }
+}
+
 pub fn parse(sql: &str) -> Result<Vec<Sql>> {
     if sql.len() > 8 << 20 {
         return Err(Error::limit("statement too large"));
     }
-    let raw = Tokenizer::new(&PostgreSqlDialect {}, sql)
+    let raw = Tokenizer::new(&TokenDialect(PostgreSqlDialect {}), sql)
         .tokenize_with_location()
         .map_err(|e| Error::syntax(e.to_string()))?;
     let mut statements = vec![];
@@ -761,6 +805,33 @@ impl Cursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nonbreaking_spaces_preserve_postgres_tokens() {
+        let parts = [
+            "SELECT",
+            "/* outer /* nested */ comment */",
+            "1_000,",
+            "E'it\\'s\u{00a0}here',",
+            "$tag$a\u{00a0}b$tag$",
+            "AS",
+            "\"x\"\"\u{00a0}y\"",
+            "FROM",
+            "café",
+            "WHERE",
+            "doc->>'key'",
+            "=",
+            "$1",
+        ];
+        let pg = PostgreSqlDialect {};
+        let expected = Tokenizer::new(&pg, &parts.join(" "))
+            .tokenize_with_location()
+            .unwrap();
+        let actual = Tokenizer::new(&TokenDialect(pg), &parts.join("\u{00a0}"))
+            .tokenize_with_location()
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn parse_examples() {
         for block in include_str!("../../docs/json-sql.md")
