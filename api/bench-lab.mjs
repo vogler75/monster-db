@@ -125,7 +125,7 @@ async function disk(path) {
 }
 // Sampling in a separate loop keeps filesystem walks off of the request path.
 // Report logical file sizes and process counters, not SSD device statistics.
-export async function resources(lab, fn) {
+export async function resources(lab, fn, intervalMs = 200) {
   const nodes = lab.live()
   const get = async () =>
     Promise.all(
@@ -158,7 +158,7 @@ export async function resources(lab, fn) {
     problem
   const poll = (async () => {
     while (active) {
-      await delay(200)
+      await delay(intervalMs)
       if (active) tally(await get())
     }
   })().catch((e) => {

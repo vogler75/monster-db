@@ -39,6 +39,7 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/live.mjs` | Real GraphQL operations and WebSocket updates, SQL and time-series interfaces, transactions and failure cases |
 | `node api/data.mjs` | Types, document edge cases and projections, client protocol behavior, Influx mapping, sparse updates, scan parity |
 | `node api/recovery.mjs` | Durability gates, partition, crash points, corruption, checkpoint and snapshot restart |
+| `node api/slices.mjs` | Compare SQL, InfluxQL and PromQL on indexed and sliced data, including restart, restore, snapshot installation, active/passive and active/active. Inject a storage-full error while writing a slice and stop at individual files, a merge and both sides of the manifest switch. |
 | `node api/membership.mjs` | Abort an offline learner, verify a new replica, promote it and replace a failed member |
 | `node api/cluster-faults.mjs` | Leader handover under write load, a slow snapshot installation with an interruption, refused versions and custom election timing |
 | `node api/backup.mjs` | Backup inspection, integrity failures and isolated recovery |

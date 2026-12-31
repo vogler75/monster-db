@@ -194,7 +194,7 @@ impl State {
         for (database, t) in self.series() {
             for day in t.days() {
                 days.entry(day).or_default().push((database, t));
-                let ranges = t.changed_ranges(day).into_iter();
+                let ranges = t.changed_ranges(day, size > limit.high()).into_iter();
                 changed.extend(ranges.map(|(range, bytes)| (bytes, range, database, t)));
             }
         }
@@ -334,6 +334,10 @@ async fn write(node: &Replica, job: Job) -> Result<Arc<Finished>> {
         };
         let begun = Instant::now();
         let f = Arc::new(job.run(&store.disk.tables(), installed, cancel)?);
+        #[cfg(feature = "test-controls")]
+        if merge {
+            crate::faults::crash(crate::faults::SLICE_MERGED);
+        }
         let rows = f.done.slice.meta.rows;
         store.slices.finished.lock().push(f.clone());
         tracing::debug!(
@@ -594,6 +598,32 @@ mod tests {
             let expected = (need * 10 / size) as i64;
             assert!((expected - 1..=expected).contains(&last), "{moved:?}");
         }
+    }
+
+    #[test]
+    fn appends_inside_a_sliced_minute_wait_for_index_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::initial("lab");
+        let write = |state: &mut State, lines: &str| {
+            let cmd = ingest::prepare(state, "lab", lines, "s", 0).unwrap();
+            state.apply(&cmd, state.index + 1).unwrap();
+        };
+        // The last series in key order does not have the newest time.
+        write(&mut state, "m,k=a v=1 20\nm,k=b v=2 10");
+        let jobs = state.plan_moves(Limit(1), &[]).0;
+        assert_eq!(jobs.len(), 1);
+        let moved = jobs[0].run(dir.path(), 0, &AtomicBool::new(false)).unwrap();
+        assert!(state.swap(&moved));
+        write(&mut state, "m,k=a v=3 21\nm,k=b v=4 22");
+        let size = state.index_size();
+        let plan = |s: &State, bytes| s.plan_moves_at(Limit(bytes), &[], i64::MAX).0.len();
+        // Half full: the two indexed points are both newer than the slice.
+        assert_eq!(plan(&state, size * 2), 0);
+        // Above the high mark, the same minute must be eligible again.
+        assert_eq!(plan(&state, size), 1);
+        // A correction at exactly the stored maximum counts as overlap.
+        write(&mut state, "m,k=a v=5 20");
+        assert_eq!(plan(&state, state.index_size() * 2), 1);
     }
 
     #[test]

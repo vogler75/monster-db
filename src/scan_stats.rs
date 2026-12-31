@@ -82,6 +82,7 @@ pub fn usage(disk: &Disk) -> std::io::Result<Value> {
     )
 }
 pub fn footprint(state: &State, disk: &Disk) -> std::io::Result<Value> {
+    let (slices, sliced_rows) = state.slice_totals();
     let (log, meta, consensus) = disk.sizes()?;
     let mut groups = 0;
     let mut files = 0;
@@ -100,7 +101,8 @@ pub fn footprint(state: &State, disk: &Disk) -> std::io::Result<Value> {
         }
     }
     Ok(
-        json!({"index":state.index,"liveRows":live,"parquetBytes":bytes,"indexPayloadBytes":keys,"fileCount":files,"groupCount":groups,
+        json!({"sliceCount":slices,"slicedRows":sliced_rows,"indexBytes":state.index_size(),
+        "index":state.index,"liveRows":live,"parquetBytes":bytes,"indexPayloadBytes":keys,"fileCount":files,"groupCount":groups,
         "retryRows":state.receipts.count(),"retryParquetBytes":state.receipts.files().map(|b|b.meta.size).sum::<u64>(),
         "logPayloadBytes":log,"metadataPayloadBytes":meta,"redbFileBytes":consensus}),
     )

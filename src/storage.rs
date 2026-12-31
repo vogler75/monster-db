@@ -290,6 +290,22 @@ impl SegmentWriter {
         if let Some(rows) = params.page {
             props = props.set_data_page_row_count_limit(rows);
         }
+        // A sparse read still decodes the dictionary for the entire row
+        // group. Keep dictionaries for repeated readings, but switch to
+        // plain pages early for high-cardinality floating point fields.
+        if schema.series {
+            for col in &schema.columns {
+                if matches!(col.kind, crate::value::Kind::F32 | crate::value::Kind::F64) {
+                    let path = col.name.as_str();
+                    props = props
+                        .set_column_dictionary_page_size_limit(path.into(), 16 << 10)
+                        .set_column_data_page_row_count_limit(
+                            path.into(),
+                            params.page.unwrap_or(2048),
+                        );
+                }
+            }
+        }
         let tmp = stage(dir).map_err(Error::internal)?;
         let file = tmp.as_file().try_clone().map_err(Error::internal)?;
         let writer = ArrowWriter::try_new(file, arrow.clone(), Some(props.build()))

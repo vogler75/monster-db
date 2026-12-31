@@ -21,6 +21,94 @@ Both paths run in one release test process against the same table. Timings cover
 
 The former executor converted Arrow batches to owned rows and constructed tag maps per point. [InfluxQL execution](../src/influx/fusion.rs) now uses the SQL provider and DataFusion for data queries. The previous executor and its side-by-side benchmark have been retired. The numbers above describe the original experiment. See [SCADA](scada-import.md) for a bounded sample and live cross-protocol checks.
 
+## Live time slices and checkpoint files
+
+Select an optimized binary built with `--features test-controls` in `MONSTERDB_BIN`. Run each command separately from the repository root. Each creates fresh loopback servers under `.local`. The two standard commands also run in the benchmark suite. Add `--quick` for a smoke test with smaller inputs.
+
+| Command | Workload |
+|---|---|
+| `node api/bench-slices.mjs` | Send 5,000 points per HTTP request to 1,000 series. The default writes 2,000 ticks per series on each of three UTC days as quickly as possible. Set `MDB_DAYS`, `MDB_TICKS` (a multiple of five), and optionally `MDB_RATE` in points per wall-clock second. |
+| `node api/bench-slices.mjs --recent` | Write at 10,000 points/s for a minute, advancing event time by 100 ms per tick. Time the latest timestamp of one tag, a five-second count for one tag and a two-second count across all tags in the second half. |
+| `node api/bench-checkpoints.mjs` | Write five batches of 100,000 points in one UTC partition. Then update all 100,000 keys of an ordinary table five times, checkpoint 20,000 rows with 3 KiB each of text and JSON data, restart and verify counts. Separately time a lagging voter's snapshot installation. |
+
+Set `MDB_INDEX_MIB` for either slice workload. The standard run uses 64 MiB. Setting it to 1024 omits the option and checks the server default. Index peaks come from one-second server metrics and can miss short spikes. The multi-day run queries one tag on the first day before and after aging the stopped lab's Parquet files by two hours to exercise the settling rule. Inspect the reported file counts. A large or uneven range can still occupy several files.
+
+Reports are written to `.local/bench-slices-<MiB>.json`, `.local/bench-recent-<MiB>.json` and `.local/bench-checkpoints.json`. Save each report before repeating a run. For an upgrade check set `MDB_UPGRADE_BIN` to the new executable during the old run. This reopens the stopped node with the same configuration and data. For the comparison across `d7b8f97`, apply just that commit's changes to `src/scan_stats.rs` and `src/storage.rs` on its parent to collect identical publication counters. Verify different binary hashes before comparing.
+
+The checkpoint benchmark sets the node flush threshold to 128 MiB and checks for unexpected automatic checkpoints. Parquet syncs count calls per newly published file (two on Windows, three on Unix). Process I/O includes other storage activity. Peak resident memory and directory sizes are sampled at 20 ms intervals plus collection time. Snapshot time includes reconnection and waiting for the follower's checkpoint index.
+
+### Checkpoint comparison, December 31, 2026
+
+Three runs per revision on Windows x64, Core i5-1240P, 63.6 GiB RAM, Node 24.21.0. Both optimized binaries report 0.6.0. Run order was old/new, new/old, old/new. Each query ran 51 times per run. Values are medians across the three runs, using each run's p50 and p95 for queries. Per-checkpoint medians pool all 15 checkpoints of each kind.
+
+| Measurement | 387cec8 | d7b8f97 |
+|---|---:|---:|
+| Parquet files / syncs per checkpoint | 4 / 8 | 1 / 2 |
+| Parquet bytes per checkpoint | 315,335 | 312,668 |
+| Files / syncs for 500,000 points in one day partition | 20 / 40 | 5 / 10 |
+| Parquet bytes for the partition | 1,597,886 | 1,584,551 |
+| Process bytes written during those checkpoints | 1,764,926 | 1,751,591 |
+| Checkpoint time / sampled peak RSS for the five checkpoints | 223 ms / 176 MiB | 192 ms / 171 MiB |
+| Checkpoint after updating every key | 185 ms | 152 ms |
+| Directory bytes after five full-table updates | 11,324,721 | 11,307,288 |
+| Large text and JSON checkpoint time / peak RSS | 1,033 ms / 391 MiB | 1,069 ms / 385 MiB |
+| Large text and JSON files / Parquet bytes | 1 / 92,938,875 | 2 / 92,941,126 |
+| Single value, p50 / p95 | 3.15 / 4.65 ms | 3.06 / 4.96 ms |
+| One tag over five seconds, p50 / p95 | 3.88 / 5.34 ms | 3.47 / 5.29 ms |
+| All tags over five seconds, p50 / p95 | 26.66 / 32.34 ms | 24.64 / 33.42 ms |
+| Restart through readiness | 1,242 ms | 1,237 ms |
+| Snapshot catch-up, 100,000 points | 688 ms | 669 ms |
+
+Keep the larger file limit. The numeric workload wrote 75% fewer files with fewer bytes and shorter checkpoints in every run. The wide-row checkpoint split in two and wrote 2,251 extra bytes. The directory stayed between 10 and 15 MiB after each update round. All three old directories opened directly on the new binary and passed the count and update checks. Query medians did not regress across runs, but single-value and all-tag p95 rose slightly. Snapshot times varied from 223 to 770 ms across both builds, so the small median difference is inconclusive.
+
+### Time-slice measurements, December 31, 2026
+
+The [raw reports](../tests/evidence/time-slices.jsonl) include the six checkpoint runs above and these runs on `d7b8f97` on the same host. This revision predates the deferred merge checkpoints in `c522faa` and the change to move the oldest minutes first in `4a58893`. These numbers describe the measured revision only.
+
+Each accelerated run wrote six million random numeric values over three days of event time. No request needed a retry. The index used about 216 bytes per point early in the default run. Both first-day queries counted all 2,000 values for the chosen tag. Timings are medians of 25 reads.
+
+| Index limit | Points/s | Sampled peak index / RSS | Files before / after settling | Day query before / after |
+|---|---:|---:|---:|---:|
+| 64 MiB | 79,576 | 60.8 / 236.6 MiB | 4 / 1 | 14.49 / 7.32 ms |
+| 1 GiB default | 74,729 | 857.4 / 1,016.6 MiB | 4 / 1 | 19.23 / 6.99 ms |
+
+These are short observations. The limit can be exceeded temporarily. A separate smoke test with a 2 MiB limit and the same 5,000-point requests on `387cec8` sampled 2.9 MiB.
+
+The paced runs each sent 600,000 points in about 60.08 seconds with no retries. The table shows p50 / p95 in milliseconds for 60 checks per query during the second half of each run.
+
+| Query | 64 MiB | 1 GiB default |
+|---|---:|---:|
+| Latest timestamp for one tag | 3.94 / 6.36 | 2.26 / 3.16 |
+| One tag, five seconds | 5.52 / 9.54 | 2.49 / 4.26 |
+| All tags, two seconds | 9.00 / 41.53 | 16.35 / 23.16 |
+
+The smaller index was slower on both single-tag queries. The all-tag query improved at the median but had a slower tail. These sequential runs cover a single UTC minute. They do not establish sustained throughput across day boundaries.
+
+### Recent single-tag reads on 0.7.0, December 31, 2026
+
+The regression reproduced on `d5a3743` with test instrumentation. The latest-value query read a slice even when the index held a newer point. Reading a short window could decode a whole row group's floating-point dictionary. Appends later in a sliced minute also triggered repeated rewrites as if they were corrections.
+
+The fix uses live indexed keys to narrow ordered reads, binary-searches the sorted slice summaries and limits floating-point dictionaries to about 16 KiB in new time-series files. Fresh slices track the last timestamp actually written. When the index contains only later points, they stay indexed until regular memory pressure calls for a move. On restart the server uses the conservative minute boundary from the existing manifest. No file conversion is required.
+
+In the [regression test](../api/slices.mjs), the newest point required one key and no Parquet reads, down from 61 keys and 348,287 bytes. A 50-point window crossing the slice boundary read 13,026 bytes instead of 348,287. The test also checks a correction, an older backfill, ascending order and an offset.
+
+The [optimized runs](../tests/evidence/recent-queries-070.jsonl) used the same Windows host and `node api/bench-slices.mjs --recent`. Each build ran at 1 GiB then 64 MiB, followed by the reverse order. Each run wrote 600,000 points in about 60 seconds with no retries. Each cell gives p50 / p95 in milliseconds for checks in the second half of a run. The first fixed 1 GiB run had 59 samples per query. All others had 60.
+
+| Build | Index | Pass | Latest timestamp | One tag, five seconds | All tags, two seconds |
+|---|---:|---:|---:|---:|---:|
+| Before | 64 MiB | 1 | 4.24 / 6.82 | 6.22 / 11.06 | 9.30 / 45.97 |
+| Before | 64 MiB | 2 | 4.36 / 6.43 | 6.31 / 10.88 | 8.90 / 52.51 |
+| Before | 1 GiB | 1 | 2.71 / 4.34 | 3.32 / 6.12 | 22.35 / 31.98 |
+| Before | 1 GiB | 2 | 2.73 / 4.87 | 3.67 / 6.19 | 22.61 / 31.07 |
+| Fixed | 64 MiB | 1 | 2.45 / 3.33 | 2.91 / 4.64 | 9.05 / 20.10 |
+| Fixed | 64 MiB | 2 | 2.38 / 3.11 | 3.06 / 4.17 | 9.61 / 16.67 |
+| Fixed | 1 GiB | 1 | 2.28 / 3.26 | 2.80 / 4.61 | 19.01 / 25.65 |
+| Fixed | 1 GiB | 2 | 2.43 / 3.69 | 2.67 / 4.63 | 18.72 / 24.28 |
+
+Both single-tag medians with slices beat the original 1 GiB control in both passes. With the fix on both sides, the latest-query ordering varied by pass. The five-second query still took 0.11 and 0.39 ms longer at the median with slices. The 1 GiB controls also got faster between builds, so the timings alone cannot isolate the effect of the code change.
+
+In the accelerated three-day workload the fixed build wrote all six million points at each limit without retries. At 64 MiB the sampled index peaked at 58.7 MiB and throughput was 101,835 points/s. At 1 GiB the peak was 820.1 MiB and throughput was 95,785 points/s. The day query went from seven files to one (8.26 to 4.14 ms) and from four files to one (10.13 to 4.99 ms), respectively.
+
 ## Standalone SCADA history, December 25, 2026
 
 The [read-only benchmark](../scripts/bench_scada.py) used 2,616,735,926 readings across 10,472 native Parquet segments on a single Windows host. Both builds used release dependencies and optimization level 1 for the MonsterDB crate. One local PostgreSQL connection fetched all result rows. Each successful query ran once to warm up and seven more times for the median. The server was restarted between builds. Timeouts stop a case on the first attempt, so the exact baseline times for those queries are unknown.

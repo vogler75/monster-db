@@ -9,6 +9,7 @@ const server = [
   "live",
   "data",
   "recovery",
+  "slices",
   "membership",
   "cluster-faults",
   "backup",
@@ -20,7 +21,7 @@ const server = [
   "active-faults",
 ]
 const reference = ["reference", "documents", "parquet", "gateway"]
-const bench = ["bench-series", "bench-json", "bench-ledger"]
+const bench = ["bench-series", "bench-json", "bench-ledger", "bench-checkpoints", "bench-slices"]
 const production = [
   "release",
   "backup",

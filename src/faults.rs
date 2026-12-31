@@ -53,6 +53,14 @@ pub const PAIR_ARCHIVE: u8 = 11;
 pub const ACTIVE_RECEIVE: u8 = 12;
 pub const GRAPH_CATALOG: u8 = 13;
 pub const GRAPH_ROW: u8 = 14;
+pub const SLICE_MERGED: u8 = 15;
+pub const SLICE_FULL: u8 = 16;
+// In one slice, stop after a specific numbered file. Use small files only
+// while this fault is armed, so regular benchmarks use production sizes.
+static SLICE_FILE: AtomicU8 = AtomicU8::new(0);
+pub fn slice_file() -> u8 {
+    SLICE_FILE.load(Ordering::Acquire)
+}
 pub fn arm(action: &str) -> bool {
     for (flag, on, off) in [
         (&SLOW_HASH, "slow-hash", "fast-hash"),
@@ -73,7 +81,17 @@ pub fn arm(action: &str) -> bool {
         CLOCK.store(offset, Ordering::Release);
         return true;
     }
+    if let Some(number) = action.strip_prefix("crash-slice-file-") {
+        let Ok(file @ 1..) = number.parse::<u8>() else {
+            return false;
+        };
+        ARMED.store(0, Ordering::Release);
+        SLICE_FILE.store(file, Ordering::Release);
+        return true;
+    }
     let code = match action {
+        "crash-slice-merge" => SLICE_MERGED,
+        "fail-slice-full" => SLICE_FULL,
         "crash-before-footer" => FOOTER,
         "crash-before-manifest" => MANIFEST,
         "crash-after-manifest" => PUBLISHED,
@@ -91,6 +109,7 @@ pub fn arm(action: &str) -> bool {
         "disarm" => 0,
         _ => return false,
     };
+    SLICE_FILE.store(0, Ordering::Release);
     ARMED.store(code, Ordering::Release);
     true
 }

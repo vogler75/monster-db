@@ -160,6 +160,8 @@ struct Partition {
     index: OrdMap<SharedKey, Entry>,
     dirty: OrdSet<SharedKey>,
     minutes: OrdMap<i64, OrdSet<SharedKey>>,
+    /// Earliest indexed timestamp, including corrections and tombstones.
+    first_indexed: Option<i64>,
     // One encoded tag tuple per occupied day and series. The same key
     // encoding is used in the ordered row index, ending in an eight-byte
     // sortable time. Late arrivals only add a prefix if it is new.
@@ -198,6 +200,7 @@ impl Partition {
         }
     }
     fn record_time(&mut self, key: &SharedKey, ts: i64) {
+        self.first_indexed = Some(self.first_indexed.map_or(ts, |t| t.min(ts)));
         self.minutes
             .entry(ts.div_euclid(MINUTE))
             .or_default()
@@ -292,10 +295,15 @@ impl Partition {
             }
         }
         let mut series = OrdSet::new();
+        self.first_indexed = None;
         let mut previous: &[u8] = &[];
         for k in self.index.keys() {
             let prefix = &k[..k.len() - 8];
             if prefix != previous || series.is_empty() {
+                // Keys of each series are in ascending time order.
+                if let Some(ts) = unsigned_time(k) {
+                    self.first_indexed = Some(self.first_indexed.map_or(ts, |t| t.min(ts)));
+                }
                 let shared = self.series.get(prefix).cloned();
                 series.insert(shared.unwrap_or_else(|| SharedKey::from(prefix)));
                 previous = prefix;
@@ -319,7 +327,7 @@ impl Partition {
     }
     fn slice(&self, ts: i64) -> Option<&Arc<Slice>> {
         let (_, slice) = self.cold.range(..=ts).next_back()?;
-        slice.covers(ts).then_some(slice)
+        (ts <= slice.latest).then_some(slice)
     }
     fn slices(&self, start: i64, end: i64) -> impl Iterator<Item = &Arc<Slice>> {
         self.cold
@@ -1016,12 +1024,47 @@ impl Table {
         if f.start > f.end {
             return None;
         }
+        let exact = f.series_range(&self.schema);
         let mut parts = self
             .parts
             .range(f.start.div_euclid(DAY)..=f.end.div_euclid(DAY));
         while let Some((_, part)) = if asc { parts.next() } else { parts.next_back() } {
             if cancel() {
                 return None;
+            }
+            // An indexed point supersedes any stored version of its key.
+            // Enough live keys alone prove a bound, even in a minute that
+            // also has a slice. Keep any closer stored rows in the scan.
+            if let Some((low, _)) = &exact {
+                let prefix = &low[..low.len() - 8];
+                if !f.matches_series(prefix) {
+                    return None;
+                }
+                let mut live = part
+                    .times(prefix, f.start, f.end)
+                    .filter(|(_, e)| !e.deleted());
+                let nth = need.saturating_sub(1);
+                if let Some((key, _)) = if asc {
+                    live.nth(nth)
+                } else {
+                    live.nth_back(nth)
+                } {
+                    let at = unsigned_time(key)?;
+                    // A late correction far inside history could open the
+                    // entire day. Let the summaries narrow that case below.
+                    let near = if asc {
+                        part.cold
+                            .get_min()
+                            .is_none_or(|(_, s)| at < s.meta.start.saturating_add(MINUTE))
+                    } else {
+                        part.cold
+                            .get_max()
+                            .is_none_or(|(_, s)| at > s.meta.end.saturating_sub(MINUTE))
+                    };
+                    if near {
+                        return Some(at);
+                    }
+                }
             }
             // Groups of stored rows count with the end of theirs that is
             // farther away. Some of their rows may be deleted or replaced.
@@ -1972,13 +2015,20 @@ impl Table {
         out
     }
     /// Slices with rows that have changed since, and the index memory of those.
-    pub(crate) fn changed_ranges(&self, day: i64) -> Vec<((i64, i64), usize)> {
+    pub(crate) fn changed_ranges(
+        &self,
+        day: i64,
+        include_appends: bool,
+    ) -> Vec<((i64, i64), usize)> {
         let Some(p) = self.parts.get(&day) else {
             return vec![];
         };
         let average = p.average();
         p.cold
             .values()
+            // Appends past the last stored point cannot replace a row.
+            // They still need a rewrite when the index reaches its high mark.
+            .filter(|s| include_appends || p.first_indexed.is_some_and(|t| t <= s.latest))
             .filter_map(|s| {
                 let (start, end) = (s.meta.start, s.meta.end);
                 let range = start.div_euclid(MINUTE)..=end.div_euclid(MINUTE);
@@ -2337,6 +2387,7 @@ impl Table {
                 p.live = current.live;
                 if self.schema.series && same {
                     p.minutes = current.minutes.clone();
+                    p.first_indexed = current.first_indexed;
                     p.series = current.series.clone();
                 }
                 self.parts.insert(day, next);

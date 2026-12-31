@@ -124,6 +124,20 @@ pub(crate) struct Footer {
     /// Position of the first row of each series in the file.
     offsets: Vec<usize>,
 }
+impl Footer {
+    /// The summary is in key order. An exact series can continue in
+    /// another file, but has at most one entry in this footer.
+    fn candidates(&self, exact: Option<&[u8]>) -> Range<usize> {
+        let all = &self.summary.series;
+        match exact {
+            None => 0..all.len(),
+            Some(prefix) => match all.binary_search_by(|s| s.prefix.as_slice().cmp(prefix)) {
+                Ok(i) => i..i + 1,
+                Err(_) => 0..0,
+            },
+        }
+    }
+}
 struct Cached {
     footer: Arc<Footer>,
     bytes: usize,
@@ -420,6 +434,9 @@ pub(crate) type Step = (i64, i64, usize);
 pub(crate) struct Slice {
     pub meta: Meta,
     pub blocks: Vec<Arc<Block>>,
+    /// Upper bound including tombstones. A fresh slice can end partway
+    /// through its final minute even though it owns the whole minute.
+    pub latest: i64,
     /// Rows before this time have been deleted, although the files have them.
     pub from: i64,
 }
@@ -429,6 +446,7 @@ impl Slice {
         Self {
             meta: self.meta.clone(),
             blocks: self.blocks.clone(),
+            latest: self.latest,
             from: self.from.max(before),
         }
     }
@@ -497,6 +515,9 @@ impl Slice {
         Ok(Self {
             meta: meta.clone(),
             blocks,
+            // The manifest stores whole minutes. Avoid opening every footer
+            // at startup just to recover the tighter in-memory bound.
+            latest: meta.end,
             from: meta.start,
         })
     }
@@ -531,7 +552,7 @@ impl Slice {
         emit: &mut dyn FnMut(Vec<Row>) -> Result<bool>,
     ) -> Result<bool> {
         let start = f.start.max(self.from);
-        if start > self.meta.end || f.end < start {
+        if start > self.latest || f.end < start {
             return Ok(true);
         }
         let exact = f.series_range(schema);
@@ -542,10 +563,8 @@ impl Slice {
         let mut out = vec![];
         for i in files {
             let footer = self.footer(i, schema)?;
-            let spans = spans(&footer, start, f.end, |prefix| match &exact {
-                Some((low, _)) => prefix == &low[..low.len() - 8],
-                None => f.matches_series(prefix),
-            });
+            let prefix = exact.as_ref().map(|(low, _)| &low[..low.len() - 8]);
+            let spans = spans(&footer, start, f.end, prefix, |p| f.matches_series(p));
             if spans.is_empty() {
                 continue;
             }
@@ -651,7 +670,7 @@ impl Slice {
     /// Whether any key lies within the bounds, including deleted ones.
     pub fn occupied(&self, schema: &Schema, start: i64, end: i64) -> Result<bool> {
         let start = start.max(self.from);
-        if start > self.meta.end || end < start {
+        if start > self.latest || end < start {
             return Ok(false);
         }
         let mut edge = false;
@@ -665,7 +684,7 @@ impl Slice {
         }
         for (i, block) in self.blocks.iter().enumerate().filter(|_| edge) {
             let footer = self.footer(i, schema)?;
-            let spans = spans(&footer, start, end, |_| true);
+            let spans = spans(&footer, start, end, None, |_| true);
             if spans.is_empty() {
                 continue;
             }
@@ -690,17 +709,19 @@ impl Slice {
         let mut out = vec![];
         let mut deleted = 0;
         let start = f.start.max(self.from);
-        if start > self.meta.end || f.end < start {
+        if start > self.latest || f.end < start {
             return Ok((out, 0));
         }
         let mut previous = vec![];
-        let files = match f.series_range(schema) {
-            Some((low, high)) => self.files(&low, &high),
+        let exact = f.series_range(schema);
+        let files = match &exact {
+            Some((low, high)) => self.files(low, high),
             None => 0..self.blocks.len(),
         };
         for i in files {
             let footer = self.footer(i, schema)?;
-            for s in &footer.summary.series {
+            let prefix = exact.as_ref().map(|(low, _)| &low[..low.len() - 8]);
+            for s in &footer.summary.series[footer.candidates(prefix)] {
                 if !f.matches_series(&s.prefix) {
                     continue;
                 }
@@ -727,12 +748,14 @@ fn spans(
     footer: &Footer,
     start: i64,
     end: i64,
+    exact: Option<&[u8]>,
     matches: impl Fn(&[u8]) -> bool,
 ) -> Vec<(Range<usize>, usize)> {
-    let series = footer.summary.series.iter().zip(&footer.offsets);
-    series
-        .enumerate()
-        .filter_map(|(i, (s, &first))| {
+    footer
+        .candidates(exact)
+        .filter_map(|i| {
+            let s = &footer.summary.series[i];
+            let first = footer.offsets[i];
             let span = s.span(start, end);
             (!span.is_empty() && matches(&s.prefix))
                 .then(|| (first + span.start..first + span.end, i))
@@ -789,7 +812,7 @@ impl<'a> Cursor<'a> {
                     return Ok(());
                 };
                 let footer = self.slice.footer(self.file, self.schema)?;
-                let spans = spans(&footer, self.start, self.end, |_| true);
+                let spans = spans(&footer, self.start, self.end, None, |_| true);
                 self.file += 1;
                 if !spans.is_empty() {
                     self.reader = Some(Reader::open(
@@ -829,6 +852,8 @@ impl<'a> Cursor<'a> {
 
 /// Writes one slice from rows in strictly ascending key order.
 pub(crate) struct Builder<'a> {
+    #[cfg(feature = "test-controls")]
+    crash_file: u8,
     dir: &'a Path,
     schema: &'a Schema,
     meta: Meta,
@@ -837,11 +862,14 @@ pub(crate) struct Builder<'a> {
     first: Vec<u8>,
     summary: Summary,
     minutes: BTreeMap<i64, (u32, u32)>,
+    latest: i64,
     last: Vec<u8>,
 }
 impl<'a> Builder<'a> {
     pub fn new(dir: &'a Path, schema: &'a Schema, range: (i64, i64), height: u64) -> Self {
         Self {
+            #[cfg(feature = "test-controls")]
+            crash_file: crate::faults::slice_file(),
             dir,
             schema,
             meta: Meta {
@@ -857,18 +885,22 @@ impl<'a> Builder<'a> {
             first: vec![],
             summary: Summary::default(),
             minutes: BTreeMap::new(),
+            latest: i64::MIN,
             last: vec![],
         }
     }
     pub fn append(&mut self, mut items: &[DiskRow<'_>]) -> Result<()> {
+        let limit = FILE_ROWS;
+        #[cfg(feature = "test-controls")]
+        let limit = if self.crash_file > 0 { 1000 } else { limit };
         while !items.is_empty() {
             // Only close a full file once more rows follow. The last file has
             // to describe the whole slice.
-            let full = |w: &SegmentWriter| w.rows >= FILE_ROWS || w.size() >= FILE_BYTES;
+            let full = |w: &SegmentWriter| w.rows >= limit || w.size() >= FILE_BYTES;
             if self.writer.as_ref().is_some_and(full) {
                 self.close(vec![])?;
             }
-            let room = FILE_ROWS - self.writer.as_ref().map_or(0, |w| w.rows);
+            let room = limit - self.writer.as_ref().map_or(0, |w| w.rows);
             let (now, rest) = items.split_at(room.min(items.len()));
             for item in now {
                 self.describe(item)?;
@@ -931,6 +963,7 @@ impl<'a> Builder<'a> {
     }
     fn end_series(&mut self) {
         if let (Some(s), Some(ts)) = (self.summary.series.last_mut(), unsigned_time(&self.last)) {
+            self.latest = self.latest.max(ts);
             s.times.push(ts);
         }
     }
@@ -944,7 +977,15 @@ impl<'a> Builder<'a> {
         summary.height = self.meta.height;
         let data = rmp_serde::to_vec(&summary).map_err(Error::internal)?;
         let entry = KeyValue::new(SUMMARY.into(), BASE.encode(data));
+        #[cfg(feature = "test-controls")]
+        if crate::faults::take(crate::faults::SLICE_FULL) {
+            return Err(Error::internal(std::io::ErrorKind::StorageFull));
+        }
         let block = writer.finish(self.dir, self.schema, Some(entry))?;
+        #[cfg(feature = "test-controls")]
+        if self.blocks.len() + 1 == usize::from(self.crash_file) {
+            std::process::exit(86);
+        }
         self.meta.files.push(File {
             segment: block.meta.clone(),
             first: std::mem::take(&mut self.first),
@@ -958,6 +999,7 @@ impl<'a> Builder<'a> {
         self.close(minutes.into_iter().map(|(m, n)| (m, n.0, n.1)).collect())?;
         Ok((!self.blocks.is_empty()).then_some(Slice {
             from: self.meta.start,
+            latest: self.latest,
             meta: self.meta,
             blocks: self.blocks,
         }))
