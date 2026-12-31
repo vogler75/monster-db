@@ -93,6 +93,22 @@ await testLab(
         ["oid", "oid", "nspname"]
       )
       assert.deepEqual(schema.rows.find((r) => r[2] === "public").slice(0, 2), [2200, 2200])
+      const conversions = await pg.query(`SELECT oid, conname, connamespace, conowner, conforencoding,
+          contoencoding, conproc, condefault FROM pg_catalog.pg_conversion`)
+      assert.deepEqual(conversions.rows, [])
+      assert.deepEqual(
+        conversions.fields.map((f) => [f.name, f.dataTypeID]),
+        [
+          ["oid", 23],
+          ["conname", 25],
+          ["connamespace", 23],
+          ["conowner", 23],
+          ["conforencoding", 23],
+          ["contoencoding", 23],
+          ["conproc", 23],
+          ["condefault", 16],
+        ]
+      )
       assert.equal(
         (await pg.query("SELECT db.oid,db.* FROM pg_catalog.pg_database db WHERE datname=$1", ["lab"]))
           .rows[0].datname,

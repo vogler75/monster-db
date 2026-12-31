@@ -497,6 +497,9 @@ impl Catalog<'_> {
             "pg_publication_rel" => "oid:i prpubid:i prrelid:i prattrs prqual",
             "pg_publication_namespace" => "oid:i pnpubid:i pnnspid:i",
             "pg_collation" => "oid:i collname collnamespace:i collencoding:i collcollate collctype",
+            "pg_conversion" => {
+                "oid:i conname connamespace:i conowner:i conforencoding:i contoencoding:i conproc:i condefault:b"
+            }
             "pg_extension" => "oid:i extname extowner:i extnamespace:i extversion",
             "pg_views" => {
                 for (s, _) in views() {
