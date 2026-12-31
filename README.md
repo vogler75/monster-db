@@ -12,7 +12,7 @@
 
 ## Start a local database
 
-**Version 0.6.1** · [Release notes and upgrade steps](docs/operations.md#upgrading-to-061) · Rust 1.95+ · Native compiler toolchain · CMake
+**Version 0.7.0** · [Release notes and upgrade steps](docs/operations.md#upgrading-to-07) · Rust 1.95+ · Native compiler toolchain · CMake
 
 Download a [GitHub release](https://github.com/vogler75/monster-db/releases) for Debian amd64 or Windows x86-64. See [release builds](docs/testing.md#github-releases) for tag and verification instructions.
 

@@ -74,6 +74,22 @@ DROP DATABASE IF EXISTS staging;
 
 Update all nodes of a cluster before the first use. Version 0.2.0 and earlier cannot read this change from the replication log.
 
+## Upgrading to 0.7
+
+MonsterDB **0.7.0** runs the sessions, queues, retained messages and users of [MonsterMQ and MonsterMQ Edge](monstermq.md) over the PostgreSQL interface.
+
+| Area | New in 0.7.0 |
+|---|---|
+| Tables | [Defaults, increasing numbers, checks, foreign keys and secondary indexes](compatibility.md#column-rules-and-indexes), and the types `BYTEA`, `TEXT[]` and `BIGINT[]` |
+| SQL | `INSERT ... ON CONFLICT`, table changes inside transactions, `to_char`, `convert_from` and binary `COPY ... FROM STDIN` |
+| Transactions | After a [concurrent change](compatibility.md#concurrent-changes), MonsterDB runs the statements again instead of failing at once. |
+| Time series | [Delete old points by time](compatibility.md#deleting-old-points). |
+| Memory | Deleted keys leave the memory, and [a limit for ordinary tables](#memory-for-ordinary-tables), `storage.table_memory_bytes`. |
+
+**You may not be able to go back.** Once you use one of the new features or delete from an ordinary table, an older version cannot open the data any more. In a majority cluster, the first write is enough. Take a [verified backup](#backup-and-restore) before the upgrade.
+
+From 0.6.x, keep your configuration and data directories. Stop all nodes, install [the same version on every node](#one-version-on-all-nodes) and restart without `--bootstrap`. From 0.5.x or earlier, also read the [0.6 notes](#upgrading-to-06) below.
+
 ## Upgrading to 0.6.1
 
 MonsterDB **0.6.1** writes fewer and larger Parquet files and makes them easier to browse.

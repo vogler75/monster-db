@@ -4,6 +4,8 @@
 
 ## What works today
 
+You need MonsterDB 0.7.0 or newer, MonsterMQ 1.8.39 or newer, and MonsterMQ Edge 0.1.23 or newer.
+
 There are two brokers, the core broker MonsterMQ and the smaller MonsterMQ Edge. Their PostgreSQL stores create their tables and run their statements without changes, with these exceptions. Give each broker a database of its own, because their queue tables differ.
 
 | Store | State |
