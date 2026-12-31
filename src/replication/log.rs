@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
@@ -294,26 +294,37 @@ impl Disk {
     }
     pub fn write<T: Serialize>(&self, key: &str, value: &T) -> io::Result<()> {
         let bytes = encode(value)?;
-        self.update(|t| {
+        let _elapsed = self.update(|t| {
             t.open_table(META)
                 .map_err(err)?
                 .insert(key, bytes.as_slice())
                 .map_err(err)?;
             Ok(())
-        })
+        })?;
+        #[cfg(feature = "test-controls")]
+        if key == "committed" {
+            crate::scan_stats::position_sync(_elapsed);
+        }
+        Ok(())
     }
-    fn update(&self, f: impl FnOnce(&redb::WriteTransaction) -> io::Result<()>) -> io::Result<()> {
+    fn update(
+        &self,
+        f: impl FnOnce(&redb::WriteTransaction) -> io::Result<()>,
+    ) -> io::Result<Duration> {
         let mut tx = self.db.begin_write().map_err(err)?;
         tx.set_durability(Durability::Immediate).map_err(err)?;
         f(&tx)?;
         let start = Instant::now();
         tx.commit().map_err(err)?;
+        let elapsed = start.elapsed();
+        #[cfg(feature = "test-controls")]
+        crate::scan_stats::log_sync(elapsed);
         let mut samples = self.latency.lock();
         if samples.len() >= 1024 {
             samples.pop_front();
         }
-        samples.push_back(start.elapsed().as_secs_f64() * 1000.);
-        Ok(())
+        samples.push_back(elapsed.as_secs_f64() * 1000.);
+        Ok(elapsed)
     }
     fn last(&self) -> io::Result<LogState<Types>> {
         let tx = self.db.begin_read().map_err(err)?;

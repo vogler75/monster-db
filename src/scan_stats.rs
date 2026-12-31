@@ -9,6 +9,7 @@ use std::{
     fs::File,
     io::{BufReader, Read},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
 };
 
 static RECORD: AtomicBool = AtomicBool::new(false);
@@ -18,6 +19,22 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+static LOG_SYNCS: AtomicU64 = AtomicU64::new(0);
+static LOG_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+static POSITION_SYNCS: AtomicU64 = AtomicU64::new(0);
+static POSITION_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+
+// Count successful immediate redb commits. Position-only transactions are
+// a subset. Timing includes redb's commit work as well as the disk flush.
+pub fn log_sync(elapsed: Duration) {
+    LOG_SYNCS.fetch_add(1, Ordering::Relaxed);
+    LOG_SYNC_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+}
+pub fn position_sync(elapsed: Duration) {
+    POSITION_SYNCS.fetch_add(1, Ordering::Relaxed);
+    POSITION_SYNC_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+}
+
 static STATS: Mutex<Stats> = Mutex::new(Stats {
     scanned: 0,
     returned: 0,
@@ -76,6 +93,10 @@ pub fn usage(disk: &Disk) -> std::io::Result<Value> {
         json!({"rssBytes":p.memory(),"cpuMs":p.accumulated_cpu_time(),
         "ioWriteBytes":p.disk_usage().total_written_bytes,"ioReadBytes":p.disk_usage().total_read_bytes,
         "logBytesAppended":disk.log_bytes_appended.load(Ordering::Relaxed),
+        "logSyncs":LOG_SYNCS.load(Ordering::Relaxed),
+        "logSyncNs":LOG_SYNC_NS.load(Ordering::Relaxed),
+        "positionSyncs":POSITION_SYNCS.load(Ordering::Relaxed),
+        "positionSyncNs":POSITION_SYNC_NS.load(Ordering::Relaxed),
         "parquetBytesWritten":WRITTEN_TOTAL.load(Ordering::Relaxed),
         "parquetFilesPublished":PUBLISHED.load(Ordering::Relaxed),
         "parquetSyncs":PUBLISHED.load(Ordering::Relaxed) * SYNCS_PER_FILE}),
