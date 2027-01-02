@@ -12,6 +12,7 @@ use crate::{
     schema::DAY,
     table::{MergedFiles, Merging, Table},
 };
+use chrono::Datelike;
 use std::{
     collections::{BTreeMap, HashMap},
     ops::RangeInclusive,
@@ -25,7 +26,7 @@ use std::{
 use tokio::time::sleep;
 
 /// Most work of one job. The rest needs another one.
-const MAX_BYTES: u64 = 1 << 30;
+const MAX_BYTES: u64 = 8 << 30;
 const MAX_GROUPS: usize = 256;
 /// Written files that may wait for a checkpoint.
 const STAGED_BYTES: u64 = 256 << 20;
@@ -51,6 +52,52 @@ impl Mode {
             .into_iter()
             .find(|m| m.name() == name)
             .ok_or_else(|| Error::invalid("unknown compaction mode"))
+    }
+}
+
+/// The uploads of a file begin in the same UTC period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Period {
+    Day,
+    Month,
+    Year,
+}
+impl Period {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "DAY" => Ok(Self::Day),
+            "MONTH" => Ok(Self::Month),
+            "YEAR" => Ok(Self::Year),
+            _ => Err(Error::invalid("unknown compaction period")),
+        }
+    }
+    /// The same number for all times of one period.
+    fn of(self, time: i64) -> i64 {
+        let date = chrono::DateTime::from_timestamp_nanos(time);
+        match self {
+            Self::Day => time.div_euclid(DAY),
+            Self::Month => i64::from(date.year()) * 12 + i64::from(date.month0()),
+            Self::Year => date.year().into(),
+        }
+    }
+}
+/// How many uploads become one file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Target {
+    /// Stored size of the uploads in one file.
+    pub bytes: u64,
+    pub period: Option<Period>,
+}
+impl Target {
+    pub const MIN: u64 = 16 << 20;
+    pub const MAX: u64 = 512 << 20;
+}
+impl Default for Target {
+    fn default() -> Self {
+        Self {
+            bytes: 128 << 20,
+            period: None,
+        }
     }
 }
 
@@ -126,6 +173,7 @@ impl Plan {
 struct Open {
     files: Vec<(i64, String)>,
     uploads: usize,
+    period: Option<i64>,
     /// Size of the uploads, and of the files that they are in now.
     size: u64,
     bytes: u64,
@@ -136,6 +184,7 @@ pub(crate) fn plan(
     state: &State,
     table: &Table,
     mode: Mode,
+    target: Target,
     within: Option<&RangeInclusive<i64>>,
     today: i64,
 ) -> Result<Plan> {
@@ -164,12 +213,15 @@ pub(crate) fn plan(
                 } else {
                     let uploads = run.uploads();
                     let size = uploads.iter().map(|m| m.segment.size).sum::<u64>();
+                    let period = target.period.map(|p| p.of(run.meta.start));
                     if open.uploads + uploads.len() > merge::MAX_UPLOADS
-                        || open.size + size > merge::MAX_BYTES
+                        || open.size + size > target.bytes
+                        || open.period != period
                     {
                         plan.close(&mut open);
                     }
                     open.files.push((run.meta.start, segment.hash.clone()));
+                    open.period = period;
                     open.uploads += uploads.len();
                     open.size += size;
                     open.bytes += segment.size;
@@ -365,7 +417,7 @@ fn write(
         crate::faults::slow_compact();
         let share = u128::from(group.bytes) * u128::from(done) / u128::from(total.max(1));
         let share = (share as u64).min(group.bytes);
-        progress.bytes.store(before + share, Ordering::Release);
+        progress.bytes.fetch_max(before + share, Ordering::AcqRel);
         if progress.cancelled.load(Ordering::Acquire) || store.slices.is_closed() {
             return Err(cancelled());
         }

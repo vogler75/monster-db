@@ -15,22 +15,40 @@ use datafusion::arrow::{
     row::{RowConverter, SortField},
 };
 use parquet::{
-    arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+    arrow::{
+        ArrowWriter,
+        arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
+        arrow_writer::{ArrowColumnChunk, ArrowRowGroupWriterFactory, compute_leaves},
+    },
     file::metadata::KeyValue,
 };
+use rayon::prelude::*;
 use std::{
     fs::File,
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-/// Stored size of the uploads in one file.
-pub(crate) const MAX_BYTES: u64 = 64 << 20;
 pub(crate) const MAX_UPLOADS: usize = 1024;
 /// Small uploads are sorted together up to this number of rows. Larger ones stay
 /// apart, so that a short time range still reads only a part of the file.
 const SORT_ROWS: usize = 1 << 16;
+/// A row group ends earlier if its values need more memory than this.
+const GROUP_BYTES: usize = 16 << 20;
+/// Uploads that are processed at the same time. Most of the processor remains
+/// available for queries and writes, and a few uploads fit into memory.
+const MAX_THREADS: usize = 4;
+fn threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / 4).clamp(1, MAX_THREADS)
+}
+
+/// Told about finished rows and their total. An error ends the work.
+type Step<'a> = dyn Fn(u64, u64) -> Result<()> + Sync + 'a;
 
 /// Pinned files of consecutive uploads.
 pub(crate) struct Merging {
@@ -48,8 +66,15 @@ impl MergedRun {
 }
 
 /// Rows and the sum of their hashes, which does not depend on their order.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Tally(u64, u128);
+impl std::iter::Sum for Tally {
+    fn sum<I: Iterator<Item = Self>>(all: I) -> Self {
+        all.fold(Self::default(), |a, b| {
+            Self(a.0 + b.0, a.1.wrapping_add(b.1))
+        })
+    }
+}
 struct Rows {
     format: RowConverter,
     tally: Tally,
@@ -67,11 +92,9 @@ impl Rows {
         let rows = self.format.convert_columns(batch.columns());
         let hasher = BuildHasherDefault::<DefaultHasher>::default();
         for row in &rows.map_err(Error::internal)? {
-            let low = hasher.hash_one((0u8, row.as_ref()));
-            let high = hasher.hash_one((1u8, row.as_ref()));
-            let hash = u128::from(high) << 64 | u128::from(low);
             self.tally.0 += 1;
-            self.tally.1 = self.tally.1.wrapping_add(hash);
+            let hash = hasher.hash_one(row.as_ref());
+            self.tally.1 = self.tally.1.wrapping_add(hash.into());
         }
         Ok(())
     }
@@ -84,9 +107,45 @@ fn sorted(schema: &Schema, batches: &[RecordBatch]) -> Result<RecordBatch> {
     let fields = keys.iter().map(|k| SortField::new(k.data_type().clone()));
     let format = RowConverter::new(fields.collect()).map_err(Error::internal)?;
     let keys = format.convert_columns(&keys).map_err(Error::internal)?;
+    if keys.iter().is_sorted() {
+        return Ok(all);
+    }
     let mut order = (0..all.num_rows() as u32).collect::<Vec<_>>();
     order.sort_by(|&a, &b| keys.row(a as usize).cmp(&keys.row(b as usize)));
     take_record_batch(&all, &UInt32Array::from(order)).map_err(Error::internal)
+}
+
+/// Uploads that share row groups, encoded for the new file.
+struct Part {
+    tally: Tally,
+    groups: Vec<Vec<ArrowColumnChunk>>,
+}
+/// Row groups like those of the other files of a table.
+fn encoded(
+    format: &ArrowRowGroupWriterFactory,
+    all: &RecordBatch,
+) -> Result<Vec<Vec<ArrowColumnChunk>>> {
+    let bytes = all.get_array_memory_size() / all.num_rows().max(1);
+    let most = (GROUP_BYTES / bytes.max(1)).clamp(1, Options::default().rows);
+    let mut groups = vec![];
+    for start in (0..all.num_rows()).step_by(most) {
+        let batch = all.slice(start, most.min(all.num_rows() - start));
+        let writers = format.create_column_writers(groups.len());
+        let mut writers = writers.map_err(Error::internal)?;
+        let mut next = writers.iter_mut();
+        for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+            for leaf in compute_leaves(field, column).map_err(Error::internal)? {
+                let writer = next.next();
+                let writer = writer.ok_or_else(|| Error::internal("missing column writer"))?;
+                writer.write(&leaf).map_err(Error::internal)?;
+            }
+        }
+        let chunks = writers
+            .into_iter()
+            .map(|w| w.close().map_err(Error::internal));
+        groups.push(chunks.collect::<Result<_>>()?);
+    }
+    Ok(groups)
 }
 
 impl Merging {
@@ -96,7 +155,7 @@ impl Merging {
     }
     /// Write all rows and read them back. The uploads cannot be recovered from
     /// the new file, so it must have the same rows before it takes their place.
-    pub fn run(self, dir: &Path, step: &dyn Fn(u64, u64) -> Result<()>) -> Result<MergedRun> {
+    pub fn run(self, dir: &Path, step: &Step) -> Result<MergedRun> {
         let schema = &self.table.schema;
         let columns = (0..schema.columns.len()).collect::<Vec<_>>();
         let fields = schema.columns.iter();
@@ -108,15 +167,28 @@ impl Merging {
         // Writing and reading back count as one half each.
         let total = 2 * rows as u64;
 
+        let done = AtomicU64::new(0);
+        let step = |rows: usize| {
+            let rows = rows as u64;
+            step(done.fetch_add(rows, Ordering::AcqRel) + rows, total)
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads())
+            .thread_name(|i| format!("merge-{i}"))
+            .build()
+            .map_err(Error::internal)?;
+
         let tmp = storage::stage(dir).map_err(Error::internal)?;
         let file = tmp.as_file().try_clone().map_err(Error::internal)?;
         let props = storage::properties(schema, &Options::default()).build();
-        let mut writer =
+        let writer =
             ArrowWriter::try_new(file, arrow.clone(), Some(props)).map_err(Error::internal)?;
-        let mut input = Rows::new(&arrow)?;
+        // Encoded beside each other, written in the order of the uploads.
+        let (mut writer, format) = writer.into_serialized_writer().map_err(Error::internal)?;
         for run in self.table.runs.values() {
             run.block.confirm()?;
         }
+        let mut parts = vec![];
         let mut left = &uploads[..];
         while !left.is_empty() {
             let mut count = 0;
@@ -127,44 +199,81 @@ impl Merging {
             let n = left.iter().take_while(fits).count().max(1);
             let part;
             (part, left) = left.split_at(n);
+            parts.push(part);
+        }
+        let read = |part: &&[Meta]| -> Result<Part> {
             let filter = Filter {
                 start: part[0].start,
-                end: part[n - 1].end,
+                end: part[part.len() - 1].end,
                 ..Default::default()
             };
+            let mut input = Rows::new(&arrow)?;
             let mut batches = vec![];
             self.table.bulk_batches(&filter, &columns, |batch| {
                 input.add(&batch)?;
-                step(input.tally.0, total)?;
+                step(batch.num_rows())?;
                 batches.push(batch);
                 Ok(true)
             })?;
             if batches.is_empty() {
                 return Err(Error::internal("upload without rows"));
             }
-            let batch = sorted(schema, &batches)?;
-            writer.write(&batch).map_err(Error::internal)?;
-            writer.flush().map_err(Error::internal)?;
+            let all = sorted(schema, &batches)?;
+            drop(batches);
+            Ok(Part {
+                tally: input.tally,
+                groups: encoded(&format, &all)?,
+            })
+        };
+        let mut input = vec![];
+        for parts in parts.chunks(pool.current_num_threads()) {
+            let parts = pool.install(|| parts.par_iter().map(read).collect::<Result<Vec<_>>>())?;
+            for part in parts {
+                input.push(part.tally);
+                for columns in part.groups {
+                    let mut group = writer.next_row_group().map_err(Error::internal)?;
+                    for column in columns {
+                        let added = column.append_to_row_group(&mut group);
+                        added.map_err(Error::internal)?;
+                    }
+                    group.close().map_err(Error::internal)?;
+                }
+            }
         }
-        if input.tally.0 != rows as u64 {
+        let input = input.into_iter().sum::<Tally>();
+        if input.0 != rows as u64 {
             return Err(Error::internal("uploads have another number of rows"));
         }
         let note = KeyValue::new(MERGED.to_owned(), "uploads-v1".to_owned());
         writer.append_key_value_metadata(note);
         writer.close().map_err(Error::internal)?;
 
-        let mut output = Rows::new(&arrow)?;
-        let copy = File::open(tmp.path()).map_err(Error::internal)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(copy).map_err(Error::internal)?;
-        if reader.schema().fields() != arrow.fields() {
+        let open = || File::open(tmp.path()).map_err(Error::internal);
+        let footer = ArrowReaderMetadata::load(&open()?, Default::default());
+        let footer = footer.map_err(Error::internal)?;
+        if footer.schema().fields() != arrow.fields() {
             return Err(Error::internal("merged file has other columns"));
         }
-        let reader = reader.with_batch_size(8192).build();
-        for batch in reader.map_err(Error::internal)? {
-            output.add(&batch.map_err(Error::internal)?)?;
-            step(rows as u64 + output.tally.0, total)?;
-        }
-        if output.tally != input.tally {
+        let check = |groups: &[usize]| -> Result<Tally> {
+            let mut output = Rows::new(&arrow)?;
+            let reader =
+                ParquetRecordBatchReaderBuilder::new_with_metadata(open()?, footer.clone())
+                    .with_row_groups(groups.to_vec())
+                    .with_batch_size(8192)
+                    .build();
+            for batch in reader.map_err(Error::internal)? {
+                let batch = batch.map_err(Error::internal)?;
+                output.add(&batch)?;
+                step(batch.num_rows())?;
+            }
+            Ok(output.tally)
+        };
+        let groups = (0..footer.metadata().num_row_groups()).collect::<Vec<_>>();
+        let output = pool.install(|| {
+            let parts = groups.par_chunks(16).map(check);
+            parts.collect::<Result<Vec<_>>>()
+        })?;
+        if output.into_iter().sum::<Tally>() != input {
             return Err(Error::internal("merged file has other rows"));
         }
         let segment = Segment {

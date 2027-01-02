@@ -391,8 +391,10 @@
   },
   "CompactionPreview": {
     "id": "tbl-series",
-    "mode": "MERGE_CHECKPOINTS",
-    "within": "2026-09"
+    "mode": "MERGE_BULK",
+    "within": "2026",
+    "maxFileBytes": "268435456",
+    "filePeriod": "MONTH"
   },
   "StartCompaction": {
     "planId": "plan-1-example",

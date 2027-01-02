@@ -138,6 +138,16 @@ async function single(lab, n) {
   assert.deepEqual([plan.groups, plan.filesBefore, plan.filesAfter], [1, "6", "1"])
   await refused(n, "StartCompaction", { planId: "plan-1-unknown", requestId: "x" }, "REVISION_CONFLICT")
   await refused(n, "CompactionPreview", { id: history, mode: "MERGE_BULK", within: "2025-13" }, "22023")
+  const sized = (mode, options) => ({ id: history, mode, ...options })
+  for (const wrong of [
+    sized("MERGE_BULK", { maxFileBytes: "1000" }),
+    sized("MERGE_BULK", { maxFileBytes: String(2 ** 30) }),
+    sized("MERGE_CHECKPOINTS", { maxFileBytes: String(2 ** 26) }),
+    sized("MERGE_CHECKPOINTS", { filePeriod: "DAY" }),
+  ])
+    await refused(n, "CompactionPreview", wrong, "22023")
+  const yearly = sized("MERGE_BULK", { maxFileBytes: String(2 ** 29), filePeriod: "YEAR" })
+  assert.equal((await call(n, "CompactionPreview", yearly)).groups, 1)
   assert.equal(await count(n, history), 6)
   const originals = (await listed(n, history)).items.map((f) => f.fileName)
 

@@ -117,6 +117,22 @@ pub(super) async fn preview(app: &App, id: &Identity, args: &J) -> Result<J> {
     let state = app.node.read().await?;
     let index = state.index;
     let user = id.clone();
+    let mut size = compact::Target::default();
+    if mode != Mode::MergeBulk && !(args["maxFileBytes"].is_null() && args["filePeriod"].is_null())
+    {
+        return Err(Error::invalid(
+            "only merged uploads have a file size and a file period",
+        ));
+    }
+    if let Some(bytes) = args["maxFileBytes"].as_str() {
+        let bytes = bytes.parse().ok();
+        let range = compact::Target::MIN..=compact::Target::MAX;
+        size.bytes = bytes
+            .filter(|b| range.contains(b))
+            .ok_or_else(|| Error::invalid("maxFileBytes must be between 16777216 and 536870912"))?;
+    }
+    let period = args["filePeriod"].as_str().map(compact::Period::parse);
+    size.period = period.transpose()?;
     let (target, plan) = tokio::task::spawn_blocking(move || {
         let (db, table) = catalog::find_table(&state, &user, &raw)?;
         if crate::archive::mounted(db).is_some_and(|a| a.catalog.schema.id == raw) {
@@ -125,7 +141,7 @@ pub(super) async fn preview(app: &App, id: &Identity, args: &J) -> Result<J> {
             ));
         }
         let today = value::now().div_euclid(DAY);
-        let plan = compact::plan(&state, table, mode, days.as_ref(), today)?;
+        let plan = compact::plan(&state, table, mode, size, days.as_ref(), today)?;
         let target = Target {
             owner: user.id,
             db: db.name.clone(),

@@ -21,6 +21,9 @@ const modes = {
   MERGE_CHECKPOINTS: "Merge checkpoint files",
   MERGE_BULK: "Merge bulk uploads",
 }
+const mib = 1024 * 1024
+const sizes = [64, 128, 256, 512].map((n) => [String(n * mib), "up to " + n + " MiB"])
+const periods = { "": "of any period", DAY: "per day", MONTH: "per month", YEAR: "per year" }
 const reasons = {
   SINGLE: "without another file to combine with",
   CURRENT_DAY: "of the current day, which still receives rows",
@@ -41,26 +44,50 @@ export function combineFiles(id, reload) {
   let period = null,
     series = false,
     request = null,
-    run = 0
+    run = 0,
+    previews = 0
   const scope = span("muted")
+  // An answer for an earlier choice can still be on its way.
+  const forget = () => {
+    previews++
+    plan.replaceChildren()
+  }
   const choice = select(Object.entries(modes), "MERGE_CHECKPOINTS", {
     "aria-label": "Combine files",
-    onchange: () => plan.replaceChildren(),
+    onchange: () => {
+      target.hidden = choice.value !== "MERGE_BULK"
+      forget()
+    },
   })
+  const size = select(sizes, String(128 * mib), {
+    "aria-label": "Merged file size",
+    onchange: forget,
+  })
+  const each = select(Object.entries(periods), "", {
+    "aria-label": "Merged file period",
+    onchange: forget,
+  })
+  const target = div("compaction-target", note("into files"), size, each)
+  target.hidden = true
   const plan = div("compaction-plan")
   const status = div("compaction-job")
   status.setAttribute("role", "status")
   const panel = div(
     "compaction",
-    div("compaction-head", choice, scope, button("Preview", preview, "search", "small")),
+    div("compaction-head", choice, scope, target, button("Preview", preview, "search", "small")),
     plan,
     status
   )
   async function preview() {
     const within = series ? period : null
-    const found = (await api("CompactionPreview", { id, mode: choice.value, within })).previewCompaction
-    // The period or the mode can have changed while this was on its way.
-    if (found.within !== (series ? period : null) || found.mode !== choice.value) return
+    const options = { mode: choice.value, within }
+    if (choice.value === "MERGE_BULK") {
+      options.maxFileBytes = size.value
+      options.filePeriod = each.value || null
+    }
+    const asked = ++previews
+    const found = (await api("CompactionPreview", { id, ...options })).previewCompaction
+    if (asked !== previews) return
     const skipped = found.skipped.map((s) => note(files(s.files) + " " + (reasons[s.reason] || s.reason)))
     plan.replaceChildren(
       ...[
@@ -172,7 +199,7 @@ export function combineFiles(id, reload) {
     panel,
     // The period of the file list limits the work too.
     show(within, dated) {
-      if (within !== period) plan.replaceChildren()
+      if (within !== period) forget()
       period = within
       series = dated
       scope.textContent = dated

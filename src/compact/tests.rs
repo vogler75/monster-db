@@ -54,7 +54,7 @@ fn purge(s: &mut State, before: i64) -> u64 {
     change(s, purge).unwrap()
 }
 fn choose(s: &State, mode: Mode) -> Plan {
-    plan(s, table(s), mode, None, 100).unwrap()
+    plan(s, table(s), mode, Target::default(), None, 100).unwrap()
 }
 /// Write the file of one group, as a job does beside other work.
 fn work(s: &State, group: &Group, dir: &Path) -> Done {
@@ -206,7 +206,15 @@ fn only_past_days_in_the_chosen_period_are_merged() {
     }
     let groups = |within: Option<RangeInclusive<i64>>, today| {
         let t = table(&s);
-        let plan = plan(&s, t, Mode::MergeCheckpoints, within.as_ref(), today).unwrap();
+        let plan = plan(
+            &s,
+            t,
+            Mode::MergeCheckpoints,
+            Target::default(),
+            within.as_ref(),
+            today,
+        )
+        .unwrap();
         (plan.groups.len(), plan.files(), plan.skipped)
     };
     assert_eq!(groups(None, 9), (4, 12, BTreeMap::new()));
@@ -243,7 +251,17 @@ fn ordinary_tables_merge_as_a_whole() {
     delete(&mut s, &first);
     save(&mut s, dir.path());
     let t = table(&s);
-    assert!(plan(&s, t, Mode::MergeCheckpoints, Some(&(0..=1)), 9).is_err());
+    assert!(
+        plan(
+            &s,
+            t,
+            Mode::MergeCheckpoints,
+            Target::default(),
+            Some(&(0..=1)),
+            9
+        )
+        .is_err()
+    );
     let plan = choose(&s, Mode::MergeCheckpoints);
     assert_eq!(plan.files(), 5);
     let before = rows(&s);
@@ -579,11 +597,15 @@ fn a_damaged_upload_is_never_merged() {
 fn merged_files_are_bounded_by_the_size_of_their_uploads() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = uploaded(dir.path(), 130, 10);
-    let sizes = |s: &State| {
-        let groups = choose(s, Mode::MergeBulk).groups;
+    let split = |s: &State, mib: u64, period| {
+        let bytes = mib << 20;
+        let target = Target { bytes, period };
+        let groups = plan(s, table(s), Mode::MergeBulk, target, None, 100)
+            .unwrap()
+            .groups;
         groups.iter().map(|g| g.files).collect::<Vec<_>>()
     };
-    assert_eq!(sizes(&s), [130]);
+    assert_eq!(split(&s, 64, None), [130]);
     let t = s.databases.get_mut("lab").unwrap();
     let t = t.tables.get_mut("m").unwrap();
     let runs = t.runs.clone();
@@ -594,10 +616,27 @@ fn merged_files_are_bounded_by_the_size_of_their_uploads() {
         t.runs.insert(*start, Arc::new(run));
     }
     // 21 files of 3 MiB fit into 64 MiB.
-    assert_eq!(sizes(&s), [21, 21, 21, 21, 21, 21, 4]);
+    assert_eq!(split(&s, 64, None), [21, 21, 21, 21, 21, 21, 4]);
+    assert_eq!(split(&s, 256, Some(Period::Year)), [85, 45]);
+    // Uploads at 1970-01-01, and at noon of every 20th day after it.
+    let s = uploaded(dir.path(), 40, 20 * 86_400 + 43_200);
+    assert_eq!(split(&s, 64, None), [40]);
+    assert_eq!(split(&s, 64, Some(Period::Year)), [18, 18, 4]);
+    // A month with a single upload has no other one to combine with.
+    let months = split(&s, 64, Some(Period::Month));
+    assert!(months.len() > 10 && months.iter().all(|n| *n == 2));
+    assert!(split(&s, 64, Some(Period::Day)).is_empty());
     // The last second of a day and the first one of the next.
     let s = uploaded(dir.path(), 3, 86_399);
-    let day = plan(&s, table(&s), Mode::MergeBulk, Some(&(0..=0)), 100).unwrap();
+    let day = plan(
+        &s,
+        table(&s),
+        Mode::MergeBulk,
+        Target::default(),
+        Some(&(0..=0)),
+        100,
+    )
+    .unwrap();
     assert!(day.groups.is_empty());
     let skipped = BTreeMap::from([("CROSSES_PERIOD", 1), ("SINGLE", 1)]);
     assert_eq!(day.skipped, skipped);

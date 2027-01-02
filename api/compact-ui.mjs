@@ -41,7 +41,13 @@ try {
         await folder.getByText("60 files ·").first().waitFor()
         await folder.locator("summary").click()
         await folder.getByText("60 files · 60 stored rows").waitFor()
+        const size = page.getByLabel("Merged file size", { exact: true })
+        const each = page.getByLabel("Merged file period", { exact: true })
+        assert(!(await size.isVisible()), "checkpoint files have no choice of size")
         await mode.selectOption("MERGE_BULK")
+        await size.selectOption({ label: "up to 256 MiB" })
+        await each.selectOption("MONTH")
+        await snap("combine-bulk")
         await button("Preview", folder).click()
         await folder.getByText("No files to combine on node 1.").waitFor()
 

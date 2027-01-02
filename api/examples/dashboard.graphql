@@ -121,8 +121,12 @@ mutation CancelExport($id: ID!) {
   cancelExport(id: $id) { ...ExportState }
 }
 
-query CompactionPreview($id: ID!, $mode: CompactionMode!, $within: String) {
-  previewCompaction(tableId: $id, mode: $mode, within: $within) {
+query CompactionPreview(
+  $id: ID!, $mode: CompactionMode!, $within: String, $maxFileBytes: UInt64, $filePeriod: CompactionPeriod
+) {
+  previewCompaction(
+    tableId: $id, mode: $mode, within: $within, maxFileBytes: $maxFileBytes, filePeriod: $filePeriod
+  ) {
     id mode within nodeId expiresAt groups filesBefore filesAfter inputBytes temporaryBytes
     remainingGroups remainingFiles
     skipped { reason files }

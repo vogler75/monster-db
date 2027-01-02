@@ -944,11 +944,15 @@ tbody tr:hover {
   border-bottom: 1px solid var(--line);
 }
 .compaction-head,
+.compaction-target,
 .compaction-skips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 14px;
+}
+.compaction-target[hidden] {
+  display: none;
 }
 .compaction-head select {
   width: auto;

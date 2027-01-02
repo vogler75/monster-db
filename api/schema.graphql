@@ -80,9 +80,17 @@ type Query {
   """
   Files of one table on the responding node that a compaction would combine. Changes nothing.
   within limits a time series to one UTC year (YYYY), month (YYYY-MM) or day (YYYY-MM-DD).
+  MERGE_BULK also has maxFileBytes, the stored size of the uploads in one file, from 16 MiB to
+  512 MiB (128 MiB by default), and filePeriod, which starts a new file with each UTC period.
   Requires a cluster administrator, like all compaction fields.
   """
-  previewCompaction(tableId: ID!, mode: CompactionMode!, within: String): CompactionPlan!
+  previewCompaction(
+    tableId: ID!
+    mode: CompactionMode!
+    within: String
+    maxFileBytes: UInt64
+    filePeriod: CompactionPeriod
+  ): CompactionPlan!
   "Compaction status from the node that owns the job. Null when it is no longer known."
   compactionJob(id: ID!): CompactionJob
   "Recent and running compactions of all reachable nodes, newest first."
@@ -554,6 +562,9 @@ enum CompactionMode {
   "Writes the small checkpoint files of a table or of each past UTC day as one file."
   MERGE_CHECKPOINTS
 }
+
+"An upload belongs to the period of its first row."
+enum CompactionPeriod { DAY MONTH YEAR }
 
 type CompactionSkip {
   """
