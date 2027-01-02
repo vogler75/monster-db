@@ -166,6 +166,14 @@ export function duration(ms) {
   if (ms < 60000) return number(ms / 1000) + " s"
   return Math.floor(ms / 60000) + " min " + Math.floor((ms % 60000) / 1000) + " s"
 }
+export const files = (count) => number(count) + (Number(count) === 1 ? " file" : " files")
+export function progress(label, value, total, format = number) {
+  return div(
+    "work-progress",
+    div("work-line", span("", label), span("muted", format(value) + " / " + format(total))),
+    el("progress", { "aria-label": label, max: Number(total), value: Number(value) })
+  )
+}
 export const time = (ts) => (ts == null ? "—" : new Date(ts).toISOString().slice(11, 19))
 export const words = (s) =>
   s ? s[0].toUpperCase() + s.slice(1).toLowerCase().replaceAll("_", " ") : "Unknown"

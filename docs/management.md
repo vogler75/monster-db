@@ -48,7 +48,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, CPU history, node activity, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase`, `RemoveDatabase` | Paginated databases and tables, sizes and estimated row counts. [Dropping a database](operations.md#dropping-a-database) is available through the API and SQL. |
 | Influx databases | `ExploreDatabase` | [Influx database names](architecture.md#influx-database-names) of the selected database with their target and access. Create and drop them with SQL. |
-| Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport` | Rows per year, month or day, Parquet file details, downloads and time-range exports |
+| Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport`, `CompactionPreview`, `StartCompaction`, `CompactionStatus`, `CompactionJobs`, `CancelCompaction` | Rows per year, month or day, Parquet file details, downloads, time-range exports and [combining small files](#combine-files) |
 | Tables | `InspectTable`, `ExternalFileStatus`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, indexes and external file state. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
 | [Graphs](graphs.md) | `Graphs`, `Graph`, `GraphNodes`, `Neighborhood`, `GraphLinks`, `Memberships` | Browse a tree or network at a UTC instant and look up a signal across projections. |
@@ -124,6 +124,16 @@ Pass `endCursor` as `after` while `hasNextPage` is true. A cursor holds the posi
 Pass `within` as `YYYY`, `YYYY-MM` or `YYYY-MM-DD` to select files whose time bounds touch that UTC period. `segmentPeriods` returns the totals per year, or per month or day inside `within`. A file that crosses a boundary counts in each period it touches. `undatedCount` counts files without time bounds.
 
 Each row represents a file reference on the responding node. The source is `checkpoint` for newly saved rows, `slice` for older rows that were [moved out of the memory index](operations.md#memory-for-time-series) or combined, `bulk` for imports and `archive` for a mounted archive. A slice replaces checkpoint files once they have no other current rows. Until then both are listed and their time ranges can overlap. Stored rows can include older versions and deletion markers. Pending writes appear after checkpoint. Time bounds are null for ordinary tables and files without usable timestamp statistics. Sizes count compressed file bytes per table, excluding logs, indexes in memory and obsolete files. Shared files can contribute to multiple tables. Compaction may produce different files on each node.
+
+### Combine files
+
+Cluster administrators can [combine the small files](operations.md#combine-files-manually) of a table in the same section, for all periods or for the one that is open. **Preview** lists the effect, **Combine files** starts a background job and the section shows its progress. The responding node does the work.
+
+With GraphQL, pass the `id` of `previewCompaction` and a new request ID to `startCompaction`, then poll `compactionJob`. Repeat the same request ID after a lost reply. A changed table or an expired preview returns `REVISION_CONFLICT`, and a node that already runs a job returns `BUSY`. `compactionJobs` lists the recent jobs of all reachable nodes and `cancelCompaction` stops one. The [examples](../api/examples/dashboard.graphql) contain all five operations. Jobs are kept in memory until the node restarts.
+
+`publishedGroups`, `filesBefore` and `filesAfter` count only files that a checkpoint already uses. `filesAwaitingRemoval` counts replaced files that still have readers.
+
+Packed uploads remain separate entries in `segments` and in `monsterdb.segments`, with their own names, sizes and downloads. `totalCount` counts these entries. `storageFileCount` counts the files on disk, which the console shows when it differs.
 
 ### File details and download
 

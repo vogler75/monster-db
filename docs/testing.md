@@ -42,6 +42,7 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/external.mjs` | [External tables](external-parquet.md) with local and shared files, three nodes, both pair modes, offline restore and a simulated stalled mount. The path test creates a temporary directory link inside the lab. |
 | `node api/external-types.mjs --duckdb` | Check type conversion and row group pruning against PyArrow and DuckDB files. Set `MDB_PYTHON` for Python with PyArrow and `MDB_DUCKDB` for the DuckDB CLI, or omit `--duckdb` for PyArrow only. |
 | `node api/slices.mjs` | Compare SQL, InfluxQL and PromQL on indexed and sliced data, including restart, restore, snapshot installation, active/passive and active/active. Inject a storage-full error while writing a slice and stop at individual files, a merge and both sides of the manifest switch. |
+| `node api/compact.mjs` | [Combine files manually](operations.md#combine-files-manually) during queries and writes, with cancellation, crash points, restart, backup and a snapshot from a node with packed uploads. Pass `node`, `cluster` or `pair` to run one part. |
 | `node api/membership.mjs` | Abort an offline learner, verify a new replica, promote it and replace a failed member |
 | `node api/cluster-faults.mjs` | Leader handover under write load, a slow snapshot installation with an interruption, refused versions and custom election timing |
 | `node api/backup.mjs` | Backup inspection, integrity failures and isolated recovery |
@@ -51,6 +52,7 @@ The `test-controls` feature compiles the fault injection and scan instrumentatio
 | `node api/receipts.mjs` | Retry history across disk spill, membership change, restart and restore |
 | `node api/clients.mjs` | PostgreSQL drivers and desktop metadata probes |
 | `node api/ui.mjs` | Browser flows and screenshots for large and narrow viewports |
+| `node api/compact-ui.mjs` | Preview, run, observe and cancel combining files in the dashboard. Included in `ui.mjs`. |
 | `node api/dashboard-check.mjs` | [Separately hosted console](management.md#host-the-dashboard-separately) with a query, a file download and rejected origins |
 | `node api/startup.mjs` | Startup progress in the dashboard. `MDB_SLOW_START_MS` delays each loaded file in a test-controls build. |
 | `node api/reference.mjs` | PostgreSQL, InfluxDB, Prometheus and Grafana references |

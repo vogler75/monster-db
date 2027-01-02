@@ -90,6 +90,13 @@ impl Slices {
         self.closed.store(true, Ordering::Release);
         self.stop_merge.store(true, Ordering::Release);
     }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+    /// Rows are moving out of the key index because it is almost full.
+    pub(crate) fn moves(&self) -> bool {
+        !self.moving.lock().is_empty()
+    }
     /// Combined slices that no checkpoint has taken yet. Read them before the
     /// state, which has them in place once they are gone from here.
     fn waiting(&self) -> Vec<Arc<Finished>> {

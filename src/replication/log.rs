@@ -202,7 +202,7 @@ impl Disk {
             let checkpoint = meta
                 .get("checkpoint")
                 .map_err(err)?
-                .map(|v| decode::<super::machine::Manifest>(v.value()))
+                .map(|v| super::machine::Manifest::decode(v.value()))
                 .transpose()?
                 .and_then(|m| m.meta.last_log_id);
             let committed = meta
@@ -334,6 +334,37 @@ impl Disk {
             .map_err(err)?
             .map(|v| decode(v.value()))
             .transpose()
+    }
+    pub(super) fn checkpoint(&self) -> io::Result<Option<super::machine::Manifest>> {
+        let tx = self.db.begin_read().map_err(err)?;
+        let meta = tx.open_table(META).map_err(err)?;
+        meta.get("checkpoint")
+            .map_err(err)?
+            .map(|v| super::machine::Manifest::decode(v.value()))
+            .transpose()
+    }
+    /// Switch to a checkpoint. In the same transaction remember the names of
+    /// files that it no longer needs. An uploaded Parquet file looks like any
+    /// other, so a listing after a restart could not tell that it is ours.
+    pub(super) fn switch(
+        &self,
+        manifest: &super::machine::Manifest,
+        obsolete: &[String],
+    ) -> io::Result<()> {
+        let record = manifest.encode()?;
+        let obsolete = (!obsolete.is_empty())
+            .then(|| encode(&obsolete))
+            .transpose()?;
+        self.update(|t| {
+            let mut meta = t.open_table(META).map_err(err)?;
+            meta.insert("checkpoint", record.as_slice()).map_err(err)?;
+            match &obsolete {
+                Some(names) => meta.insert("obsolete", names.as_slice()).map_err(err)?,
+                None => meta.remove("obsolete").map_err(err)?,
+            };
+            Ok(())
+        })
+        .map(drop)
     }
     pub fn write<T: Serialize>(&self, key: &str, value: &T) -> io::Result<()> {
         let bytes = encode(value)?;
@@ -673,9 +704,18 @@ impl Disk {
                 .tempdir_in(&root)?;
             let tables = tmp.path().join("tables");
             fs::create_dir(&tables)?;
-            for e in fs::read_dir(self.tables())? {
+            // Uploads and packs have no system columns, but the checkpoint
+            // names those that it needs.
+            let dir = self.tables();
+            let manifest = self.checkpoint()?;
+            let needed = manifest
+                .iter()
+                .flat_map(|m| m.image.files())
+                .map(|f| f.path(&dir).map_err(err))
+                .collect::<io::Result<std::collections::HashSet<_>>>()?;
+            for e in fs::read_dir(&dir)? {
                 let path = e?.path();
-                if crate::storage::is_segment(&path) {
+                if needed.contains(&path) || crate::storage::is_segment(&path) {
                     let target = tables.join(path.file_name().unwrap());
                     fs::hard_link(&path, &target)
                         .or_else(|_| fs::copy(&path, &target).map(|_| ()))?;

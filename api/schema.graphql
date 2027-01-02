@@ -77,6 +77,16 @@ type Query {
   rowHistogram(tableId: ID!, interval: HistogramInterval, within: String): RowHistogram!
   "Export status from the node that owns the job. Null when it is no longer known."
   exportJob(id: ID!): ExportJob
+  """
+  Files of one table on the responding node that a compaction would combine. Changes nothing.
+  within limits a time series to one UTC year (YYYY), month (YYYY-MM) or day (YYYY-MM-DD).
+  Requires a cluster administrator, like all compaction fields.
+  """
+  previewCompaction(tableId: ID!, mode: CompactionMode!, within: String): CompactionPlan!
+  "Compaction status from the node that owns the job. Null when it is no longer known."
+  compactionJob(id: ID!): CompactionJob
+  "Recent and running compactions of all reachable nodes, newest first."
+  compactionJobs(tableId: ID): [CompactionJob!]!
   measurements(databaseId: ID!, first: Int! = 50, after: String): MeasurementPage!
   "Names created with CREATE INFLUX DATABASE in this database. The database's own default name is not listed."
   influxDatabases(databaseId: ID!, first: Int! = 50, after: String): InfluxDatabasePage!
@@ -149,6 +159,13 @@ type Mutation {
   "Writes one Parquet file to the export directory of the responding node. One export runs at a time."
   startExport(input: StartExport!): ExportJob!
   cancelExport(id: ID!): ExportJob!
+  """
+  Starts a previewed compaction on the node of the preview. Queries and writes continue.
+  One compaction runs at a time on each node. Reuse the requestId only to retry the same start.
+  """
+  startCompaction(planId: ID!, requestId: ID!): CompactionJob!
+  "Stops after the current step. Files that were already combined stay combined."
+  cancelCompaction(id: ID!): CompactionJob!
 }
 
 type Subscription {
@@ -432,6 +449,8 @@ type SegmentPage {
   items: [Segment!]!
   pageInfo: PageInfo!
   totalCount: UInt64!
+  "Files on disk that hold them. Bulk uploads in one pack share a file."
+  storageFileCount: UInt64!
   totalBytes: UInt64!
   totalRows: UInt64!
   minTime: Instant
@@ -443,6 +462,8 @@ type SegmentGroupPage {
   pageInfo: PageInfo!
   "Files in all groups, not the number of groups."
   totalCount: UInt64!
+  "Files on disk that hold them. Bulk uploads in one pack share a file."
+  storageFileCount: UInt64!
   totalBytes: UInt64!
   totalRows: UInt64!
   minTime: Instant
@@ -528,6 +549,81 @@ type ExportJob {
   fileName: String
   path: String
   sizeBytes: UInt64
+  issue: Issue
+}
+
+enum CompactionMode {
+  "Puts complete bulk uploads into larger files without changing their bytes."
+  PACK_BULK
+  "Writes the small checkpoint files of a table or of each past UTC day as one file."
+  MERGE_CHECKPOINTS
+}
+
+type CompactionSkip {
+  """
+  SINGLE has no neighbour to combine with. CURRENT_DAY still receives rows. TOO_LARGE exceeds one file.
+  SHARED is used more than once on this node. SLICE has its own background merge. PACKED is already in a pack.
+  CROSSES_PERIOD is only partly within the chosen period.
+  """
+  reason: String!
+  files: UInt64!
+}
+
+type CompactionPlan {
+  id: ID!
+  mode: CompactionMode!
+  tableId: ID!
+  within: String
+  nodeId: ID!
+  readIndex: UInt64!
+  expiresAt: Instant!
+  "Each group becomes one file."
+  groups: Int!
+  filesBefore: UInt64!
+  filesAfter: UInt64!
+  inputBytes: UInt64!
+  "Estimated space for the new files while the old ones still exist."
+  temporaryBytes: UInt64!
+  "Work beyond the limits of one job. Preview again after it has finished."
+  remainingGroups: Int!
+  remainingFiles: UInt64!
+  skipped: [CompactionSkip!]!
+}
+
+enum CompactionPhase { WRITING PUBLISHING STOPPING }
+
+type CompactionJob {
+  id: ID!
+  requestId: ID!
+  state: JobState!
+  "Null after the job has ended."
+  phase: CompactionPhase
+  databaseId: ID!
+  tableId: ID!
+  tableName: String!
+  ownerNodeId: ID!
+  mode: CompactionMode!
+  within: String
+  startedAt: Instant!
+  finishedAt: Instant
+  totalGroups: Int!
+  processedGroups: Int!
+  totalFiles: UInt64!
+  totalBytes: UInt64!
+  "Input bytes that have been read, in proportion to the rows when merging."
+  processedBytes: UInt64!
+  "Groups that are durably in use. The following counts only include these."
+  publishedGroups: Int!
+  filesBefore: UInt64!
+  filesAfter: UInt64!
+  bytesBefore: UInt64!
+  bytesAfter: UInt64!
+  "Groups left alone because their files changed in the meantime."
+  changedGroups: Int!
+  "Groups left alone because their rows do not fit into one file."
+  oversizedGroups: Int!
+  "Replaced files that queries, backups or transfers still read."
+  filesAwaitingRemoval: UInt64!
   issue: Issue
 }
 

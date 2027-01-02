@@ -66,6 +66,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             get(|| async { asset(JS, include_str!("../ui/catalog.js")) }),
         )
         .route(
+            "/ui/compaction.js",
+            get(|| async { asset(JS, include_str!("../ui/compaction.js")) }),
+        )
+        .route(
             "/ui/storage.js",
             get(|| async { asset(JS, include_str!("../ui/storage.js")) }),
         )

@@ -354,6 +354,27 @@ Checkpoints need pending writes. An idle node merges finished days after the nex
 
 **In a cluster** each node merges its own files at its own time. Merging keeps every key, version and deletion marker and adds nothing to the Raft log. File names, counts and sizes can differ between nodes while the logical contents are equal. A node that has fallen too far behind installs the files of the leader.
 
+### Combine files manually
+
+Background merges leave small files behind when a day is large, when it changed recently or when history arrived in many [bulk uploads](bulk-import.md). A cluster administrator can combine the files of one table on one node. Open the table under **Databases**, expand **Parquet files** and choose what to combine.
+
+| Choice | Files | Result |
+|---|---|---|
+| **Merge checkpoint files** (`MERGE_CHECKPOINTS`) | Two or more checkpoint files of a past UTC day, or of an ordinary table | One Parquet file per day or table. It keeps every stored key, version and deletion marker. |
+| **Pack bulk uploads** (`PACK_BULK`) | Neighbouring bulk uploads | One `.mdbbulk` file with up to 128 complete uploads and 64 MiB. The uploads keep their bytes, checksums and closed time ranges. |
+
+For a time series, the period opened in the file list also limits the work to that UTC year, month or day. An ordinary table has no periods and is always combined as a whole. **Preview** changes nothing. It shows the files before and after, the free space needed and the files that stay as they are. The current day, files in [time slices](#memory-for-time-series) and groups above 1,048,576 rows or 64 MiB are left alone. A preview is valid for ten minutes and for the node that created it.
+
+- **Queries and writes continue.** The job works on a fixed state beside them. New data is never blocked, also not for the day being combined. A late value takes precedence over the combined file. If its source files were merged, deleted or replaced in the meantime, a group stays as it is and is counted as changed.
+- **Progress** appears below the preview and continues after a reload of the page. The overview shows the node as **Compacting Parquet files**. Any node of a majority cluster can show or cancel the job.
+- **Limits.** One job runs at a time on each node, with up to 1 GiB and 256 groups. Preview again for the rest. It needs room for the new files while the old ones exist, plus 256 MiB in reserve.
+- **Cancel** stops after the current step. Files that a checkpoint already uses stay combined. After a restart the job is gone, unfinished files are removed and finished ones stay in use.
+- **Old files** are deleted after the checkpoint and their last reader. A long query, backup or transfer can delay this. The job reports how many are left.
+
+In a cluster, repeat the job on each node that needs it. Replicas keep their own file layout with equal contents. Do not combine files as routine maintenance, because finished days already merge on their own.
+
+**Before packing, take a [verified backup](#backup-and-restore).** A version without support for packs refuses to open a data directory that uses them. To go back, restore a backup, which always contains the original uploads. Merged checkpoint files have no such restriction.
+
 ### Memory for time series
 
 Each node keeps an index of recent time-series points in memory. `storage.index_memory_bytes` limits its size for all databases together. Before the index reaches the limit, the node moves the oldest minutes of all tables into **time slices**, which are Parquet files that queries search without the index. The current minute stays in the index unless the limit is close. All points stay available, and late points, corrections and deletes still work for any time.

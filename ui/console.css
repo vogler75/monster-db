@@ -932,8 +932,32 @@ tbody tr:hover {
   padding: 12px 20px;
   border-bottom: 1px solid var(--line);
 }
-.export-state:empty {
+.export-state:empty,
+.compaction-plan:empty,
+.compaction-job:empty {
   display: none;
+}
+.compaction {
+  display: grid;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.compaction-head,
+.compaction-skips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.compaction-head select {
+  width: auto;
+}
+.compaction-plan,
+.compaction-job {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
 }
 .export-state code {
   overflow-wrap: anywhere;

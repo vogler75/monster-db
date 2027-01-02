@@ -22,6 +22,7 @@ import {
   bytes,
   words,
   time,
+  progress,
   mono,
   empty,
   wait,
@@ -495,13 +496,6 @@ function cpuUsage(n) {
   if (cores == null) return "CPU —"
   const share = n.logicalCpus ? " · " + number((100 * cores) / n.logicalCpus) + "%" : ""
   return "CPU " + number(cores) + (number(cores) === "1" ? " core" : " cores") + share
-}
-function progress(label, value, total, format = number) {
-  return div(
-    "work-progress",
-    div("work-line", span("", label), span("muted", format(value) + " / " + format(total))),
-    el("progress", { "aria-label": label, max: Number(total), value: Number(value) })
-  )
 }
 function nodeWork(n) {
   const local = n.id === state.status.localNode.id

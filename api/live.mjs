@@ -440,6 +440,26 @@ await testLab(async (lab, leader) => {
   assert.equal((await pg.query("SELECT COUNT(*) AS n FROM sensor_log")).rows[0].n, "4")
   applied(await call(b, "RemoveTable", { input: { ...variables.RemoveTable.input, id: created.resourceId } }))
   const spare = (await call(b, "DatabaseList")).items.find((d) => d.name === "native")
+  // Two files of a past day become one. Any node finds the job.
+  for (const second of [0, 1]) {
+    await a.lp("readings,machine=M9 temperature=1 " + (1735776000 + second), "s", "native")
+    await a.persist()
+  }
+  const past = { id: native, mode: "MERGE_CHECKPOINTS", within: "2025-01-02" }
+  const plan = await call(a, "CompactionPreview", past)
+  assert.deepEqual([plan.filesBefore, plan.filesAfter], ["2", "1"])
+  const merging = await call(a, "StartCompaction", { planId: plan.id, requestId: "compact" })
+  const merged = await until(
+    async () => {
+      const job = await call(b, "CompactionStatus", { id: merging.id })
+      return job.state !== "RUNNING" && job
+    },
+    10000,
+    "compaction"
+  )
+  assert.deepEqual([merged.state, merged.filesBefore, merged.filesAfter], ["SUCCEEDED", "2", "1"])
+  assert.equal((await call(b, "CompactionJobs", { id: native }))[0].id, merging.id)
+  assert.equal((await call(b, "CancelCompaction", { id: merging.id })).state, "SUCCEEDED")
   applied(
     await call(b, "RemoveDatabase", {
       input: {

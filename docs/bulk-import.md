@@ -76,6 +76,8 @@ A table with bulk history accepts new optional columns and tags. Earlier segment
 
 In a [shared table](architecture.md#influx-database-names) the sealed range applies to all measurements. Import all measurements of a period together, and start live writes after the end of the history.
 
+Each upload is stored as one file. After an import with many small uploads, a cluster administrator can [pack them into fewer files](operations.md#combine-files-manually) on each node. This changes neither the response of GET nor the sealed ranges, and a repeated upload still affects zero rows. Earlier versions cannot open packed uploads. Keep a [verified backup](operations.md#backup-and-restore) if you may need to go back.
+
 ## Duplicate policies
 
 The loader groups rows by the destination TIME and every TAG after mapping and conversion. Without tags, equal timestamps are duplicates. Files are read in command-line order, then by row position within each file. A later row with a different tag is a separate point.

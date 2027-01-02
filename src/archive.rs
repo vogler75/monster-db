@@ -83,6 +83,7 @@ impl Archive {
                 rows: info.rows,
                 bytes: info.local.0,
                 bounds: info.min_ns.zip(info.max_ns),
+                pack: None,
             }
         })
     }

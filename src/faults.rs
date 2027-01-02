@@ -31,6 +31,13 @@ pub fn slow_start() {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }
+/// Slow down every step of a manual compaction.
+static SLOW_COMPACT: AtomicBool = AtomicBool::new(false);
+pub fn slow_compact() {
+    if SLOW_COMPACT.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
 /// Pretend to be another build.
 static OTHER_VERSION: AtomicBool = AtomicBool::new(false);
 pub fn other_version() -> bool {
@@ -55,6 +62,7 @@ pub const GRAPH_CATALOG: u8 = 13;
 pub const GRAPH_ROW: u8 = 14;
 pub const SLICE_MERGED: u8 = 15;
 pub const SLICE_FULL: u8 = 16;
+pub const COMPACTED: u8 = 17;
 // In one slice, stop after a specific numbered file. Use small files only
 // while this fault is armed, so regular benchmarks use production sizes.
 static SLICE_FILE: AtomicU8 = AtomicU8::new(0);
@@ -65,6 +73,7 @@ pub fn arm(action: &str) -> bool {
     for (flag, on, off) in [
         (&SLOW_HASH, "slow-hash", "fast-hash"),
         (&SLOW_VERIFY, "slow-verify", "fast-verify"),
+        (&SLOW_COMPACT, "slow-compact", "fast-compact"),
         (&OTHER_VERSION, "other-version", "own-version"),
     ] {
         if action == on || action == off {
@@ -92,6 +101,7 @@ pub fn arm(action: &str) -> bool {
     let code = match action {
         "crash-slice-merge" => SLICE_MERGED,
         "fail-slice-full" => SLICE_FULL,
+        "crash-after-compact" => COMPACTED,
         "crash-before-footer" => FOOTER,
         "crash-before-manifest" => MANIFEST,
         "crash-after-manifest" => PUBLISHED,

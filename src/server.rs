@@ -47,6 +47,7 @@ pub struct App {
     pub backups: Arc<Semaphore>,
     pub jobs: Arc<crate::management::Jobs>,
     pub exports: Arc<crate::management::Exports>,
+    pub compactions: Arc<crate::management::Compactions>,
     pub node: Replica,
     pub slots: Arc<Semaphore>,
     pub transfers: Arc<Semaphore>,
@@ -59,6 +60,7 @@ impl App {
             backups: Arc::new(Semaphore::new(1)),
             jobs: Default::default(),
             exports: Default::default(),
+            compactions: Default::default(),
             node,
             slots: Arc::new(Semaphore::new(16)),
             transfers: Arc::new(Semaphore::new(2)),
@@ -971,6 +973,7 @@ pub async fn serve(config: Config, bootstrap: bool) -> anyhow::Result<bool> {
     services.spawn(tag_indexes(node.clone()));
     services.spawn(crate::slices::keep_limit(node.clone()));
     services.spawn(crate::slices::merge(node.clone()));
+    services.spawn(crate::compact::reclaim(node.clone()));
     services.spawn(crate::management::monitor(node.clone()));
     let result = tokio::select! {
         result=services.join_next()=>result.expect("server task")?,

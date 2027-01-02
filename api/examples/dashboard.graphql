@@ -73,7 +73,7 @@ query SegmentPeriods($id: ID!, $within: String) {
 
 query TableSegmentGroups($id: ID!, $after: String, $within: String) {
   segmentGroups(tableId: $id, first: 25, after: $after, within: $within) {
-    totalCount totalBytes totalRows minTime maxTime
+    totalCount storageFileCount totalBytes totalRows minTime maxTime
     items {
       fileCount rowCount sizeBytes minTime maxTime source
       file { fileName source rowCount sizeBytes minTime maxTime }
@@ -84,7 +84,7 @@ query TableSegmentGroups($id: ID!, $after: String, $within: String) {
 
 query TableSegments($id: ID!, $after: String, $within: String, $minTime: Instant, $maxTime: Instant) {
   segments(tableId: $id, first: 25, after: $after, within: $within, minTime: $minTime, maxTime: $maxTime) {
-    totalCount totalBytes totalRows minTime maxTime
+    totalCount storageFileCount totalBytes totalRows minTime maxTime
     items { fileName source rowCount sizeBytes minTime maxTime }
     pageInfo { hasNextPage endCursor }
   }
@@ -119,6 +119,38 @@ query ExportStatus($id: ID!) {
 
 mutation CancelExport($id: ID!) {
   cancelExport(id: $id) { ...ExportState }
+}
+
+query CompactionPreview($id: ID!, $mode: CompactionMode!, $within: String) {
+  previewCompaction(tableId: $id, mode: $mode, within: $within) {
+    id mode within nodeId expiresAt groups filesBefore filesAfter inputBytes temporaryBytes
+    remainingGroups remainingFiles
+    skipped { reason files }
+  }
+}
+
+fragment CompactionState on CompactionJob {
+  id state phase tableId tableName ownerNodeId mode within startedAt finishedAt
+  totalGroups processedGroups totalFiles totalBytes processedBytes
+  publishedGroups filesBefore filesAfter bytesBefore bytesAfter
+  changedGroups oversizedGroups filesAwaitingRemoval
+  issue { code message }
+}
+
+mutation StartCompaction($planId: ID!, $requestId: ID!) {
+  startCompaction(planId: $planId, requestId: $requestId) { ...CompactionState }
+}
+
+query CompactionStatus($id: ID!) {
+  compactionJob(id: $id) { ...CompactionState }
+}
+
+query CompactionJobs($id: ID) {
+  compactionJobs(tableId: $id) { ...CompactionState }
+}
+
+mutation CancelCompaction($id: ID!) {
+  cancelCompaction(id: $id) { ...CompactionState }
 }
 
 query ExternalFileStatus($id: ID!) {

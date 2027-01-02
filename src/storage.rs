@@ -3,6 +3,7 @@
 use crate::{
     columnar::{array, arrow_field, decode},
     error::{Error, Result},
+    pack::{self, Piece, Place},
     schema::{MAX_KEY, Schema},
     value::{Row, Value},
 };
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Seek},
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -38,14 +39,26 @@ pub(crate) const SYSTEM: usize = 3;
 #[cfg(feature = "test-controls")]
 pub(crate) type ParquetSource = crate::scan_stats::Source;
 #[cfg(not(feature = "test-controls"))]
-pub(crate) type ParquetSource = File;
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) type ParquetSource = Piece;
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Segment {
     pub hash: String,
     pub size: u64,
     pub rows: usize,
     pub columns: usize,
+    /// Set if the bytes are within a pack of this node instead of a file of
+    /// their own. Never part of replicated data, snapshots and backups.
+    #[serde(skip)]
+    pub(crate) place: Option<Place>,
 }
+/// Where the bytes are stored makes no difference.
+impl PartialEq for Segment {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.hash, self.size, self.rows, self.columns)
+            == (&other.hash, other.size, other.rows, other.columns)
+    }
+}
+impl Eq for Segment {}
 #[derive(Debug)]
 pub struct Block {
     pub meta: Segment,
@@ -148,16 +161,18 @@ pub(crate) fn is_segment(path: &Path) -> bool {
 }
 impl Segment {
     pub fn path(&self, dir: &Path) -> Result<PathBuf> {
-        if self.hash.len() != 64 || !self.hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !pack::is_hash(&self.hash) {
             return Err(Error::internal("invalid segment ID"));
+        }
+        if let Some(place) = &self.place {
+            return Ok(dir.join(place.pack.file_name()));
         }
         Ok(dir.join(format!("{}.parquet", self.hash)))
     }
     pub fn verify(&self, dir: &Path) -> Result<PathBuf> {
         let path = self.path(dir)?;
-        if std::fs::metadata(&path).map_err(Error::internal)?.len() != self.size
-            || digest(&path)? != self.hash
-        {
+        let intact = Piece::open(&path, self).and_then(|p| p.digest());
+        if intact.as_ref() != Ok(&self.hash) {
             return Err(Error::internal(format!(
                 "segment {} failed integrity check",
                 self.hash
@@ -169,6 +184,10 @@ impl Segment {
     /// have the checksum verified later, see [`Block::defer`].
     pub(crate) fn check_size(&self, dir: &Path) -> Result<PathBuf> {
         let path = self.path(dir)?;
+        if self.place.is_some() {
+            Piece::open(&path, self)?;
+            return Ok(path);
+        }
         let found = std::fs::metadata(&path)
             .map_err(|e| Error::internal(format!("segment {} is not readable: {e}", self.hash)))?
             .len();
@@ -380,6 +399,7 @@ impl SegmentWriter {
             size: tmp.as_file().metadata().map_err(Error::internal)?.len(),
             rows: self.rows,
             columns: schema.columns.len(),
+            place: None,
         };
         let path = meta.publish(tmp, dir)?;
         #[cfg(feature = "test-controls")]
@@ -457,19 +477,14 @@ impl Block {
     // sweep also checks files whose size and timestamps have not changed.
     // Report failure to this replica, including for queries pinned to an
     // older generation. Never fall back to another generation in a query.
-    pub(crate) fn checked_file(&self, sweep: bool) -> Result<File> {
-        let check = || -> Result<File> {
-            let mut file = File::open(&self.path).map_err(Error::internal)?;
-            let metadata = file.metadata().map_err(Error::internal)?;
-            let stamp = metadata.modified().ok();
-            if metadata.len() != self.meta.size {
-                return Err(Error::internal("segment length changed"));
-            }
+    pub(crate) fn checked_file(&self, sweep: bool) -> Result<Piece> {
+        let check = || -> Result<Piece> {
+            let file = Piece::open(&self.path, &self.meta)?;
+            let stamp = file.modified();
             if sweep || stamp.is_none() || stamp != *self.verified.lock() {
-                if digest_file(&mut file)? != self.meta.hash {
+                if file.digest()? != self.meta.hash {
                     return Err(Error::internal("segment checksum mismatch"));
                 }
-                file.rewind().map_err(Error::internal)?;
                 *self.verified.lock() = stamp;
                 self.deferred.store(false, Ordering::Release);
             }

@@ -30,7 +30,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 #[cfg(test)]
 mod tests;
@@ -216,6 +217,7 @@ pub(crate) fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
         size: data.len() as u64,
         rows: rows as usize,
         columns,
+        place: None,
     };
     Ok(Import {
         table: schema.name.clone(),
@@ -296,7 +298,110 @@ impl Run {
         ))
     }
 }
+/// Uploads to put into one pack. Their files stay open to readers.
+pub(crate) struct Packing {
+    table: String,
+    runs: Vec<Arc<Run>>,
+}
+/// The same uploads in their pack, which is not part of the table yet.
+pub(crate) struct PackedRuns {
+    table: String,
+    runs: Vec<(Weak<Run>, Arc<Run>)>,
+    pub path: PathBuf,
+    pub size: u64,
+}
+impl Packing {
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.runs.iter().map(|r| r.block.path.clone()).collect()
+    }
+    pub fn run(self, dir: &Path, step: &dyn Fn(u64, u64) -> Result<()>) -> Result<PackedRuns> {
+        let total = self.runs.iter().map(|r| r.meta.segment.size).sum();
+        let copied = std::cell::Cell::new(0);
+        let mut members = vec![];
+        for r in &self.runs {
+            r.block.confirm()?;
+            members.push((r.meta.segment.clone(), r.block.checked_file(false)?));
+        }
+        let (path, placed) = crate::pack::write(dir, &members, &|bytes| {
+            copied.set(copied.get() + bytes);
+            step(copied.get(), total)
+        })?;
+        let mut runs = vec![];
+        let mut size = 0;
+        for (old, segment) in self.runs.iter().zip(placed) {
+            size = segment.place.as_ref().map_or(0, |p| p.pack.size);
+            let run = Run {
+                block: Block::verified_block(path.clone(), segment.clone())?,
+                meta: Meta {
+                    segment,
+                    ..old.meta.clone()
+                },
+                days: old.days.clone(),
+            };
+            runs.push((Arc::downgrade(old), Arc::new(run)));
+        }
+        Ok(PackedRuns {
+            table: self.table,
+            runs,
+            path,
+            size,
+        })
+    }
+}
 impl Table {
+    /// Pin uploads by start and hash. Nothing if one is gone or already packed.
+    pub(crate) fn packing(&self, wanted: &[(i64, String)]) -> Option<Packing> {
+        let find = |(start, hash): &(i64, String)| {
+            let run = self.runs.get(start)?;
+            let segment = &run.meta.segment;
+            (&segment.hash == hash && segment.place.is_none()).then(|| run.clone())
+        };
+        Some(Packing {
+            table: self.schema.id.clone(),
+            runs: wanted.iter().map(find).collect::<Option<_>>()?,
+        })
+    }
+    /// Read uploads from their pack from now on. Some can have been deleted in
+    /// the meantime. False if the pack would not save a file.
+    pub(crate) fn place_runs(&mut self, packed: &PackedRuns) -> bool {
+        if self.schema.id != packed.table {
+            return false;
+        }
+        let live = packed
+            .runs
+            .iter()
+            .filter(|(old, new)| {
+                let run = self.runs.get(&new.meta.start);
+                run.is_some_and(|run| std::ptr::eq(Arc::as_ptr(run), old.as_ptr()))
+            })
+            .map(|(_, new)| new.clone())
+            .collect::<Vec<_>>();
+        if live.len() < 2 {
+            return false;
+        }
+        for run in live {
+            self.runs.insert(run.meta.start, run);
+        }
+        true
+    }
+    /// Take the places of uploads from a checkpoint.
+    pub(crate) fn adopt_runs(&mut self, older: &Table) {
+        if self.runs.ptr_eq(&older.runs) {
+            return;
+        }
+        for (start, run) in &older.runs {
+            let segment = &run.meta.segment;
+            if segment.place.is_some()
+                && self.runs.get(start).is_some_and(|current| {
+                    !Arc::ptr_eq(current, run)
+                        && current.meta.segment == *segment
+                        && current.meta.version == run.meta.version
+                })
+            {
+                self.runs.insert(*start, run.clone());
+            }
+        }
+    }
     fn available(&self, m: &Meta) -> Result<bool> {
         if m.start > m.end || !self.schema.series || m.segment.columns > self.schema.columns.len() {
             return Err(Error::invalid("invalid run"));
@@ -567,6 +672,8 @@ impl Table {
             .schema
             .time()
             .ok_or_else(|| Error::internal("missing time"))?;
+        // Neighbours are often in the same pack. Keep its handle between them.
+        let mut _handle = None;
         for (_, r) in self
             .runs
             .range(..=f.end)
@@ -599,6 +706,7 @@ impl Table {
             }
             opened(r.meta.start);
             let file = r.block.checked_file(false)?;
+            _handle = Some(file.clone());
             #[cfg(feature = "test-controls")]
             let file = crate::scan_stats::Source(file, true);
             let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(Error::internal)?;

@@ -16,14 +16,17 @@ import {
   dialog,
   empty,
   bytes,
+  files,
   words,
   number,
   api,
   can,
+  state,
   pause,
   download,
   requestId,
 } from "./core.js"
+import { combineFiles } from "./compaction.js"
 import { barChart } from "./charts.js"
 
 const MAX_BARS = 750
@@ -168,15 +171,18 @@ const clock = (time) => (time ? time.slice(0, 19).replace("T", " ").replace("Z",
 // Repeat the date only when a file ends on another day.
 const until = ({ minTime, maxTime }) =>
   clock(maxTime).slice(minTime && minTime.slice(0, 10) === maxTime.slice(0, 10) ? 11 : 0)
-const files = (count) => number(count) + (Number(count) === 1 ? " file" : " files")
 
 export function parquetFiles(id) {
   const body = div("", note("Loading files…"))
+  // Also on the passive node of a pair, which has files of its own.
+  const admin = state.status?.viewer?.permissions.includes("CONFIG_WRITE")
+  const combine = admin && combineFiles(id, () => load(current || target))
   const summary = span("muted")
   const panel = el(
     "details",
     { class: "card files", open: opened === id },
     el("summary", { class: "section-head" }, el("h2", null, "Parquet files"), summary),
+    combine && combine.panel,
     body
   )
   // The requested view, and the last one that loaded.
@@ -351,12 +357,14 @@ export function parquetFiles(id) {
       const periods = grouped && (await api("SegmentPeriods", { id, within: period })).segmentPeriods
       if (revision !== run) return
       current = view
+      if (combine) combine.show(period, Boolean(minTime))
       if (!period) summary.textContent = files(totalCount) + " · " + bytes(totalBytes)
       const undated = periods && !period && Number(periods.undatedCount)
       const facts = [
         files(totalCount),
         number(totalRows) + " stored rows",
         bytes(totalBytes),
+        page.storageFileCount !== totalCount && "stored in " + files(page.storageFileCount) + " on disk",
         minTime && clock(minTime) + " to " + clock(maxTime),
         undated && files(undated) + " without time bounds",
       ]
@@ -403,6 +411,7 @@ export function parquetFiles(id) {
     if (ready) return
     ready = true
     load(target)
+    if (combine) combine.resume()
   }
   panel.addEventListener("toggle", () => {
     if (panel.open) {

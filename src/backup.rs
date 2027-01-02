@@ -6,6 +6,7 @@ use crate::{
     config::Config,
     engine::Image,
     error::{Error, Result},
+    pack::Piece,
     replication::{
         LogId, Membership, Meta, Types,
         log::{Disk, FORMAT, decode, encode},
@@ -30,7 +31,6 @@ use std::{
     io::{self, Read},
     path::Path,
 };
-use tokio_util::io::ReaderStream;
 
 const MAGIC: &[u8; 8] = b"MDBPACK1";
 const HEADER_LIMIT: u64 = 128 << 20;
@@ -133,13 +133,21 @@ pub async fn export(State(app): State<App>, headers: HeaderMap) -> Result<Respon
     let index = meta.image.index;
     let dir = n.store.disk.tables();
     tracing::info!(actor=%actor.id,index,size,"starting backup");
+    let places = snapshot
+        .state
+        .files()
+        .filter_map(|b| Some((b.meta.hash.clone(), b.meta.place.clone()?)))
+        .collect::<std::collections::HashMap<_, _>>();
     let stream = async_stream::try_stream! {
         let _slot=permit;
         let _snapshot=snapshot;
         yield Bytes::from(header);
         for f in meta.files().values(){
-            let file=tokio::fs::File::open(f.path(&dir).map_err(io::Error::other)?).await?;
-            let mut chunks=ReaderStream::with_capacity(file,256*1024);
+            // Write uploads from a pack like all others.
+            let file=storage::Segment{place:places.get(&f.hash).cloned(),..(*f).clone()};
+            let path=file.path(&dir).map_err(io::Error::other)?;
+            let piece=Piece::open(&path,&file).map_err(io::Error::other)?;
+            let mut chunks=std::pin::pin!(piece.stream(256*1024));
             while let Some(bytes)=chunks.try_next().await?{yield bytes}
         }
     };

@@ -2,6 +2,7 @@
 //! Typed catalog commands, editor statements and read-only job plans share the
 //! data path.
 pub(crate) mod catalog;
+mod compactions;
 mod dual;
 mod exports;
 pub(crate) mod files;
@@ -38,6 +39,7 @@ use axum::{
 use serde_json::{Value as J, json};
 use std::time::Duration;
 
+pub use compactions::Compactions;
 pub use exports::Exports;
 pub use files::download;
 pub use gql::{routes, schema};
@@ -218,6 +220,10 @@ pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Res
         }
         "sqlStatements" => return queries::route(app, id, op, args).await,
         "exportJob" | "cancelExport" => return exports::route(app, id, op, args).await,
+        "previewCompaction" => return compactions::preview(app, id, args).await,
+        "startCompaction" | "compactionJob" | "compactionJobs" | "cancelCompaction" => {
+            return compactions::route(app, id, op, args).await;
+        }
         "transferLeadership" => {
             use crate::replication::handover;
             let input = &args["input"];
@@ -390,6 +396,9 @@ fn peer_request(app: &App, body: &[u8], observe_only: bool) -> Response {
         }
         "sqlStatements" => queries::local(app, &id, &args),
         "exportJob" | "cancelExport" => exports::local(app, &id, &op, &args),
+        "startCompaction" | "compactionJob" | "compactionJobs" | "cancelCompaction" => {
+            compactions::local(app, &id, &op, &args)
+        }
         _ => Err(Error::forbidden()),
     };
     match encode(&r) {

@@ -687,3 +687,6 @@ try {
 // A fresh database for the complete two-tree journey, separate from the
 // existing console fixture. Also runnable alone via npm run test:graph-ui.
 await import("./graph-ui.mjs")
+
+// Combining files has its own node too. Runnable alone with node compact-ui.mjs.
+await import("./compact-ui.mjs")

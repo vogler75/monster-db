@@ -15,6 +15,8 @@ pub(crate) struct SegmentInfo {
     pub rows: usize,
     pub bytes: u64,
     pub bounds: Option<(i64, i64)>,
+    /// The pack that holds this upload, if it has no file of its own.
+    pub pack: Option<String>,
 }
 
 impl SegmentInfo {
@@ -25,6 +27,7 @@ impl SegmentInfo {
             rows: meta.rows,
             bytes: meta.size,
             bounds,
+            pack: meta.place.as_ref().map(|p| p.pack.hash.clone()),
         }
     }
 }
@@ -88,7 +91,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
@@ -408,6 +411,85 @@ impl Partition {
                     .and_then(|time| now.duration_since(time).ok())
                     .is_some_and(|age| age >= SETTLE)
             })
+    }
+}
+/// Checkpoint files of one partition, for the choice of files to merge.
+pub(crate) struct Fragment {
+    pub day: i64,
+    pub hashes: Vec<String>,
+    pub bytes: u64,
+    /// Files of slices, which have their own background merge.
+    pub slices: usize,
+    /// Small enough for a single file.
+    pub fits: bool,
+}
+/// A pinned partition whose files become one.
+pub(crate) struct Merging {
+    table: Table,
+    day: i64,
+    horizon: u64,
+}
+/// A file with the stored rows of a partition that is not part of it yet.
+pub(crate) struct MergedFiles {
+    id: String,
+    day: i64,
+    inputs: Vec<Weak<Block>>,
+    cold: Vec<Weak<Slice>>,
+    purges: Purges,
+    keys: Vec<(SharedKey, u64)>,
+    forgotten: Vec<(SharedKey, u64)>,
+    pub file: Arc<Block>,
+}
+impl Partition {
+    fn fits(&self, limits: &Limits) -> bool {
+        let bytes: u64 = self.blocks.iter().map(|b| b.meta.size).sum();
+        self.index.len() <= limits.file_rows && bytes <= limits.file_bytes as u64
+    }
+}
+impl Merging {
+    pub fn paths(&self) -> Vec<PathBuf> {
+        let part = &self.table.parts[&self.day];
+        part.blocks.iter().map(|b| b.path.clone()).collect()
+    }
+    /// Write the rows of all files except those that have changed since. The
+    /// error is a file that did not have room for all of them, or none
+    /// if no stored row is left.
+    pub fn run(
+        self,
+        dir: &Path,
+        step: &dyn Fn(u64, u64) -> Result<()>,
+    ) -> Result<std::result::Result<MergedFiles, Option<PathBuf>>> {
+        let part = &self.table.parts[&self.day];
+        let old = |e: &Entry| !self.table.schema.series && e.deleted() && e.version <= self.horizon;
+        let stored = || part.index.iter().filter(|(k, _)| !part.dirty.contains(*k));
+        let keys = stored().filter(|(_, e)| !old(e)).map(|(k, _)| k);
+        let keys = keys.collect::<Vec<_>>();
+        if keys.is_empty() {
+            return Ok(Err(None));
+        }
+        let total = keys.len() as u64;
+        let cols = self.table.columns();
+        let written = |rows: usize| step(rows as u64, total);
+        let (file, entries) = self
+            .table
+            .write_file(dir, part, &keys, &cols, &LIMITS, &written)?;
+        if entries.len() < keys.len() {
+            return Ok(Err(Some(file.path.clone())));
+        }
+        let versions = keys.into_iter().cloned();
+        Ok(Ok(MergedFiles {
+            id: self.table.schema.id.clone(),
+            day: self.day,
+            inputs: part.blocks.iter().map(Arc::downgrade).collect(),
+            cold: part.cold.values().map(Arc::downgrade).collect(),
+            purges: self.table.purges.clone(),
+            keys: versions.zip(entries.iter().map(|e| e.version)).collect(),
+            forgotten: stored()
+                .filter(|(_, e)| old(e))
+                .map(|(k, e)| (k.clone(), e.version))
+                .collect(),
+            file,
+        }))
     }
 }
 /// Deleted keys of an ordinary table that alone justify a merge.
@@ -2271,7 +2353,8 @@ impl Table {
             }
             let mut keys = keys.as_slice();
             while !keys.is_empty() {
-                let (file, entries) = self.write_file(dir, part, keys, &cols, limits)?;
+                let (file, entries) =
+                    self.write_file(dir, part, keys, &cols, limits, &|_| Ok(()))?;
                 let (stored, rest) = keys.split_at(entries.len());
                 for (offset, (&key, e)) in stored.iter().zip(entries).enumerate() {
                     if !matches!(e.location, Location::Deleted) {
@@ -2293,6 +2376,77 @@ impl Table {
         }
         Ok(out)
     }
+    /// Partitions with their checkpoint files, the oldest first.
+    pub(crate) fn fragments(&self) -> impl Iterator<Item = Fragment> {
+        self.parts.iter().map(|(&day, p)| Fragment {
+            day,
+            hashes: p.blocks.iter().map(|b| b.meta.hash.clone()).collect(),
+            bytes: p.blocks.iter().map(|b| b.meta.size).sum(),
+            slices: p.cold.values().map(|s| s.blocks.len()).sum(),
+            fits: p.fits(&LIMITS),
+        })
+    }
+    /// Pin a partition that still begins with these files. Later checkpoints can
+    /// have added more, which are merged too.
+    pub(crate) fn merging(&self, day: i64, hashes: &[String], horizon: u64) -> Option<Merging> {
+        let part = self.parts.get(&day)?;
+        let found = part.blocks.iter().map(|b| &b.meta.hash);
+        if part.blocks.len() < 2 || !found.take(hashes.len()).eq(hashes) || !part.fits(&LIMITS) {
+            return None;
+        }
+        let mut table = Self::new((*self.schema).clone());
+        table.schema = self.schema.clone();
+        table.widths = self.widths.clone();
+        table.purges = self.purges.clone();
+        table.parts.insert(day, part.clone());
+        Some(Merging {
+            table,
+            day,
+            horizon,
+        })
+    }
+    /// Replace the files of a partition by the merged one. Rows that changed in
+    /// the meantime keep their new values, and files of later checkpoints stay.
+    /// False if the old files or the slices beside them are not the same.
+    pub(crate) fn place_files(&mut self, done: &MergedFiles) -> bool {
+        fn same<T>(old: &[Weak<T>], new: impl Iterator<Item = *const T>) -> bool {
+            old.iter().map(Weak::as_ptr).eq(new)
+        }
+        let Some(part) = self.parts.get(&done.day) else {
+            return false;
+        };
+        let count = done.inputs.len();
+        if self.schema.id != done.id
+            || self.purges != done.purges
+            || !same(
+                &done.inputs,
+                part.blocks.iter().take(count).map(Arc::as_ptr),
+            )
+            || !same(&done.cold, part.cold.values().map(Arc::as_ptr))
+        {
+            return false;
+        }
+        let p = Arc::make_mut(self.parts.get_mut(&done.day).expect("checked day"));
+        for (offset, (key, version)) in done.keys.iter().enumerate() {
+            if let Some(e) = p.index.get_mut(key)
+                && e.version == *version
+                && matches!(e.location, Location::Disk(..))
+            {
+                e.location = Location::Disk(done.file.clone(), offset);
+            }
+        }
+        for (key, version) in &done.forgotten {
+            if p.index
+                .get(key)
+                .is_some_and(|e| e.version == *version && e.deleted())
+            {
+                p.index.remove(key);
+                p.bytes -= weight(key);
+            }
+        }
+        p.blocks.splice(..count, [done.file.clone()]);
+        true
+    }
     /// Write as many of these keys as fit into one file, in their order. Return
     /// the file and the entries of the keys in it. Only a bounded batch of rows
     /// is in memory at a time.
@@ -2303,6 +2457,7 @@ impl Table {
         keys: &[&SharedKey],
         cols: &[usize],
         limits: &Limits,
+        written: &dyn Fn(usize) -> Result<()>,
     ) -> Result<(Arc<Block>, Vec<&'a Entry>)> {
         let mut writer = SegmentWriter::new(
             dir,
@@ -2335,6 +2490,7 @@ impl Table {
                 .collect::<Vec<_>>();
             writer.append(&self.schema, &items)?;
             entries.extend(window);
+            written(entries.len())?;
         }
         let file = writer.finish(dir, &self.schema, None)?;
         // Keep the footer, it has the time range of the file.
@@ -2347,6 +2503,7 @@ impl Table {
         if older.schema.id != self.schema.id {
             return;
         }
+        self.adopt_runs(older);
         for (&day, persisted) in &older.parts {
             if let Some(current) = self.parts.get(&day) {
                 if Arc::ptr_eq(current, persisted) {

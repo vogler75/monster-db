@@ -1,0 +1,503 @@
+//! Fewer files for one table on this node, on request of an administrator.
+//!
+//! A plan only names files. The work runs beside reads and writes on a pinned
+//! state, one group of files at a time. The next checkpoint puts the result in
+//! place if the files are still there. Neither queries nor writes wait for it,
+//! and values written in the meantime take precedence as always.
+use crate::{
+    bulk::{PackedRuns, Packing},
+    engine::State,
+    error::{Error, Result},
+    pack,
+    replication::{cluster::Replica, machine::Store},
+    schema::DAY,
+    table::{MergedFiles, Merging, Table},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
+
+/// Most work of one job. The rest needs another one.
+const MAX_BYTES: u64 = 1 << 30;
+const MAX_GROUPS: usize = 256;
+/// Written files that may wait for a checkpoint.
+const STAGED_BYTES: u64 = 256 << 20;
+/// Space to leave for the log and regular checkpoints.
+const RESERVE: u64 = 256 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Put complete uploads into larger files, without changing their bytes.
+    PackBulk,
+    /// Write the checkpoint files of a partition as one file.
+    MergeCheckpoints,
+}
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PackBulk => "PACK_BULK",
+            Self::MergeCheckpoints => "MERGE_CHECKPOINTS",
+        }
+    }
+    pub fn parse(name: &str) -> Result<Self> {
+        [Self::PackBulk, Self::MergeCheckpoints]
+            .into_iter()
+            .find(|m| m.name() == name)
+            .ok_or_else(|| Error::invalid("unknown compaction mode"))
+    }
+}
+
+/// Files that become one. Names them without keeping them alive.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Group {
+    source: Source,
+    pub files: usize,
+    pub bytes: u64,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Source {
+    /// Start and hash of each upload.
+    Runs(Vec<(i64, String)>),
+    /// Partition and the hashes of its files.
+    Files(i64, Vec<String>),
+}
+impl Group {
+    /// Space for the new file. Merged rows can compress less well.
+    pub fn space(&self) -> u64 {
+        match self.source {
+            Source::Runs(_) => self.bytes + pack::MAGIC.len() as u64,
+            Source::Files(..) => self.bytes + self.bytes / 2,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Plan {
+    pub groups: Vec<Group>,
+    /// Files that stay as they are, by reason.
+    pub skipped: BTreeMap<&'static str, usize>,
+    /// Groups and files beyond the limits of one job.
+    pub left: (usize, usize),
+}
+impl Plan {
+    pub fn files(&self) -> usize {
+        self.groups.iter().map(|g| g.files).sum()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.groups.iter().map(|g| g.bytes).sum()
+    }
+    pub fn space(&self) -> u64 {
+        self.groups.iter().map(Group::space).sum()
+    }
+    fn skip(&mut self, reason: &'static str, files: usize) {
+        if files > 0 {
+            *self.skipped.entry(reason).or_default() += files;
+        }
+    }
+    fn add(&mut self, group: Group) {
+        let full = self.groups.len() >= MAX_GROUPS || self.bytes() + group.bytes > MAX_BYTES;
+        if full || self.left.0 > 0 {
+            self.left.0 += 1;
+            self.left.1 += group.files;
+        } else {
+            self.groups.push(group);
+        }
+    }
+}
+
+/// Select files from metadata only, the oldest first.
+pub(crate) fn plan(
+    state: &State,
+    table: &Table,
+    mode: Mode,
+    within: Option<&RangeInclusive<i64>>,
+    today: i64,
+) -> Result<Plan> {
+    if within.is_some() && !table.schema.series {
+        return Err(Error::invalid("only a time series has files by period"));
+    }
+    let mut uses = HashMap::<&str, usize>::new();
+    for file in state.files() {
+        *uses.entry(&file.meta.hash).or_default() += 1;
+    }
+    let shared = |hash: &str| uses.get(hash).is_some_and(|n| *n > 1);
+    let inside = |day: i64| within.is_none_or(|days| days.contains(&day));
+    let mut plan = Plan::default();
+    match mode {
+        Mode::PackBulk => {
+            let mut open = vec![];
+            let mut size = pack::MAGIC.len() as u64;
+            let close = |plan: &mut Plan, open: &mut Vec<(i64, String)>, size: &mut u64| {
+                let bytes = std::mem::replace(size, pack::MAGIC.len() as u64);
+                let runs = std::mem::take(open);
+                match runs.len() {
+                    0 => {}
+                    1 => plan.skip("SINGLE", 1),
+                    files => plan.add(Group {
+                        source: Source::Runs(runs),
+                        files,
+                        bytes: bytes - pack::MAGIC.len() as u64,
+                    }),
+                }
+            };
+            for run in table.runs.values() {
+                let segment = &run.meta.segment;
+                let days = [run.meta.start, run.meta.end].map(|t| inside(t.div_euclid(DAY)));
+                let reason = if segment.place.is_some() {
+                    days.contains(&true).then_some("PACKED")
+                } else if days != [true; 2] {
+                    days.contains(&true).then_some("CROSSES_PERIOD")
+                } else if shared(&segment.hash) {
+                    Some("SHARED")
+                } else {
+                    if open.len() == pack::MAX_MEMBERS || size + segment.size > pack::MAX_BYTES {
+                        close(&mut plan, &mut open, &mut size);
+                    }
+                    open.push((run.meta.start, segment.hash.clone()));
+                    size += segment.size;
+                    continue;
+                };
+                // A pack only has neighbours.
+                close(&mut plan, &mut open, &mut size);
+                if let Some(reason) = reason {
+                    plan.skip(reason, 1);
+                }
+            }
+            close(&mut plan, &mut open, &mut size);
+        }
+        Mode::MergeCheckpoints => {
+            for part in table.fragments() {
+                if table.schema.series && !inside(part.day) {
+                    continue;
+                }
+                plan.skip("SLICE", part.slices);
+                let files = part.hashes.len();
+                let reason = if files < 2 {
+                    Some("SINGLE")
+                } else if table.schema.series && part.day >= today {
+                    Some("CURRENT_DAY")
+                } else if !part.fits {
+                    Some("TOO_LARGE")
+                } else if part.hashes.iter().any(|h| shared(h)) {
+                    Some("SHARED")
+                } else {
+                    None
+                };
+                match reason {
+                    Some(reason) => plan.skip(reason, files),
+                    None => plan.add(Group {
+                        source: Source::Files(part.day, part.hashes),
+                        files,
+                        bytes: part.bytes,
+                    }),
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+enum Pinned {
+    Runs(Packing),
+    Files(Merging),
+}
+enum Output {
+    Runs(PackedRuns),
+    Files(MergedFiles),
+}
+/// A new file for the next checkpoint.
+pub(crate) struct Done {
+    database: String,
+    table: String,
+    installed: u64,
+    output: Output,
+    /// 0 while it waits, then 1 if it was published or 2 if not.
+    settled: AtomicU8,
+}
+impl Done {
+    pub fn path(&self) -> &Path {
+        match &self.output {
+            Output::Runs(r) => &r.path,
+            Output::Files(f) => &f.file.path,
+        }
+    }
+    fn size(&self) -> u64 {
+        match &self.output {
+            Output::Runs(r) => r.size,
+            Output::Files(f) => f.file.meta.size,
+        }
+    }
+    /// A snapshot of another node can have replaced the pinned state.
+    pub fn valid(&self, store: &Store) -> bool {
+        self.installed == store.installed.load(Ordering::Acquire)
+    }
+    pub fn settle(&self, published: bool) {
+        let result = if published { 1 } else { 2 };
+        self.settled.store(result, Ordering::Release);
+    }
+}
+impl State {
+    /// Put a new file in place. False if the files that it replaces changed.
+    pub(crate) fn compact(&mut self, done: &Done) -> bool {
+        self.databases
+            .get_mut(&done.database)
+            .and_then(|d| d.tables.get_mut(&done.table))
+            .is_some_and(|t| match &done.output {
+                Output::Runs(r) => t.place_runs(r),
+                Output::Files(f) => t.place_files(f),
+            })
+    }
+}
+
+/// Observed and stopped by clients while the work runs.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// Input bytes of finished groups and of the current one.
+    pub bytes: AtomicU64,
+    /// Groups whose work has ended in any way.
+    pub groups: AtomicU64,
+    pub publishing: AtomicBool,
+    pub cancelled: AtomicBool,
+    pub result: parking_lot::Mutex<Published>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Published {
+    pub groups: u64,
+    pub files_before: u64,
+    pub files_after: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Groups that stayed as they are because their files had changed.
+    pub changed: u64,
+    /// Groups that would not have become a single file.
+    pub oversized: u64,
+    /// Replaced files that can still have readers.
+    pub replaced: Vec<PathBuf>,
+}
+
+/// What a job works on.
+pub(crate) struct Order {
+    pub database: String,
+    pub table: String,
+    pub id: String,
+    pub installed: u64,
+    pub groups: Vec<Group>,
+}
+fn cancelled() -> Error {
+    Error::new("57014", "compaction cancelled")
+}
+/// Pin the files of a group. Nothing if they are not all there any more.
+fn pin(state: &State, order: &Order, group: &Group) -> Option<(Pinned, Vec<PathBuf>)> {
+    let table = state.table(&order.database, &order.table).ok()?;
+    if table.schema.id != order.id {
+        return None;
+    }
+    match &group.source {
+        Source::Runs(runs) => {
+            let job = table.packing(runs)?;
+            let paths = job.paths();
+            Some((Pinned::Runs(job), paths))
+        }
+        Source::Files(day, hashes) => {
+            let job = table.merging(*day, hashes, state.horizon())?;
+            let paths = job.paths();
+            Some((Pinned::Files(job), paths))
+        }
+    }
+}
+struct Staged {
+    done: Arc<Done>,
+    files: u64,
+    bytes: u64,
+    paths: Vec<PathBuf>,
+}
+fn write(
+    store: &Store,
+    order: &Order,
+    group: &Group,
+    progress: &Progress,
+) -> Result<Option<Staged>> {
+    let pinned = pin(&store.state.load_full(), order, group);
+    if order.installed != store.installed.load(Ordering::Acquire) {
+        return Err(Error::new(
+            "40001",
+            "another node has replaced the data of this one, preview again",
+        ));
+    }
+    let Some((job, paths)) = pinned else {
+        progress.result.lock().changed += 1;
+        return Ok(None);
+    };
+    let dir = store.disk.tables();
+    if let Some(free) = crate::management::metrics::free_bytes(&dir)
+        && free < group.space() + RESERVE
+    {
+        return Err(Error::new(
+            "53100",
+            format!(
+                "{} MiB of free disk space are not enough for the next file and {} MiB in reserve",
+                free >> 20,
+                RESERVE >> 20
+            ),
+        ));
+    }
+    let before = progress.bytes.load(Ordering::Acquire);
+    let step = |done: u64, total: u64| {
+        #[cfg(feature = "test-controls")]
+        crate::faults::slow_compact();
+        let share = u128::from(group.bytes) * u128::from(done) / u128::from(total.max(1));
+        let share = (share as u64).min(group.bytes);
+        progress.bytes.store(before + share, Ordering::Release);
+        if progress.cancelled.load(Ordering::Acquire) || store.slices.is_closed() {
+            return Err(cancelled());
+        }
+        Ok(())
+    };
+    let files = paths.len() as u64;
+    let output = match job {
+        Pinned::Runs(job) => Output::Runs(job.run(&dir, &step)?),
+        Pinned::Files(job) => match job.run(&dir, &step)? {
+            Ok(merged) => Output::Files(merged),
+            Err(partial) => {
+                let mut result = progress.result.lock();
+                match partial {
+                    Some(path) => {
+                        store.discard(&path);
+                        result.oversized += 1;
+                    }
+                    None => result.changed += 1,
+                }
+                return Ok(None);
+            }
+        },
+    };
+    let done = Arc::new(Done {
+        database: order.database.clone(),
+        table: order.table.clone(),
+        installed: order.installed,
+        output,
+        settled: AtomicU8::new(0),
+    });
+    #[cfg(feature = "test-controls")]
+    crate::faults::crash(crate::faults::COMPACTED);
+    store.compacted.lock().push(done.clone());
+    Ok(Some(Staged {
+        done,
+        files,
+        bytes: group.bytes,
+        paths,
+    }))
+}
+/// Request checkpoints until each of these files is in place or refused.
+async fn publish(node: &Replica, staged: &mut Vec<Staged>, progress: &Progress) -> Result<()> {
+    let mut asked: Option<Instant> = None;
+    progress.publishing.store(true, Ordering::Release);
+    loop {
+        staged.retain(|s| {
+            let settled = s.done.settled.load(Ordering::Acquire);
+            let mut result = progress.result.lock();
+            match settled {
+                0 => return true,
+                1 => {
+                    result.groups += 1;
+                    result.files_before += s.files;
+                    result.files_after += 1;
+                    result.bytes_before += s.bytes;
+                    result.bytes_after += s.done.size();
+                    result.replaced.extend(s.paths.iter().cloned());
+                }
+                _ => result.changed += 1,
+            }
+            false
+        });
+        if staged.is_empty() {
+            progress.publishing.store(false, Ordering::Release);
+            return Ok(());
+        }
+        if node.store.disk.fault.get().is_some() || node.store.slices.is_closed() {
+            return Err(Error::unavailable("this node stops"));
+        }
+        if asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let request = node.raft.trigger().snapshot().await;
+            request.map_err(Error::internal)?;
+            asked = Some(Instant::now());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+/// Work through all groups. Those that are finished remain valid if a later one
+/// fails or the job is cancelled.
+pub(crate) async fn run(node: Replica, order: Order, progress: Arc<Progress>) -> Result<()> {
+    let store = node.store.clone();
+    let _task = store.work.compaction.start();
+    let order = Arc::new(order);
+    let mut staged = vec![];
+    let mut outcome = Ok(());
+    let mut total = 0;
+    for i in 0..order.groups.len() {
+        // The memory limit of the key index matters more.
+        while store.slices.moves() && !progress.cancelled.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(100)).await;
+        }
+        if progress.cancelled.load(Ordering::Acquire) {
+            outcome = Err(cancelled());
+            break;
+        }
+        let task = {
+            let (store, order, progress) = (store.clone(), order.clone(), progress.clone());
+            tokio::task::spawn_blocking(move || write(&store, &order, &order.groups[i], &progress))
+        };
+        match task.await.unwrap_or_else(|e| Err(Error::internal(e))) {
+            Ok(Some(new)) => {
+                // A clean-up that had already begun could have removed a file
+                // of the same name from an earlier attempt.
+                let guard = store.serial.lock().await;
+                let waiting = new.done.settled.load(Ordering::Acquire) == 0;
+                if waiting && !new.done.path().is_file() {
+                    store
+                        .compacted
+                        .lock()
+                        .retain(|d| !Arc::ptr_eq(d, &new.done));
+                    new.done.settle(false);
+                }
+                drop(guard);
+                staged.push(new);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                outcome = Err(e);
+                break;
+            }
+        }
+        total += order.groups[i].bytes;
+        progress.bytes.store(total, Ordering::Release);
+        progress.groups.fetch_add(1, Ordering::AcqRel);
+        if staged.iter().map(|s| s.done.size()).sum::<u64>() >= STAGED_BYTES {
+            publish(&node, &mut staged, &progress).await?;
+        }
+    }
+    publish(&node, &mut staged, &progress).await?;
+    outcome
+}
+
+/// Remove replaced files after their last reader, also without new checkpoints.
+pub async fn reclaim(node: Replica) -> std::io::Result<()> {
+    loop {
+        sleep(Duration::from_secs(2)).await;
+        let store = node.store.clone();
+        let guard = store.serial.lock().await;
+        let job = store.clone();
+        tokio::task::spawn_blocking(move || job.reclaim_idle()).await?;
+        drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod tests;

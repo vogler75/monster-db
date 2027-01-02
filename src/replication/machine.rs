@@ -44,7 +44,34 @@ pub struct Manifest {
     pub meta: Meta,
     pub image: Image,
 }
+/// Marks a checkpoint with a map of packs. A version that does not know packs
+/// expects a number here and refuses to start, instead of missing files.
+const PACKED: &str = "packs-v1";
 impl Manifest {
+    /// The record of a checkpoint. Without packs it is the plain manifest that
+    /// earlier versions write.
+    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
+        let map = crate::pack::Map::of(&self.image);
+        if map.is_empty() {
+            return super::log::encode(self);
+        }
+        super::log::encode(&(PACKED, self, map))
+    }
+    pub(crate) fn decode(record: &[u8]) -> io::Result<Self> {
+        // The content is an array, of three elements with a map and of five in
+        // a plain manifest.
+        const WITH_MAP: u8 = 0x93;
+        if record.get(36) != Some(&WITH_MAP) {
+            return super::log::decode(record);
+        }
+        let (kind, mut manifest, map): (String, Self, crate::pack::Map) =
+            super::log::decode(record)?;
+        if kind != PACKED {
+            return Err(err("unknown kind of checkpoint"));
+        }
+        map.apply(&mut manifest.image).map_err(err)?;
+        Ok(manifest)
+    }
     pub fn check(&self, disk: &Disk) -> io::Result<()> {
         if self.format != FORMAT
             || self.cluster != disk.cluster
@@ -160,6 +187,8 @@ struct Header {
 pub struct Store {
     pub(crate) work: crate::activity::Background,
     pub(crate) slices: crate::slices::Slices,
+    /// Consolidated files for the next checkpoint.
+    pub(crate) compacted: Mutex<Vec<Arc<crate::compact::Done>>>,
     pub disk: Arc<Disk>,
     pub state: ArcSwap<State>,
     header: Mutex<Header>,
@@ -188,7 +217,7 @@ impl Store {
     ) -> io::Result<Arc<Self>> {
         let begun = Instant::now();
         let current = disk
-            .read::<Manifest>("checkpoint")?
+            .checkpoint()?
             .map(|m| m.load_reporting(&disk, mode, startup))
             .transpose()?;
         let (meta, mut state) = current
@@ -251,13 +280,31 @@ impl Store {
                 .is_some_and(crate::storage::is_stage)
             {
                 std::fs::remove_file(path)?;
-            } else if !live.contains(&path) && crate::storage::is_segment(&path) {
+            } else if !live.contains(&path)
+                && (crate::storage::is_segment(&path) || crate::pack::is_pack(&path))
+            {
+                retired.insert(path, vec![]);
+            }
+        }
+        // Uploads that an earlier checkpoint has replaced. The name of a file
+        // is its checksum.
+        let obsolete = disk.read::<Vec<String>>("obsolete")?.unwrap_or_default();
+        for name in obsolete {
+            let path = disk.tables().join(&name);
+            let hash = name.strip_suffix(".parquet").unwrap_or_default();
+            if crate::pack::is_hash(hash)
+                && !live.contains(&path)
+                && !retired.contains_key(&path)
+                && path.is_file()
+                && crate::storage::digest(&path).is_ok_and(|found| found == hash)
+            {
                 retired.insert(path, vec![]);
             }
         }
         Ok(Arc::new(Self {
             work: Default::default(),
             slices: Default::default(),
+            compacted: Default::default(),
             disk,
             state: ArcSwap::new(state),
             header: Mutex::new(Header {
@@ -307,7 +354,18 @@ impl Store {
         // immediate transaction is the durable generation switch.
         #[cfg(feature = "test-controls")]
         crate::faults::crash(crate::faults::MANIFEST);
-        self.disk.write("checkpoint", p.manifest.as_ref())?;
+        let live = p.state.files().map(|b| &b.path).collect::<HashSet<_>>();
+        let obsolete = {
+            let h = self.header.lock();
+            let old = h.current.iter().flat_map(|old| old.state.files());
+            let names = old.map(|b| &b.path).chain(h.retired.keys());
+            let names = names.filter(|path| !live.contains(path));
+            names
+                .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let obsolete = obsolete.into_iter().collect::<Vec<_>>();
+        self.disk.switch(&p.manifest, &obsolete)?;
         #[cfg(feature = "test-controls")]
         crate::faults::crash(crate::faults::PUBLISHED);
         let mut h = self.header.lock();
@@ -324,14 +382,7 @@ impl Store {
             self.state.store(active);
         }
         self.checkpoint.store(height, Ordering::Release);
-        // Also keep slices that only the next checkpoint will take.
-        let waiting = self.slices.finished.lock().clone();
-        let live = p
-            .state
-            .files()
-            .chain(waiting.iter().flat_map(|f| &f.done.slice.blocks))
-            .map(|b| b.path.clone())
-            .collect::<HashSet<_>>();
+        let state = p.state.clone();
         if let Some(old) = h.current.replace(p) {
             for b in old.state.files() {
                 let refs = h.retired.entry(b.path.clone()).or_default();
@@ -341,8 +392,24 @@ impl Store {
                 }
             }
         }
-        let mut retired = std::mem::take(&mut h.retired);
         drop(h);
+        self.reclaim(&[&state]);
+        Ok(())
+    }
+    /// Remove retired files without readers. The caller holds `serial`, so that
+    /// no import brings back a file at the same time.
+    fn reclaim(&self, states: &[&State]) {
+        // Also keep files that only the next checkpoint will take.
+        let waiting = self.slices.finished.lock().clone();
+        let compacted = self.compacted.lock().clone();
+        let live = states
+            .iter()
+            .flat_map(|s| s.files())
+            .chain(waiting.iter().flat_map(|f| &f.done.slice.blocks))
+            .map(|b| b.path.as_path())
+            .chain(compacted.iter().map(|d| d.path()))
+            .collect::<HashSet<_>>();
+        let mut retired = std::mem::take(&mut self.header.lock().retired);
         // Keep a reader's file alive through its final row selection. Never
         // remove an active file if a later identical checkpoint reuses its hash.
         let incoming = self.incoming.lock();
@@ -351,14 +418,37 @@ impl Store {
             if !refs.is_empty() || incoming.contains(path) {
                 return true;
             }
-            if live.contains(path) {
+            if live.contains(path.as_path()) {
                 return false;
             }
             matches!(std::fs::remove_file(path),Err(e) if e.kind()!=io::ErrorKind::NotFound)
         });
         drop(incoming);
         self.header.lock().retired.extend(retired);
-        Ok(())
+    }
+    /// Remove retired files whose last reader has finished since the last
+    /// checkpoint. An idle node would otherwise keep them.
+    pub(crate) fn reclaim_idle(&self) {
+        let (ready, current) = {
+            let h = self.header.lock();
+            let mut refs = h.retired.values();
+            let ready = refs.any(|refs| refs.iter().all(|r| r.strong_count() == 0));
+            (ready, h.current.clone())
+        };
+        let Some(current) = current.filter(|_| ready) else {
+            return;
+        };
+        self.reclaim(&[&current.state, &self.state.load_full()]);
+    }
+    /// How many of these files still wait for their last reader.
+    pub(crate) fn awaiting(&self, paths: &[PathBuf]) -> usize {
+        let h = self.header.lock();
+        paths.iter().filter(|p| h.retired.contains_key(*p)).count()
+    }
+    /// Let the next clean-up remove a file unless a checkpoint uses it by then.
+    pub(crate) fn discard(&self, path: &std::path::Path) {
+        let mut h = self.header.lock();
+        h.retired.entry(path.to_owned()).or_default();
     }
     pub async fn build(self: &Arc<Self>, force_compact: bool) -> io::Result<Package> {
         let guard = self.serial.lock().await;
@@ -381,6 +471,8 @@ impl Store {
         // are left to the next clean-up of retired files.
         let finished = self.slices.finished.lock().clone();
         let taken = finished.clone();
+        let compacted = self.compacted.lock().clone();
+        let replaced = compacted.clone();
         let store = self.clone();
         let p = tokio::task::spawn_blocking(move || -> io::Result<Package> {
             let mut pinned = pinned;
@@ -389,10 +481,18 @@ impl Store {
                 if !f.valid(&store) || !state.swap(f) {
                     // Remove its files with the next checkpoint.
                     store.slices.finished.lock().retain(|o| !Arc::ptr_eq(o, f));
-                    let mut header = store.header.lock();
                     for block in &f.done.slice.blocks {
-                        header.retired.entry(block.path.clone()).or_default();
+                        store.discard(&block.path);
                     }
+                }
+            }
+            for done in &compacted {
+                let state = Arc::make_mut(&mut pinned);
+                if !done.valid(&store) || !state.compact(done) {
+                    // Its files have changed since. They stay as they are.
+                    store.compacted.lock().retain(|o| !Arc::ptr_eq(o, done));
+                    store.discard(done.path());
+                    done.settle(false);
                 }
             }
             let (persisted, image) = pinned
@@ -421,6 +521,13 @@ impl Store {
             .finished
             .lock()
             .retain(|f| !taken.iter().any(|t| Arc::ptr_eq(f, t)));
+        self.compacted.lock().retain(|d| {
+            let published = replaced.iter().any(|r| Arc::ptr_eq(d, r));
+            if published {
+                d.settle(true);
+            }
+            !published
+        });
         self.compaction_published.store(request, Ordering::Release);
         drop(guard);
         Ok(p)
@@ -473,6 +580,13 @@ impl RaftStateMachine<Types> for Machine {
                             .await
                             .map_err(err)??,
                         );
+                        // A repeated upload that is already in a pack leaves
+                        // this file without a use.
+                        if let Some(block) = &b.block {
+                            let mut h = self.0.header.lock();
+                            let refs = h.retired.entry(block.path.clone()).or_default();
+                            refs.push(Arc::downgrade(block));
+                        }
                     }
                 }
             }
@@ -561,11 +675,20 @@ impl RaftStateMachine<Types> for Machine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{config::Config, ingest};
     use StartupVerification::{Full, Quick};
 
+    pub(crate) fn manifest(cluster: &str, image: Image) -> Manifest {
+        Manifest {
+            format: FORMAT,
+            id: "test".into(),
+            cluster: cluster.into(),
+            meta: Default::default(),
+            image,
+        }
+    }
     struct Lab {
         _dir: tempfile::TempDir,
         config: Config,
