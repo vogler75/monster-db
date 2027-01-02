@@ -516,6 +516,7 @@ async function months(lab, leader) {
       60000,
       "files for two months"
     )
+  const automatic = (n, id) => call(n, "AutomaticMerge", { id })
   const sources = async (n, id) => {
     const { items } = await listed(n, id)
     return items.map((f) => f.source).sort()
@@ -544,6 +545,24 @@ async function months(lab, leader) {
     assert.deepEqual(await sources(n, waits), Array(6).fill("checkpoint"))
     assert.deepEqual(await query(n, "SELECT count(*)::int AS n,sum(v) AS s FROM daily"), others)
     assert.deepEqual(await query(n, "SELECT count(*)::int AS n,sum(v) AS s FROM waits"), others)
+  }
+  for (const n of lab.nodes) {
+    const done = await until(
+      async () => {
+        const found = await automatic(n, daily)
+        return !found.waitingForCheckpoint && !found.dueDays && found.last && found
+      },
+      20000,
+      "end of the automatic merge"
+    )
+    assert.equal(done.nodeId, String(n.id))
+    assert.deepEqual([done.running, done.nextPeriod, done.nextAt], [null, null, null])
+    assert.match(done.last.period, /^2025-01-0[123]$/)
+    assert.deepEqual([done.last.filesBefore, done.last.filesAfter, done.last.rowCount], ["2", "1", "10"])
+    // Ten years after the first day.
+    const held = await automatic(n, waits)
+    assert.deepEqual([held.last, held.dueDays, held.nextPeriod], [null, 0, "2025-01-01"])
+    assert.equal(held.nextAt, new Date((epoch + 3651 * DAY) * 1000).toISOString().replace(".000", ""))
   }
   console.info("PASS finished days become one slice each, and a table can wait longer")
   console.info("PASS 25 finished days become one file for each of two months on every node")

@@ -157,6 +157,14 @@ mutation CancelCompaction($id: ID!) {
   cancelCompaction(id: $id) { ...CompactionState }
 }
 
+query AutomaticMerge($id: ID!) {
+  automaticMerge(tableId: $id) {
+    nodeId waitingForCheckpoint dueDays nextPeriod nextAt
+    running { period startedAt processedRows totalRows filesBefore }
+    last { period finishedAt filesBefore filesAfter rowCount }
+  }
+}
+
 query ExternalFileStatus($id: ID!) {
   externalFile(tableId: $id) { nodeId location state }
 }

@@ -688,5 +688,8 @@ try {
 // existing console fixture. Also runnable alone via npm run test:graph-ui.
 await import("./graph-ui.mjs")
 
+// The database selector and the address. Runnable alone with node database-ui.mjs.
+await import("./database-ui.mjs")
+
 // Combining files has its own node too. Runnable alone with node compact-ui.mjs.
 await import("./compact-ui.mjs")

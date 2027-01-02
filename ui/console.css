@@ -200,7 +200,8 @@ svg {
 .modal-actions,
 .modal-head,
 .pair,
-.db-select,
+#database,
+.result-origin,
 .detail-head,
 .editor-tools,
 .parameter,
@@ -471,20 +472,40 @@ svg {
   margin-left: 228px;
 }
 .topbar {
-  justify-content: space-between;
-  height: 62px;
+  gap: 10px 14px;
+  min-height: 62px;
   padding: 0 3.2%;
   border-bottom: 1px solid var(--line);
   background: #0a161c99;
   color: var(--muted);
 }
 #breadcrumbs {
+  flex: none;
   font-size: 13px;
 }
+/* Room for the longest name of a page with the selector, so that it stays in one place. */
 #breadcrumbs strong {
+  min-width: 86px;
   color: var(--ink);
 }
+#database {
+  flex: 0 1 240px;
+  min-width: 120px;
+  gap: 8px;
+  color: var(--accent);
+}
+#database select {
+  width: 100%;
+  color: var(--ink);
+}
+#role {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
 .tools {
+  flex: none;
+  margin-left: auto;
   gap: 12px;
 }
 .clock {
@@ -770,15 +791,6 @@ tbody tr:hover {
   max-height: max(100%, calc(100vh - 200px));
   overflow: auto;
 }
-.db-select {
-  padding: 16px 14px;
-  border-bottom: 1px solid var(--line);
-  color: var(--accent);
-}
-.db-select select {
-  width: 100%;
-  color: var(--ink);
-}
 .explorer .section-head {
   padding: 10px 15px;
   border: 0;
@@ -950,6 +962,14 @@ tbody tr:hover {
 .setting-value {
   display: grid;
   gap: 2px;
+}
+.auto-merge {
+  display: grid;
+  flex: 1 1 100%;
+  gap: 6px;
+}
+.auto-merge:empty {
+  display: none;
 }
 .compaction {
   display: grid;
@@ -1460,6 +1480,25 @@ dialog form {
   padding: 12px 20px;
   border-top: 1px solid var(--line);
 }
+.result-origin {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--sunken);
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.result-origin:empty,
+.editor-notice:empty,
+.title .actions:empty,
+#role:empty {
+  display: none;
+}
+.result-origin strong {
+  color: var(--ink);
+}
 .query-failure {
   padding: 18px;
   align-items: start;
@@ -1611,7 +1650,7 @@ dialog form {
     font-size: 13px;
   }
   .topbar {
-    height: 46px;
+    min-height: 46px;
   }
   #content {
     padding-top: 20px;
@@ -1651,8 +1690,14 @@ dialog form {
     flex-shrink: 0;
     max-width: 210px;
   }
-  .db-select {
-    padding: 10px 14px;
+  /* A row of its own, because long names need the width. */
+  .topbar {
+    flex-wrap: wrap;
+    padding-block: 7px;
+  }
+  #database {
+    order: 1;
+    flex-basis: 100%;
   }
   .explorer .section-head {
     min-height: auto;
@@ -1924,6 +1969,9 @@ dialog form {
   gap: 14px;
   align-items: stretch;
 }
+.graph-wide {
+  grid-template-columns: minmax(0, 2fr) minmax(340px, 1fr);
+}
 .graph-explorer {
   display: flex;
   flex-direction: column;
@@ -2019,12 +2067,14 @@ dialog form {
   width: 26px;
   height: 26px;
   background: #1f3a4b;
-  color: #8dcaff;
   border-radius: 7px;
 }
-.graph-symbol.sensor {
+.graph-symbol.graph-tone-signal {
   background: var(--pale);
-  color: var(--accent);
+  transform: rotate(45deg) scale(0.84);
+}
+.graph-tone-signal > svg {
+  transform: rotate(-45deg);
 }
 .graph-caption {
   font-weight: 550;
@@ -2143,55 +2193,284 @@ dialog form {
 .graph-overview input {
   font-family: var(--mono);
 }
-.graph-network {
-  background:
-    radial-gradient(var(--edge) 0.9px, transparent 1px) 0 0/19px 19px,
-    var(--sunken);
-  padding: 0;
+.graph-view {
   display: grid;
-  align-content: start;
+  grid-template-rows: clamp(380px, 64vh, 760px) auto;
 }
-.graph-network svg {
-  min-width: 100%;
+.graph-stage {
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  background:
+    radial-gradient(#1b3540 0.9px, transparent 1px) 0 0/22px 22px,
+    var(--sunken);
+}
+.graph-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  user-select: none;
+}
+.graph-canvas.moving {
+  cursor: grabbing;
+}
+.graph-canvas:focus-visible {
+  outline-offset: -3px;
 }
 .graph-wire {
   fill: none;
-  stroke: var(--muted);
-  stroke-width: 1.4;
+  pointer-events: none;
+  stroke: #6d8d99;
+  stroke-opacity: 0.75;
+  stroke-width: var(--wire);
 }
-.graph-wire.cross {
-  stroke-dasharray: 4 4;
-  stroke: var(--accent);
+.graph-tone-signal {
+  color: var(--accent);
 }
-.graph-point {
+.graph-tone-0 {
+  color: #8dcaff;
+}
+.graph-tone-1 {
+  color: #ffca7e;
+}
+.graph-tone-2 {
+  color: #cbb5ff;
+}
+.graph-tone-3 {
+  color: #ff9fc6;
+}
+.graph-tone-4 {
+  color: #aee57f;
+}
+.graph-tone-5 {
+  color: #ffae8a;
+}
+.graph-tone-6 {
+  color: #7fdff2;
+}
+.graph-tone-7 {
+  color: #ebe27c;
+}
+.graph-tone-8 {
+  color: #b8c9d1;
+}
+.graph-tone-9 {
+  color: #e08fff;
+}
+.graph-node {
   cursor: pointer;
   outline: none;
 }
-.graph-point rect {
-  fill: var(--raised);
-  stroke: #598ba2;
+.graph-node .shape {
+  fill: #18303a;
+  stroke: currentColor;
+  stroke-width: 1.8;
 }
-.graph-point.signal rect {
-  fill: var(--pale);
-  stroke: #438e80;
+.graph-node .glyph {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.graph-point text {
-  fill: var(--ink);
-  font-size: 12px;
-  font-weight: 550;
+.graph-names text,
+.graph-kinds text {
   text-anchor: middle;
+  stroke: var(--sunken);
+  stroke-width: 0.28em;
+  stroke-linejoin: round;
+  paint-order: stroke;
+  pointer-events: none;
 }
-.graph-point .type {
-  fill: var(--muted);
-  font-weight: 500;
-  letter-spacing: 1px;
-  font-size: 9px;
+.graph-names text {
+  display: none;
+  fill: var(--ink);
+  font-weight: 550;
 }
-.graph-point:hover rect,
-.graph-point:focus-visible rect,
-.graph-point[aria-pressed="true"] rect {
+.graph-names .named {
+  display: inline;
+}
+.graph-kinds text {
+  fill: var(--hover);
+  font-size: 0.83em;
+}
+.graph-canvas.close .cut,
+.graph-canvas:not(.close) .rest {
+  display: none;
+}
+.graph-canvas.far .glyph {
+  display: none;
+}
+.graph-canvas.far .graph-wire {
+  stroke-opacity: 0.42;
+}
+.graph-canvas.far .shape {
+  fill: currentColor;
+}
+.graph-node:hover .shape,
+.graph-node[aria-pressed="true"] .shape {
+  stroke-width: 3.2;
+  fill: #24505a;
+}
+.graph-node[aria-pressed="true"] .shape {
+  stroke: #fff;
+}
+.graph-node:focus-visible .shape {
+  stroke: #45a5ed;
+  stroke-width: 5;
+}
+.graph-canvas.lit .graph-names > :not(.on) {
+  fill-opacity: 0.35;
+  stroke-opacity: 0;
+}
+.graph-canvas.lit .graph-node:not(.on, :hover, :focus-visible) {
+  fill-opacity: 0.25;
+  stroke-opacity: 0.25;
+}
+.graph-canvas.lit .graph-wire:not(.on) {
+  stroke-opacity: 0.18;
+}
+.graph-canvas.lit .graph-wire.on,
+.graph-wire.hot {
   stroke: var(--accent);
-  stroke-width: 2.5;
+  stroke-opacity: 1;
+  stroke-width: calc(var(--wire) * 1.4);
+}
+.graph-view-tools,
+.graph-view-zoom {
+  position: absolute;
+  display: flex;
+  gap: 6px;
+}
+.graph-view-tools {
+  top: 12px;
+  left: 12px;
+  align-items: center;
+}
+.graph-busy {
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: var(--raised);
+  font-size: 12px;
+}
+.graph-view-zoom {
+  top: 12px;
+  right: 12px;
+  flex-direction: column;
+  align-items: stretch;
+}
+.graph-view-zoom .button {
+  justify-content: center;
+  padding-inline: 0;
+}
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  border-top: 1px solid var(--line);
+  gap: 4px 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.graph-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+}
+.graph-legend .graph-symbol {
+  width: 20px;
+  height: 20px;
+}
+.graph-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  max-width: min(320px, 90%);
+  padding: 7px 11px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: var(--raised);
+  box-shadow: 0 6px 24px #0008;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.graph-shown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.graph-limit {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warn);
+}
+.graph-stale {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 18px;
+}
+.graph-stale:empty {
+  display: none;
+}
+/* Full screen. The page stays in place below it, and dialogs and messages above it. */
+body.graph-full {
+  overflow: hidden;
+}
+.graph-full #rail,
+.graph-full .topbar,
+.graph-full .graph-work > :not(.graph-columns),
+.graph-full .page:has(.graph-columns) > :not(.graph-work) {
+  visibility: hidden;
+}
+.graph-full #notice {
+  position: fixed;
+  left: 20px;
+  bottom: 20px;
+  z-index: 6;
+  max-width: min(560px, 60vw);
+  pointer-events: none;
+}
+.graph-full .graph-columns {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr) minmax(320px, 400px);
+  gap: 10px;
+  padding: 10px;
+  background: var(--bg);
+}
+.graph-full .graph-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+.graph-full .graph-collapsed .graph-side {
+  display: none;
+}
+.graph-full .graph-explorer,
+.graph-full .graph-browser {
+  min-height: 0;
+}
+.graph-full .graph-side {
+  overflow: auto;
+}
+.graph-full .graph-browser {
+  display: flex;
+  flex-direction: column;
+}
+.graph-full .graph-view,
+.graph-full .graph-scroll {
+  flex: 1;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+  max-height: none;
+}
+.graph-full .graph-inspection {
+  max-height: none;
 }
 .graph-review {
   padding: 14px;
@@ -2294,6 +2573,9 @@ dialog form {
   .graph-scroll {
     max-height: 335px;
   }
+  .graph-full .graph-columns:not(.graph-collapsed) {
+    grid-template: minmax(0, 1.5fr) minmax(0, 1fr) / minmax(0, 1fr);
+  }
 }
 @media (max-width: 670px) {
   .graph-period,
@@ -2325,6 +2607,16 @@ dialog form {
   }
   .graph-scroll {
     padding: 0 4px;
+  }
+  .graph-view {
+    grid-template-rows: 54vh auto;
+  }
+  .graph-full .graph-legend {
+    display: none;
+  }
+  .graph-full .graph-columns {
+    gap: 0;
+    padding: 0;
   }
   .graph-composer .button {
     white-space: normal;

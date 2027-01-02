@@ -44,6 +44,75 @@ const phases = {
 }
 const results = { SUCCEEDED: "Finished", CANCELLED: "Cancelled", FAILED: "Failed" }
 
+// An automatic merge that runs, or the last and the next one.
+function automatic(found) {
+  const { running, last } = found
+  const day = (n) => number(n) + (n === 1 ? " finished day" : " finished days")
+  const moment = (at) => at.slice(0, 16).replace("T", " ") + " UTC"
+  const due = found.dueDays > 0 && day(found.dueDays) + (running ? " still to merge." : " to merge.")
+  const waiting =
+    found.waitingForCheckpoint > 0 &&
+    note(
+      "The next checkpoint takes " + files(found.waitingForCheckpoint).replace(" ", " new ") + " into use."
+    )
+  if (running)
+    return [
+      div(
+        "actions",
+        pill("Merging " + running.period, "blue"),
+        note(files(running.filesBefore) + " · started " + time(running.startedAt) + " UTC")
+      ),
+      progress("Rows", running.processedRows, running.totalRows),
+      due && note(due),
+      waiting,
+    ]
+  return [
+    waiting,
+    due && note(due),
+    last &&
+      note(
+        "Last merged: " + last.period + ", ",
+        files(last.filesBefore) + " became " + number(last.filesAfter) + ", " + moment(last.finishedAt) + "."
+      ),
+    found.nextAt &&
+      note("Next: " + found.nextPeriod + ", from " + moment(found.nextAt) + " if nothing changes it."),
+    !due && !found.nextAt && !found.waitingForCheckpoint && note("Nothing to merge."),
+  ]
+}
+
+/** What this node merges on its own in a time series, as long as it is shown. */
+export function automaticMerges(id, merged) {
+  const body = div("auto-merge")
+  async function follow() {
+    let before = null,
+      changed = false
+    while (true) {
+      let wait = 10000
+      try {
+        const found = (await api("AutomaticMerge", { id })).automaticMerge
+        if (!body.isConnected && before) return
+        body.replaceChildren(...automatic(found).filter(Boolean))
+        changed ||= before && found.last?.finishedAt !== before.last?.finishedAt
+        before = found
+        if (found.running || found.waitingForCheckpoint || found.dueDays) wait = 1000
+        else if (changed) {
+          // Once, after the last of many days. The list may be in use.
+          changed = false
+          merged()
+        }
+      } catch {
+        // The node can be busy or restart. Keep what is shown.
+      }
+      do {
+        await pause(wait)
+        if (!body.isConnected) return
+      } while (document.hidden)
+    }
+  }
+  follow()
+  return body
+}
+
 /** The files of the open period that can be merged, and the progress of a merge. */
 export function combineFiles(id, reload) {
   let period = null,
@@ -148,6 +217,7 @@ export function combineFiles(id, reload) {
   }
   function draw(job) {
     running = job.state === "RUNNING"
+    for (const start of plan.querySelectorAll(".primary")) start.disabled = running
     const saved = Number(job.publishedGroups)
     const left = Number(job.changedGroups) + Number(job.oversizedGroups)
     const waiting = Number(job.filesAwaitingRemoval)
@@ -226,6 +296,8 @@ export function combineFiles(id, reload) {
   }
   return {
     panel,
+    // The server has merged files on its own.
+    refresh: () => series !== null && refresh(),
     // The period of the file list limits the work too.
     show(within, dated) {
       if (within === period && dated === series) return

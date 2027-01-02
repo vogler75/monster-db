@@ -19,9 +19,11 @@ import {
   requestId,
   toast,
   state,
+  visit,
   pause,
 } from "./core.js"
 import { lineChart } from "./charts.js"
+import { isFull } from "./graph-view.js"
 
 export async function execute(db, t, keep = () => true, onJob = () => {}, maxRows = 1000) {
   const timeoutMs = Math.min(30000, state.status.capabilities.maxTimeoutMs)
@@ -54,8 +56,8 @@ export async function execute(db, t, keep = () => true, onJob = () => {}, maxRow
 }
 
 export function openSql(db, t) {
-  state.draft = { language: "SQL", database: db.name, statement: t.statement, parameters: t.parameters }
-  location.hash = "query"
+  state.draft = { language: "SQL", statement: t.statement, parameters: t.parameters }
+  visit("query", { db: db.name })
 }
 
 async function copy(t) {
@@ -312,6 +314,7 @@ export function graphQueries(ctx) {
       if (prefs.roots.length >= 16) throw Error("A selection supports 16 roots.")
       prefs.roots.push({ ...ctx.selector(n), name: n.name, definitionId: ctx.g.id })
       render()
+      if (isFull()) toast("Added to the query. Leave full screen to run it.")
     } else {
       const current = prefs.roots.find((r) => r.nodeId === n.nodeId && r.graphId === n.graphId)
       configure(current)

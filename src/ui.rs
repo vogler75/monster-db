@@ -86,6 +86,14 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             get(|| async { asset(JS, include_str!("../ui/graph-query.js")) }),
         )
         .route(
+            "/ui/graph-view.js",
+            get(|| async { asset(JS, include_str!("../ui/graph-view.js")) }),
+        )
+        .route(
+            "/ui/d3-force.js",
+            get(|| async { asset(JS, include_str!("../ui/d3-force.js")) }),
+        )
+        .route(
             "/ui/editor.js",
             get(|| async { asset(JS, include_str!("../ui/editor.js")) }),
         )

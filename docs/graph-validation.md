@@ -19,7 +19,7 @@ node api/ui.mjs
 | --- | --- |
 | `npm run test:graph-core` | [Both trees](../api/graphs.mjs), [network cases](../api/graph-network.mjs), [industrial questions](../api/graph-industry.mjs), [source mappings](../api/graph-adapters.mjs), [identity, concurrency and limits](../api/graph-policy.mjs). Runs the MCP SDK, PostgreSQL clients, GraphQL queries and real SQL jobs. |
 | `npm run test:graph-cluster` | [Real processes](../api/graph-replication.mjs) for majority failover, passive catch-up, disconnected writers, conflicting edits, repair, snapshots and injected crashes. Pass `majority`, `pair`, `dual` or `crash` directly to the script to isolate a case. |
-| `npm run test:graph-ui` | [Headless browser](../api/graph-ui.mjs) with the embedded UI, wizard, attachments, editing, UTC boundaries, typed SQL replay, responsive layout, concurrent tabs, malicious labels and passive-node read-only behavior. Local screenshots go to `.local/screens`. |
+| `npm run test:graph-ui` | [Headless browser](../api/graph-ui.mjs) with the embedded UI, wizard, attachments, editing, UTC boundaries, typed SQL replay, responsive layout, concurrent tabs, malicious labels and passive-node read-only behavior. [Another part](../api/graph-drawing.mjs) checks the network drawing: layout, zoom, movement, paging, keyboard, touch and full screen. Local screenshots go to `.local/screens`. |
 | `npm run test:graph-samples` | [Graph-free compatibility](../api/graph-compat.mjs), [single-source fan-out](../api/graph-fanout.mjs), [one table per signal](../api/graph-many.mjs), [topology scale](../api/graph-scale.mjs) and both generated [miniature SCADA layouts](../api/graph-bench.mjs). No external database required. |
 
 The `.github/workflows/graphs.yml` workflow runs the synthetic graph suites. The packaged binary check uses the default features. Rebuild with `cargo build --locked --bin monsterdb`, set `MONSTERDB_BIN` to the absolute debug executable and run `npm --prefix api run test:release`. It checks embedded assets, graph DDL, a parameterized query across restart, GraphQL and read-only MCP tool visibility.
@@ -248,3 +248,28 @@ The server peak during the warm pass rose from 77.08 to 96.36 MiB. The 20 fresh 
 | day | subset | 194 | 120.61 / 111.94 / 106.79 / 121.94 | 66.90 / 52.89 / 48.60 / 57.87 | 7 | 1 · 1 · 194 · 984 | 1 · 1 · 194 · 1,968 |
 | day | all | 388 | 128.67 / 104.38 / 106.07 / 121.57 | 106.08 / 88.46 / 82.42 / 90.42 | 8 | 1 · 1 · 388 · 984 | 1 · 1 · 388 · 3,936 |
 | day | switch | 97 | 211.67 / 123.39 / 141.40 / 154.06 | 64.58 / 44.12 / 47.81 / 53.92 | 12 | 1 · 1 · 97 · 1,968 | 1 · 1 · 97 · 1,968 |
+
+## Network drawing
+
+`node api/graph-view.mjs` measures the drawing of the dashboard at its limit. It builds a plant of 1,221 nodes and 2,600 links with cycles and several parents, and loads pages until 1,000 nodes and 2,000 links are drawn. Headless Chrome runs without the frame rate limit of a display, so a frame takes as long as its work. Run it on an idle machine. Set `GRAPH_SHOTS` to a directory to keep screenshots.
+
+Results on 2027-01-02 on a Windows laptop with Intel Iris Xe graphics, range of three runs with a viewport of 1,600 × 1,000 pixels:
+
+| Action with 1,000 nodes and 2,000 links | Median frame | 95th percentile |
+| --- | --- | --- |
+| Move, all nodes visible | 5 ms | 18 ms |
+| Move, zoomed in | 9–15 ms | 18 ms |
+| Zoom in and out | 17 ms | 18 ms |
+| Drag a node with 20 links | 6–8 ms | 18 ms |
+
+In two of seven further runs, while other builds and tests used the same machine, zooming reached 35 and 38 ms at the 95th percentile.
+
+| Loading | Time |
+| --- | --- |
+| Layout of all 1,000 nodes, including drawing | 0.8–0.9 s |
+| Next page of 250 nodes, from 250 to 500 nodes | 0.7–1.0 s |
+| Next page of 250 nodes, from 750 to 1,000 nodes | 1.1–1.3 s |
+
+The layout runs in slices of about 12 ms. No task blocked the page for 50 ms or longer, neither during the layout nor while the new elements were added.
+
+The target was 33 ms per frame for 95 percent of the frames. SVG stays below it, so a second implementation with Canvas was not needed. SVG also gives each node a name and a focus for keyboards and screen readers. The limits of 1,000 nodes and 2,000 links come from this measurement.

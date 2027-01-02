@@ -406,6 +406,9 @@
   "CompactionJobs": {
     "id": "tbl-series"
   },
+  "AutomaticMerge": {
+    "id": "tbl-series"
+  },
   "CancelCompaction": {
     "id": "compaction-1-example"
   },

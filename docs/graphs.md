@@ -60,6 +60,38 @@ Choose the correct database and **New graph**. A managed **Tree** supports one a
 - **Rebind** changes where a shared signal reads its samples. End a binding without a replacement to leave a gap. Review affected graphs and confirm. Use a new signal ID for a different scalar type. Display-name edits apply to all history and never change sample identity.
 - **Drop graph** removes the projection and its managed memberships. Other graphs, shared signals, bindings, Influx names and source tables remain. Referencing SQL views must be dropped first. Managed backing rows are protected from direct SQL changes. The generated DDL describes logical node and link projections. Use the managed wizard or batch API to recreate their policies and private registry. Only mapped DDL references directly selectable source tables.
 
+### Explore a graph as a network
+
+**Graphs** has three views. **Tree** shows one branch below another. **List** shows the same nodes without a diagram. **Network** draws nodes and links.
+
+- **Network** layout places linked nodes close together, so groups become visible. **Layers** places each node by its shortest distance from the focused node: what leads to it on the left, what follows on the right. Use it for clear directions such as a power supply. Cycles and several parents are fine in both.
+- The same nodes and links always get the same layout. Selecting a node moves nothing. A node you drag stays there until **Reset layout**. The positions also survive opening another graph. They live in the browser page and are gone after a browser reload.
+- The symbol and its color follow from the kind of a node. Signals are diamonds. The legend below the drawing names the kinds.
+- Names appear as far as there is room for them. Zoom in for more. Point at a node or move the keyboard focus to it for its full name. Point at a link for its kind, direction and validity. Link kinds also appear for the selected node and when you zoom in.
+- Selecting a node highlights its links and direct neighbors. Click the background to end the highlight.
+
+| Action | Mouse or touch | Keyboard |
+| --- | --- | --- |
+| Zoom | Ctrl + wheel, pinch, or the buttons. In full screen the wheel alone | `+` and `-` |
+| Show everything | **Fit** | `0` |
+| Move the view | Drag the background | Arrow keys on the drawing |
+| Go to another node | | Tab into the drawing, then arrow keys |
+| Select | Click | Enter |
+| Load the neighbors | Double-click, or **Load neighbors** in the details | **Load neighbors** |
+| Leave full screen | **Leave full screen** | Esc, which closes an open dialog first |
+
+Full screen includes the search, the filters and the details. **Hide details** gives the drawing the whole width. If the browser refuses full screen, the drawing fills the window instead.
+
+#### Load more nodes
+
+The drawing starts with up to 250 nodes around the focused node. **More** adds the next ones. **Load neighbors** adds what is one step away from a node, also beyond the chosen depth. Direction, edge kinds and **As of UTC** apply to both. Nodes that are already there keep their place. Densely linked nodes can arrive in smaller pages. A search result opens in the drawing together with its neighbors.
+
+The line below the drawing shows, for example, `250 of 1,221 nodes · 480 of 2,600 links`. The first numbers are what is drawn. The totals count everything stored in the graph, also ended and scheduled nodes and links, and do not depend on the filters. While more pages are left, the line also says how many more nodes match the filters.
+
+At most 1,000 nodes and 2,000 links are drawn. A message says when a limit is reached. Links that connect a node to the rest come first. Focus on another node or use the filters to see a different part. See the [measurements](graph-validation.md#network-drawing).
+
+If the graph changes before you load more, the page asks you to reload. The reload keeps the zoom and the place of each node that still exists.
+
 ### Choosing edge kinds
 
 The dashboard, GraphQL and MCP follow **all edge kinds** by default in managed trees, managed networks and mapped graphs. Leave **Edge kinds** blank in the dashboard or omit `edgeKinds` or send `[]` on a selector. Direction, time and depth still apply. The graph's default kind fills in the kind of a new link when you omit it during creation.

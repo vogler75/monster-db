@@ -28,6 +28,7 @@ import {
   words,
   requestId,
   listen,
+  setAddress,
 } from "./core.js"
 import { execute } from "./graph-query.js"
 
@@ -226,6 +227,7 @@ export function graphEditor(ctx) {
                   operation: "DropGraph",
                   after: () => {
                     prefs.graphId = null
+                    setAddress({ db: db.name })
                     return ctx.reload()
                   },
                 }

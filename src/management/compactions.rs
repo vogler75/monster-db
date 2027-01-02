@@ -6,6 +6,7 @@ use super::{
 use crate::{
     compact::{self, Mode, Order, Plan, Progress},
     engine::Token,
+    schema::DAY,
     sql::session::Backend,
     value,
 };
@@ -101,6 +102,46 @@ impl Job {
             "issue":error.map(issue),
         })
     }
+}
+
+/// What this node merges on its own in one time series.
+pub(super) async fn automatic(app: &App, id: &Identity, args: &J) -> Result<J> {
+    if !id.can_read() {
+        return Err(Error::forbidden());
+    }
+    let slices = &app.node.store.slices;
+    let raw = str_field(args, "tableId")?;
+    // Look at the work before the state. A file in between shows in both.
+    let running = slices.running.lock().as_ref().and_then(|r| {
+        let rows = r.rows.load(Ordering::Relaxed).min(r.total);
+        (r.table == raw).then(|| {
+            json!({
+                "period":r.period,"startedAt":value::timestamp(r.started),
+                "processedRows":rows.to_string(),"totalRows":r.total.to_string(),
+                "filesBefore":r.files.to_string(),
+            })
+        })
+    });
+    let last = slices.merged.lock().get(raw).map(|m| {
+        json!({
+            "period":m.period,"finishedAt":value::timestamp(m.finished),
+            "filesBefore":m.files.0.to_string(),"filesAfter":m.files.1.to_string(),
+            "rowCount":m.rows.to_string(),
+        })
+    });
+    let state = app.node.read().await?;
+    let (_, table) = catalog::find_table(&state, id, raw)?;
+    if !table.schema.series {
+        return Ok(J::Null);
+    }
+    let (waiting, due, next) = slices.outlook(table);
+    let day = |day: i64| value::timestamp(day.saturating_mul(DAY))[..10].to_owned();
+    Ok(json!({
+        "nodeId":app.node.config.node_id.to_string(),"running":running,
+        "waitingForCheckpoint":waiting,"dueDays":due,
+        "nextPeriod":next.map(|n|day(n.0)),"nextAt":next.map(|n|value::timestamp(n.1)),
+        "last":last,
+    }))
 }
 
 pub(super) async fn preview(app: &App, id: &Identity, args: &J) -> Result<J> {

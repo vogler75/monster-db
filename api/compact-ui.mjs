@@ -2,7 +2,7 @@
 // that it does not depend on the history of the other browser tests.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { mkdir, readFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, utimes } from "node:fs/promises"
 import { join } from "node:path"
 import { launchGraphBrowser } from "./graph-browser.mjs"
 import { root, testLab, until } from "./lab.mjs"
@@ -173,6 +173,41 @@ try {
         await button("Save setting", dialog).click()
         await settings.getByText("Shared files per month", { exact: true }).waitFor()
         await settings.getByText("after 7 days", { exact: true }).waitFor()
+
+        // The server merges finished days on its own, which shows at the table.
+        await page.goto("about:blank")
+        await node.lp(
+          Array.from({ length: 30 }, (_, d) => `small,machine=M4 value=1 ${1735689800 + d * 86400}`).join(
+            "\n"
+          )
+        )
+        await node.persist()
+        await page.goto(node.admin + "/ui/")
+        await open()
+        const auto = page.locator(".auto-merge")
+        await auto.getByText(/^Next: 2025-01-\d\d, from .* UTC if nothing changes it\.$/).waitFor()
+        await page.goto("about:blank")
+        await node.kill()
+        const tables = join(node.dir, "data", "tables")
+        const old = new Date(Date.now() - 48 * 3600000)
+        for (const name of await readdir(tables)) await utimes(join(tables, name), old, old)
+        await node.start()
+        await until(async () => (await node.status()).ready, 20000, "restart")
+        await node.control("slow-merge")
+        await page.goto(node.admin + "/ui/")
+        await open()
+        if (!(await folder.evaluate((e) => e.open))) await folder.locator("summary").click()
+        await auto.getByText(/^Merging 2025-01-\d\d$/).waitFor()
+        await auto.getByRole("progressbar", { name: "Rows" }).waitFor()
+        await auto.getByText(/finished days? still to merge/).waitFor()
+        await snap("merge-automatic")
+        await node.control("fast-merge")
+        await auto.getByText("Nothing to merge.").waitFor({ timeout: 30000 })
+        await auto.getByText(/^Last merged: 2025-01-\d\d, \d files became 1, .* UTC\.$/).waitFor()
+        await page.getByText("30 files ·").first().waitFor()
+        await row("Live data").getByText("No change").waitFor()
+        await snap("merge-automatic-done")
+        console.info("PASS automatic merging of finished days is visible at the table")
         assert.deepEqual(errors, [])
         console.info("PASS preview, progress, result and cancellation of combining files in the dashboard")
       } catch (e) {

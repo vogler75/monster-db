@@ -6,6 +6,7 @@ import { launchGraphBrowser } from "./graph-browser.mjs"
 import { provisionTLS } from "./lab-tls.mjs"
 import { secret, digest } from "./mcp-client.mjs"
 import { Lab, root, until } from "./lab.mjs"
+import { checkDrawing } from "./graph-drawing.mjs"
 import { read, script, setup, minute, asOf, cutoff, fixture } from "./graph-lab.mjs"
 
 const browser = await launchGraphBrowser()
@@ -14,11 +15,14 @@ const shots = join(root, ".local", "screens")
 await mkdir(shots, { recursive: true })
 const problems = []
 const page = await browser.newPage({ viewport: { width: 1512, height: 1040 } })
+// Requests that a test aborts itself end with ERR_FAILED. Chrome can ask for the icon of a page
+// that has just been left for about:blank.
+const expected = /net::ERR_FAILED$|brand\.svg' from origin 'null'/
 function watch(p) {
   p.setDefaultTimeout(7500)
   p.on("pageerror", (e) => problems.push(e.message))
   p.on("console", (m) => {
-    if (m.type() === "error") problems.push(m.text())
+    if (m.type() === "error" && !expected.test(m.text())) problems.push(m.text())
   })
 }
 watch(page)
@@ -31,8 +35,9 @@ const shot = async (name, fullPage = true) => {
     await page.evaluate(() => window.scrollTo(0, 0))
     await page.locator("#toast > *").first().waitFor({ state: "hidden" })
   }
-  await page.screenshot({ path: join(shots, "graph-" + name + ".png"), fullPage, animations: "disabled" })
+  await page.screenshot({ path: shot.path(name), fullPage, animations: "disabled" })
 }
+shot.path = (name) => join(shots, "graph-" + name + ".png")
 const firstDay = "2026-01-01T00:00:00Z"
 const inspect = () => page.locator(".graph-heading h2")
 const current = () => page.locator(".graph-details")
@@ -153,7 +158,7 @@ try {
   await current().getByText("D1 temperature", { exact: true }).waitFor()
   await shot("tree")
   await click("Network")
-  await page.locator(".graph-network .graph-point").first().waitFor()
+  await page.locator(".graph-node").first().waitFor()
   await shot("network")
   await graph("functions")
   await pick("Temperature-Sensors")
@@ -310,7 +315,7 @@ try {
   )
   await label("As of UTC").fill("2026-12-24T12:00:00Z")
   await click("Apply")
-  await page.locator(".graph-network .graph-point").first().waitFor()
+  await page.locator(".graph-node").first().waitFor()
   assert.equal(await button("Edit name", current()).count(), 0)
   await click("Inspect definition")
   await modal.getByText(/Edit the underlying SQL tables/).waitFor()
@@ -356,6 +361,17 @@ try {
   assert.equal(now.totalCount, 51)
   assert(!now.items.some((l) => l.id === "report-plc-51"))
   assert(now.items.some((l) => l.id === "report-plc-50"))
+  // The drawing starts at one of the inputs. Its neighbor has more incoming links than a node lists.
+  await page.goto("about:blank")
+  await page.goto(url + "?" + new URLSearchParams({ graph: "station", node: "plc-03", asOf }))
+  await current().getByRole("heading", { name: "plc-03", exact: true }).waitFor()
+  await click("Show in network", current())
+  await page.waitForFunction(() => document.querySelectorAll(".graph-node").length === 2)
+  assert.equal(await page.locator(".graph-wire").count(), 1)
+  await click("Traversal filters")
+  await label("Direction").selectOption("IN")
+  await click("Update")
+  await page.waitForFunction(() => document.querySelectorAll(".graph-wire").length === 52)
   console.info("PASS paged incoming gateway links, targeted unlink on page two and historical coverage")
   // Match decimal relations by precision and scale, even when the SQL family
   // is the same. Values that would be rounded must remain readable as text.
@@ -429,6 +445,7 @@ try {
   await click("Run query")
   await page.locator(".graph-plot tbody").getByText("event_name", { exact: true }).first().waitFor()
   assert.equal(await page.locator(".graph-plot tbody tr").count(), 1)
+  await checkDrawing({ browser, page, server, watch, shot })
   console.info("PASS mixed-kind tree includes all five channels by default and only one with EVENT")
   console.info("PASS typed inventory, text and Boolean events, distinct decimals and exact integer display")
   await pg.end()
@@ -454,8 +471,9 @@ try {
     await Promise.race([
       until(
         async () => {
-          const r = await viewer.request.get(secure + "/ui/", { timeout: 1000 })
-          return r.ok()
+          // The console answers earlier, while the data still loads.
+          const r = await viewer.request.get(secure + "/ui/startup.json", { timeout: 1000 })
+          return r.status() === 404
         },
         20000,
         "secured dashboard startup",

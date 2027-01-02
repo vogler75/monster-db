@@ -21,6 +21,7 @@ import {
   can,
   signedIn,
   state,
+  visit,
 } from "./core.js"
 
 const PAGE = 50
@@ -61,9 +62,9 @@ function details(s) {
     toast("Statement copied")
   }
   const open = () => {
-    state.draft = { database: s.database, language: s.language, statement: s.statement }
+    state.draft = { language: s.language, statement: s.statement }
     d.close()
-    location.hash = "#query"
+    visit("query", { db: s.database || state.db?.name })
   }
   const d = dialog(
     tool ? "MCP · " + s.application : "Statement " + s.id,

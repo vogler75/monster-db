@@ -34,10 +34,16 @@ import {
   api,
   change,
   issues,
+  databases,
+  resolveDatabase,
+  address,
+  href,
+  visit,
 } from "./core.js"
 import { lineChart } from "./charts.js"
 import { catalog } from "./catalog.js"
 import { graphs } from "./graphs.js"
+import { setFull } from "./graph-view.js"
 import { editor } from "./editor.js"
 import { statements, refreshStatements } from "./statements.js"
 import { startupProgress, describe, waitForStart } from "./startup.js"
@@ -46,9 +52,9 @@ import { activeActive, writerRole, writerNotice } from "./active-active.js"
 const content = $("#content")
 const routes = {
   overview: { name: "Overview", icon: "grid", render: overview },
-  databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ" },
-  graphs: { name: "Graphs", icon: "graph", render: graphs, permission: "DATA_READ" },
-  query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ" },
+  databases: { name: "Databases", icon: "db", render: catalog, permission: "CATALOG_READ", database: true },
+  graphs: { name: "Graphs", icon: "graph", render: graphs, permission: "DATA_READ", database: true },
+  query: { name: "Query editor", icon: "console", render: editor, permission: "DATA_READ", database: true },
   statements: {
     name: "Query log",
     icon: "clock",
@@ -59,6 +65,8 @@ const routes = {
   replication: { name: "Active-active", icon: "network", render: delivery },
   settings: { name: "Settings", icon: "settings", render: settings, permission: "CONFIG_READ" },
 }
+// A page that can take over a new address without being drawn again.
+let open = null
 let inFlight = false,
   active = true,
   disconnected = false,
@@ -186,6 +194,35 @@ function statusNotice(cluster, pair, localNode) {
     "Quorum is " + words(cluster.quorum).toLowerCase() + ". Only local diagnostics can be treated as current."
   )
 }
+const picker = $("#database select")
+picker.before(icon("db", 18))
+picker.addEventListener("change", () => {
+  // A query started before the page has followed already uses the new database.
+  state.db = state.databases.find((d) => d.id === picker.value)
+  state.missing = null
+  visit(currentRoute(), { db: state.db.name })
+})
+let listed = ""
+/** Leaves an open selector alone: the periodic refresh comes here every few seconds. */
+function showDatabase() {
+  $("#database").hidden = !routes[state.route].database || !state.databases.length
+  const names = JSON.stringify(state.databases.map((d) => [d.id, d.name]))
+  if (names !== listed) {
+    listed = names
+    picker.replaceChildren(
+      el("option", { value: "", hidden: true }, "Select a database"),
+      ...state.databases.map((d) => el("option", { value: d.id }, d.name))
+    )
+  }
+  const value = state.missing ? "" : (state.db?.id ?? "")
+  if (picker.value !== value) picker.value = value
+}
+/** Links between pages keep the database. The link to the open page stays on what it shows. */
+function pageLink(id) {
+  if (!routes[id].database) return "#" + id
+  if (id === address().page) return location.hash
+  return href(id, { db: address().params.get("db") || state.db?.name })
+}
 function chrome() {
   const { cluster, localNode, activeActive: dual } = state.status
   const valid = cluster.quorum === "AVAILABLE" && !disconnected
@@ -228,7 +265,7 @@ function chrome() {
       .map(([id, r]) =>
         el(
           "a",
-          { href: "#" + id, "aria-current": id === state.route ? "page" : null },
+          { href: pageLink(id), "data-page": id, "aria-current": id === state.route ? "page" : null },
           icon(r.icon, 19),
           r.name
         )
@@ -240,10 +277,13 @@ function chrome() {
     icon("server"),
     span("", "Node " + localNode.id),
     icon("next", 14),
-    el("strong", null, page),
+    el("strong", null, page)
+  )
+  $("#role").replaceChildren(
     ...(dual ? [pill(writerRole(dual.nodeId), "blue")] : []),
     ...(pair ? [pill(pair.writable ? "Active · writable" : "Read only", pair.writable ? "blue" : "")] : [])
   )
+  showDatabase()
   const notice = statusNotice(cluster, pair, localNode)
   $("#notice").replaceChildren(...(notice ? [div("notice", icon("alert"), notice)] : []))
   $("#tools").replaceChildren(
@@ -268,7 +308,7 @@ function chrome() {
   )
 }
 function currentRoute() {
-  const id = location.hash.slice(1).split("?")[0]
+  const id = address().page
   if (id === "redundancy" && !state.status.redundancy) return "overview"
   if (id === "replication" && !state.status.activeActive) return "overview"
   if (!Object.hasOwn(routes, id)) return "overview"
@@ -276,20 +316,44 @@ function currentRoute() {
 }
 async function render() {
   if (!state.status) return
-  if (currentRoute() !== state.route) $("#toast").replaceChildren()
-  state.route = currentRoute()
+  const id = currentRoute()
+  const same = id === state.route
+  if (!same) $("#toast").replaceChildren()
+  state.route = id
+  // A statement for the editor is given up when the user leaves before it has loaded.
+  if (id !== "query") state.draft = null
   chrome()
   const generation = ++state.page
-  const root = div("page")
-  content.replaceChildren(root)
+  const keep = same && open?.root.isConnected && !state.draft && !address().params.has("table")
+  const root = keep ? open.root : div("page")
+  if (!keep) {
+    open = null
+    content.replaceChildren(root)
+  }
   try {
-    await routes[state.route].render(root, render)
+    if (routes[id].database) {
+      await databases().catch((e) => {
+        // An open page goes on with the databases it knows.
+        if (!keep) throw e
+      })
+      if (generation !== state.page) return
+      resolveDatabase()
+      showDatabase()
+    }
+    if (keep) return await open.follow()
+    const follow = await routes[id].render(root, render)
+    if (follow && generation === state.page) open = { root, follow }
   } catch (e) {
     if (generation !== state.page) return
+    // Never lose what was typed.
+    if (keep) throw e
     root.replaceChildren(
       title(routes[state.route].name),
       section("Could not load this page", empty(e.message, button("Try again", render, "undo")))
     )
+  } finally {
+    // Only a graph has a button to leave full screen.
+    if (generation === state.page && !$(".graph-columns", root)) setFull(false)
   }
 }
 async function refresh(manual = false) {
@@ -303,7 +367,7 @@ async function refresh(manual = false) {
     else if (state.route === "replication") await delivery($(".page", content))
     else if (state.route === "redundancy") redundancy($(".page", content))
     else if (state.route === "statements") await refreshStatements()
-    else if (manual && state.route !== "query") await render()
+    else if (manual) await render()
   } catch (e) {
     if (e.code === "AUTH") {
       location.reload()
@@ -803,14 +867,7 @@ async function overview(root) {
       "Health and activity across " + c.nodes.length + (c.nodes.length === 1 ? " node" : " nodes"),
       choices,
       can("DATA_READ") &&
-        button(
-          "Query editor",
-          () => {
-            location.hash = "query"
-          },
-          "console",
-          "primary"
-        )
+        button("Query editor", () => visit("query", { db: state.db?.name }), "console", "primary")
     ),
     div(
       "stats",
@@ -977,6 +1034,9 @@ async function settings(root, reload) {
 }
 window.addEventListener("hashchange", listen(render))
 window.addEventListener("reload-page", listen(render))
+window.addEventListener("address", () => {
+  for (const a of document.querySelectorAll("#navigation a")) a.href = pageLink(a.dataset.page)
+})
 document.addEventListener(
   "visibilitychange",
   listen(() => (document.hidden ? null : refresh()))

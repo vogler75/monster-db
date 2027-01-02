@@ -92,7 +92,7 @@ export async function serve(server, { port = 8100, listen = "127.0.0.1" } = {}) 
     if (req.method !== "GET") return end(405)
     if (path === "/ui/startup.json" || /^\/tables\/[^/]+\/files\/[^/]+$/.test(path)) return forward(req, res)
     if (path === "/" || path === "/ui") return end(307, { location: "/ui/" })
-    const name = path.match(/^\/ui\/((?:[a-z-]+\.(?:html|css|js|svg)|operations\.graphql)?)$/)
+    const name = path.match(/^\/ui\/((?:[a-z0-9-]+\.(?:html|css|js|svg)|operations\.graphql)?)$/)
     if (!name) return end(404)
     try {
       await asset(name[1], res)

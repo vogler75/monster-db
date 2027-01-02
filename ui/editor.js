@@ -25,7 +25,11 @@ import {
   change,
   pages,
   databases,
+  databaseNotFound,
+  notFound,
   explore,
+  address,
+  setAddress,
   state,
   quote,
   requestId,
@@ -389,33 +393,11 @@ function impact(statement) {
   return { danger: false, text: "This changes the database immediately." }
 }
 
-export async function editor(root, reload) {
-  let list = await databases()
-  if (!state.db) {
-    root.replaceChildren(title("Query editor"), empty("Create a database to run queries."))
-    return
-  }
-  // A statement handed over by the query log.
-  const draft = state.draft
-  state.draft = null
-  state.db = list.find((d) => d.name === draft?.database) || state.db
-  const db = state.db
-  const writable = can("DATA_WRITE")
-  const picker = select(
-    list.map((d) => [d.id, d.name]),
-    db.id,
-    {
-      "aria-label": "Query database",
-      onchange: (e) => {
-        state.db = list.find((d) => d.id === e.target.value)
-        history.replaceState(null, "", "#query")
-        return reload()
-      },
-    }
-  )
-  const { tables, views } = await explore(db.id)
-  const requested = new URLSearchParams(location.hash.split("?")[1]).get("table")
-  const table = tables.find((t) => t.id === requested) || tables[0]
+/** Statements to start with, for the requested table or the first one. */
+async function loadExamples(requested) {
+  const { tables, views } = state.missing ? { tables: [], views: [] } : await explore(state.db.id)
+  const wanted = tables.find((t) => t.name === requested) || tables.find((t) => t.id === requested)
+  const table = wanted || tables[0]
   const view = views.find((v) => v.tableId === table?.id) || views[0]
   const examples = {
     SQL: table
@@ -424,6 +406,23 @@ export async function editor(root, reload) {
     INFLUXQL: view ? "SELECT * FROM " + quote(view.measurement) + " LIMIT 100" : "SHOW MEASUREMENTS",
     PROMQL: view?.fields[0] ? view.measurement + "_" + view.fields[0].alias : "readings_temperature",
   }
+  return { examples, found: !requested || !!wanted }
+}
+
+/** Returns what to do when the address changes: the page stays and only the database follows. */
+export async function editor(root, reload) {
+  if (!state.databases.length) {
+    root.replaceChildren(title("Query editor"), empty("Create a database to run queries."))
+    return
+  }
+  // A statement handed over by the query log or a graph.
+  const draft = state.draft
+  const writable = can("DATA_WRITE")
+  const requested = address().params.get("table")
+  let { examples, found } = await loadExamples(requested)
+  if (!root.isConnected) return
+  let examplesOf = state.missing ? null : state.db.id
+  state.draft = null
   const texts = { ...examples }
   let mode = draft?.language || "SQL",
     job,
@@ -452,7 +451,23 @@ export async function editor(root, reload) {
     },
     texts[mode]
   )
-  const results = div("card results", empty("Run a query to see results here."))
+  const origin = div("result-origin")
+  const results = div("", empty("Run a query to see results here."))
+  // The database of the shown result, which stays when another one is selected.
+  let source = null
+  function showOrigin() {
+    const selected = !state.missing && state.db.id === source?.id
+    origin.replaceChildren(
+      ...(source
+        ? [
+            icon("db", 15),
+            span("", "Database ", el("strong", null, source.name)),
+            ...(selected ? [] : [pill("Not the selected database", "amber")]),
+          ]
+        : [])
+    )
+  }
+  const notice = div("editor-notice")
   const params = parameters()
   for (const p of draft?.parameters || []) params.add(p)
   const add = button("Parameter", params.add, "add", "bare")
@@ -496,7 +511,7 @@ export async function editor(root, reload) {
   )
   const bar = div(
     "editor-tools",
-    div("actions", lang, picker, !writable && pill("Read only")),
+    div("actions", lang, !writable && pill("Read only")),
     div("actions", button("Active queries", activeQueries, "pulse", "bare"))
   )
   const footer = div(
@@ -512,9 +527,30 @@ export async function editor(root, reload) {
         ? "Query with SQL, InfluxQL or PromQL. SQL can also change data."
         : "Read a consistent snapshot using SQL, InfluxQL or PromQL."
     ),
+    notice,
     editorCard,
-    results
+    div("card results", origin, results)
   )
+  function showDatabase() {
+    notice.replaceChildren(...(state.missing ? [databaseNotFound()] : []))
+    // A table in the address is used once, also if the database is missing.
+    setAddress({ db: state.missing ?? state.db.name })
+    showOrigin()
+    showOptions()
+  }
+  async function follow() {
+    showDatabase()
+    const db = state.db
+    if (state.missing || db.id === examplesOf) return
+    const { examples: next } = await loadExamples()
+    if (state.missing || state.db.id !== db.id || !root.isConnected) return
+    // Only an example that nobody edited changes with the database.
+    texts[mode] = text.value
+    for (const key of Object.keys(next)) if (texts[key] === examples[key]) texts[key] = next[key]
+    if (text.value !== texts[mode]) text.value = texts[mode]
+    examples = next
+    examplesOf = db.id
+  }
   function switchLanguage(next) {
     texts[mode] = text.value
     mode = next
@@ -526,8 +562,14 @@ export async function editor(root, reload) {
     params.list.hidden = add.hidden = mode !== "SQL"
     at.hidden = mode !== "PROMQL"
     explainButton.hidden = mode !== "SQL" || running
+    runButton.disabled = running || !!state.missing
+    explainButton.disabled = !!state.missing
   }
-  showOptions()
+  showDatabase()
+  if (!found && !state.missing)
+    notice.replaceChildren(
+      notFound("Table", requested, "Open another table under Databases, or write a statement.")
+    )
   let explained = false
   function failed(e) {
     results.replaceChildren(
@@ -540,7 +582,7 @@ export async function editor(root, reload) {
       )
     )
   }
-  function confirmChange({ databaseId, statement, parameters, timeoutMs }) {
+  function confirmChange({ databaseId, statement, parameters, timeoutMs }, db) {
     results.replaceChildren(empty("This statement changes the database. It has not run yet."))
     const { danger, text: effect } = impact(statement)
     dialog(
@@ -564,16 +606,15 @@ export async function editor(root, reload) {
           )
           toast("Change applied")
           // Offer new databases and leave a dropped one.
-          list = await databases()
-          if (state.db?.id !== db.id) return reload()
-          picker.replaceChildren(...list.map((d) => el("option", { value: d.id }, d.name)))
-          picker.value = db.id
+          const list = await databases()
+          if (!state.missing && !list.some((d) => d.name === state.db.name)) setAddress({})
+          await reload()
         },
       }
     )
   }
   async function run(explain = false) {
-    if (running) return
+    if (running || state.missing) return
     if (!text.value.trim()) {
       text.focus()
       return
@@ -581,6 +622,7 @@ export async function editor(root, reload) {
     if (!rows.reportValidity() || !timeout.reportValidity()) return
     explained = explain
     const measure = explain && !/^explain\b/i.test(uncommented(text.value))
+    const db = state.db
     const spec = {
       requestId: requestId(),
       databaseId: db.id,
@@ -594,8 +636,10 @@ export async function editor(root, reload) {
     const seq = ++generation
     running = true
     job = null
-    runButton.disabled = lang.disabled = picker.disabled = true
+    source = db
+    lang.disabled = true
     showOptions()
+    showOrigin()
     results.replaceChildren(empty("Starting query…"))
     try {
       job = (await api("Execute", { input: spec })).startQuery
@@ -629,7 +673,7 @@ export async function editor(root, reload) {
         return
       }
       if (job.issue?.code === "25006" && can("DATA_WRITE")) {
-        confirmChange(spec)
+        confirmChange(spec, db)
         return
       }
       if (job.state !== "SUCCEEDED") {
@@ -653,9 +697,10 @@ export async function editor(root, reload) {
       failed(e)
     } finally {
       running = false
-      runButton.disabled = runButton.hidden = lang.disabled = picker.disabled = false
+      runButton.hidden = lang.disabled = false
       cancel.hidden = true
       showOptions()
     }
   }
+  return follow
 }

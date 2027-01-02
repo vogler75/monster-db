@@ -95,6 +95,11 @@ type Query {
   compactionJob(id: ID!): CompactionJob
   "Recent and running compactions of all reachable nodes, newest first."
   compactionJobs(tableId: ID): [CompactionJob!]!
+  """
+  What the responding node merges on its own in a time series, without a compaction job. Null for other
+  tables. Each node of a cluster merges its own files at its own time.
+  """
+  automaticMerge(tableId: ID!): AutomaticMerge
   measurements(databaseId: ID!, first: Int! = 50, after: String): MeasurementPage!
   "Names created with CREATE INFLUX DATABASE in this database. The database's own default name is not listed."
   influxDatabases(databaseId: ID!, first: Int! = 50, after: String): InfluxDatabasePage!
@@ -636,6 +641,41 @@ type CompactionJob {
   "Replaced files that queries, backups or transfers still read."
   filesAwaitingRemoval: UInt64!
   issue: Issue
+}
+
+type AutomaticMerge {
+  nodeId: ID!
+  "Null while nothing of this table is being written."
+  running: AutomaticMergeRun
+  "New files that the next checkpoint takes into use."
+  waitingForCheckpoint: Int!
+  "Finished days that can be merged now and wait for their turn."
+  dueDays: Int!
+  "The next UTC day to merge (YYYY-MM-DD), and from when. Later if the day changes until then."
+  nextPeriod: String
+  nextAt: Instant
+  "The last merge since this node has started."
+  last: AutomaticMergeResult
+}
+
+type AutomaticMergeRun {
+  "UTC day (YYYY-MM-DD), or month (YYYY-MM) for a file with several days."
+  period: String!
+  startedAt: Instant!
+  processedRows: UInt64!
+  "Stored rows, which can include old versions that the new file leaves out."
+  totalRows: UInt64!
+  filesBefore: UInt64!
+}
+
+type AutomaticMergeResult {
+  "UTC day (YYYY-MM-DD), or month (YYYY-MM) for a file with several days."
+  period: String!
+  "When a checkpoint took the new files into use."
+  finishedAt: Instant!
+  filesBefore: UInt64!
+  filesAfter: UInt64!
+  rowCount: UInt64!
 }
 
 type Segment {

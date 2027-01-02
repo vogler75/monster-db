@@ -24,14 +24,20 @@ import {
   types,
   api,
   change,
-  databases,
+  databaseNotFound,
+  notFound,
   explore,
+  address,
+  setAddress,
+  visit,
   state,
   can,
 } from "./core.js"
+import { automaticMerges } from "./compaction.js"
 import { exportRange, parquetFiles, rowsOverTime } from "./storage.js"
 
-let current,
+let shown,
+  current,
   search = "",
   shownKind = "ALL"
 const targets = { DATABASE: "Whole database", TABLE: "One table", QUERY: "Read-only query" }
@@ -47,7 +53,7 @@ const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
 
 /** Settings of a time series. They apply from now on and start no merge. */
-function tableSettings(db, t, { mergePeriod: period, mergeAfterDays: after }, reload) {
+function tableSettings(db, t, { mergePeriod: period, mergeAfterDays: after }, reload, merged) {
   const choices = { DAY: "One file per day", MONTH: "Shared files per month" }
   const age = (days) => (days === 0 ? "as soon as a day is finished" : "after " + plural(days, "day"))
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s")
@@ -117,23 +123,21 @@ function tableSettings(db, t, { mergePeriod: period, mergeAfterDays: after }, re
         )
       ),
       div("setting-value", el("strong", null, choices[period]), note(age(after))),
-      editable() && button("Change", edit, null, "small", { "aria-label": "Change automatic merging" })
+      editable() && button("Change", edit, null, "small", { "aria-label": "Change automatic merging" }),
+      automaticMerges(t.id, merged)
     )
   )
 }
 
-function createDb(reload) {
+function createDb() {
   const name = identifier("production")
   dialog("Create database", [field("Database name", name)], {
     ok: "Create database",
     submit: async () => {
-      const receipt = await change("NewDatabase", { name: name.value.trim() })
-      state.db = { id: receipt.resourceId }
-      current = null
-      search = ""
+      await change("NewDatabase", { name: name.value.trim() })
       shownKind = "ALL"
+      visit("databases", { db: name.value.trim() })
       toast("Created " + name.value)
-      await reload()
     },
   })
 }
@@ -223,14 +227,7 @@ function columnControl(series, initial, remove, adding) {
   }
 }
 function graphLink(source) {
-  return button(
-    "Used in graphs",
-    () => {
-      location.hash = "graphs?" + new URLSearchParams({ source })
-    },
-    "graph",
-    "small"
-  )
+  return button("Used in graphs", () => visit("graphs", { db: state.db.name, source }), "graph", "small")
 }
 function defineTable(db, source, reload) {
   const adding = !!source
@@ -303,12 +300,12 @@ function defineTable(db, source, reload) {
               columns: fields.map((r) => r.column),
               primaryKey: fields.filter((r) => r.primary).map((r) => r.column.name),
             }
-        const receipt = await change(adding ? "ExtendTable" : "NewTable", body)
-        current = adding ? source.id : receipt.resourceId
+        await change(adding ? "ExtendTable" : "NewTable", body)
         search = ""
         shownKind = "ALL"
         toast(adding ? "Column added" : "Table created")
-        await reload()
+        if (adding) await reload()
+        else visit("databases", { db: db.name, table: body.name })
       },
     }
   )
@@ -506,6 +503,10 @@ function drop(item, reload) {
           confirmName: name,
         })
         toast(view ? "Measurement removed" : "Table dropped")
+        if (!view) {
+          current = null
+          setAddress({ db: state.db.name })
+        }
         await reload()
       },
     }
@@ -657,13 +658,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
   ])
   const actions = div(
     "actions",
-    button(
-      "Query",
-      () => {
-        location.hash = "query?table=" + encodeURIComponent(t.id)
-      },
-      "console"
-    ),
+    button("Query", () => visit("query", { db: db.name, table: t.name }), "console"),
     can("DATA_EXPORT") &&
       t.columns.some((c) => c.dataType === "TIMESTAMP_NS") &&
       button("Export", () => exportRange(t), "download"),
@@ -736,38 +731,31 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ])
         )
       ),
-    summary.mergePeriod && tableSettings(db, t, summary, reload),
+    summary.mergePeriod && tableSettings(db, t, summary, reload, () => files.reload()),
     files?.panel,
   ]
   target.replaceChildren(...sections.filter(Boolean))
 }
 export async function catalog(root, reload) {
-  const list = await databases()
-  if (!list.length) {
+  if (!state.databases.length) {
     root.replaceChildren(
       title("Databases"),
-      empty(
-        "No databases available.",
-        editable() && button("Create database", () => createDb(reload), "add", "primary")
-      )
+      empty("No databases available.", editable() && button("Create database", createDb, "add", "primary"))
     )
     return
   }
+  if (state.missing) {
+    root.replaceChildren(title("Databases"), databaseNotFound())
+    return
+  }
   const db = state.db
-  const picker = select(
-    list.map((d) => [d.id, d.name]),
-    db.id,
-    {
-      "aria-label": "Database",
-      onchange: (e) => {
-        state.db = list.find((d) => d.id === e.target.value)
-        current = null
-        search = ""
-        return reload()
-      },
-    }
-  )
+  if (shown !== db.id) {
+    shown = db.id
+    current = null
+    search = ""
+  }
   const { tables, views, influx } = await explore(db.id)
+  if (!root.isConnected) return
   const detail = div("table-detail")
   const tableList = div("table-list")
   const influxList = div("influx-list")
@@ -803,20 +791,13 @@ export async function catalog(root, reload) {
   const header = title(
     "Databases",
     "Browse schemas, storage and measurements.",
-    can("DATA_READ") &&
-      button(
-        "Graphs",
-        () => {
-          location.hash = "graphs"
-        },
-        "graph"
-      ),
-    editable() && button("Create database", () => createDb(reload), "add"),
+    can("DATA_READ") && button("Graphs", () => visit("graphs", { db: db.name }), "graph"),
+    editable() && button("Create database", createDb, "add"),
     newTable()
   )
   const side = div(
     "card explorer",
-    div("db-select", icon("db", 19), picker),
+
     influx.length > 0 && div("section-head", el("h2", null, "Influx databases"), pill(number(influx.length))),
     influx.length > 0 && influxList,
     div("section-head", el("h2", null, "Tables"), count),
@@ -825,21 +806,24 @@ export async function catalog(root, reload) {
     tableList
   )
   root.replaceChildren(header, div("explorer-grid", div("explorer-side", side), detail))
-  async function pick(t) {
+  // Choosing a table adds a history entry. Showing the one of the address does not.
+  const choose = (t) => pick(t, true)
+  async function pick(t, push = false) {
     current = t.id
+    setAddress({ db: db.name, [t.target ? "influx" : "table"]: t.name }, push)
     showInflux()
     showTables()
     const next = div("stack")
     detail.replaceChildren(next)
-    if (t.target) inspectInflux(next, db, t, tables, pick)
-    else await inspect(next, db, t, { views, tables, influx }, reload, pick)
+    if (t.target) inspectInflux(next, db, t, tables, choose)
+    else await inspect(next, db, t, { views, tables, influx }, reload, choose)
   }
   function showInflux() {
     influxList.replaceChildren(
       ...influx.map((n) =>
         button(
           span("table-label", span("", n.name), el("small", null, targets[n.target])),
-          () => pick(n),
+          () => choose(n),
           "link",
           "navrow" + (current === n.id ? " selected" : ""),
           { title: n.name + " · " + targets[n.target], "aria-label": n.name }
@@ -859,7 +843,7 @@ export async function catalog(root, reload) {
       ...visible.map((t) =>
         button(
           span("table-label", span("", t.name), el("small", null, bytes(t.parquetBytes))),
-          () => pick(t),
+          () => choose(t),
           t.kind === "TIME_SERIES" ? "chart" : "table",
           "navrow" + (current === t.id ? " selected" : ""),
           { title: t.name + " · " + number(t.parquetBytes) + " Parquet bytes", "aria-label": t.name }
@@ -868,11 +852,22 @@ export async function catalog(root, reload) {
     )
     if (!visible.length) tableList.append(empty(tables.length ? "No matching tables." : "No tables yet."))
   }
-  const chosen = [...tables, ...influx].find((x) => x.id === current) || tables[0]
-  if (chosen) await pick(chosen)
+  const { params } = address()
+  const kind = ["table", "influx"].find((key) => params.has(key))
+  const wanted = params.get(kind)
+  const chosen = kind
+    ? (kind === "table" ? tables : influx).find((x) => x.name === wanted)
+    : [...tables, ...influx].find((x) => x.id === current) || tables[0]
+  if (chosen) return pick(chosen)
+  current = null
+  showInflux()
+  showTables()
+  if (kind)
+    detail.append(
+      notFound(kind === "table" ? "Table" : "Influx database", wanted, "Select an entry from the list.")
+    )
   else {
-    showInflux()
-    showTables()
+    setAddress({ db: db.name })
     detail.append(
       section(db.name, empty("Create a relational or time-series table to get started.", newTable()))
     )

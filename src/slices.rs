@@ -12,15 +12,15 @@ use crate::{
     replication::{cluster::Replica, machine::Store},
     schema::DAY,
     storage::Block,
-    table::{Joined, Joining, MINUTE, Rewrite, Rewritten},
+    table::{Joined, Joining, MINUTE, Rewrite, Rewritten, Table},
 };
 use parking_lot::Mutex;
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -68,6 +68,25 @@ pub(crate) struct Job {
     place: Place,
     merge: bool,
     work: Work,
+    /// Rows written so far.
+    rows: Arc<AtomicU64>,
+}
+/// A merge that is running, for its table in the dashboard.
+pub(crate) struct Running {
+    pub table: String,
+    pub period: String,
+    pub started: i64,
+    pub files: usize,
+    pub total: u64,
+    pub rows: Arc<AtomicU64>,
+}
+/// The last merge of a table whose file is in use.
+#[derive(Clone)]
+pub(crate) struct Merged {
+    pub period: String,
+    pub finished: i64,
+    pub files: (usize, usize),
+    pub rows: u64,
 }
 enum Work {
     Range(Rewrite),
@@ -97,6 +116,8 @@ pub(crate) struct Finished {
     table: String,
     place: Place,
     merge: bool,
+    period: String,
+    files: usize,
     installed: u64,
     pub done: Output,
 }
@@ -106,6 +127,9 @@ pub(crate) struct Slices {
     /// Written slices for the next checkpoint.
     pub finished: Mutex<Vec<Arc<Finished>>>,
     merging: Mutex<Option<Place>>,
+    pub(crate) running: Mutex<Option<Running>>,
+    /// By the ID of the table, until a restart.
+    pub(crate) merged: Mutex<HashMap<String, Merged>>,
     moving: Mutex<Vec<Place>>,
     stop_merge: AtomicBool,
     /// An administrator merges slices, possibly the same ones.
@@ -130,6 +154,45 @@ impl Slices {
     fn waiting(&self) -> Vec<Arc<Finished>> {
         let finished = self.finished.lock();
         finished.iter().filter(|f| f.merge).cloned().collect()
+    }
+}
+impl Slices {
+    /// A checkpoint uses these files from now on, except for rejected ones.
+    pub(crate) fn publish(&self, taken: &[Arc<Finished>]) {
+        let mut finished = self.finished.lock();
+        for f in finished.iter().filter(|f| f.merge) {
+            if taken.iter().any(|t| Arc::ptr_eq(f, t)) {
+                let merged = Merged {
+                    period: f.period.clone(),
+                    finished: crate::value::now(),
+                    files: (f.files, f.done.blocks().len()),
+                    rows: f.done.rows(),
+                };
+                self.merged.lock().insert(f.place.0.clone(), merged);
+            }
+        }
+        finished.retain(|f| !taken.iter().any(|t| Arc::ptr_eq(f, t)));
+    }
+    /// Files of a table that wait for a checkpoint, the finished days that can
+    /// become a slice now, and the next such day with its time.
+    pub(crate) fn outlook(&self, table: &Table) -> (usize, usize, Option<(i64, i64)>) {
+        let waiting = self.waiting();
+        let id = &table.schema.id;
+        let mut busy = places(&waiting).collect::<Vec<_>>();
+        busy.retain(|p| p.0 == *id);
+        let own = waiting.iter().filter(|f| f.place.0 == *id);
+        let written = own.map(|f| f.done.blocks().len()).sum();
+        busy.extend(self.merging.lock().clone());
+        let now = crate::value::now();
+        let free = |day: i64| {
+            let start = day.saturating_mul(DAY);
+            let place = (id.clone(), (start, start.saturating_add(DAY - 1)));
+            !busy.iter().any(|b| overlaps(b, &place))
+        };
+        let days = table.merge_times(now).filter(|(day, _)| free(*day));
+        let (due, later) = days.partition::<Vec<_>, _>(|(_, at)| *at <= now);
+        let next = later.into_iter().min_by_key(|(_, at)| *at);
+        (written, due.len(), next)
     }
 }
 /// Whether to request a checkpoint for combined slices now. On a quiet node it
@@ -212,6 +275,7 @@ impl State {
             place: (table.schema.id.clone(), range),
             merge: false,
             work: Work::Range(table.rewrite(day, range, self.index)?),
+            rows: Default::default(),
         })
     }
     /// Ranges to move out of the index, oldest first, and whether they are
@@ -339,6 +403,7 @@ impl State {
                 place: (t.schema.id.clone(), days.range()),
                 merge: true,
                 work: Work::Days(days),
+                rows: Default::default(),
             })
         })
     }
@@ -354,13 +419,27 @@ impl State {
     }
 }
 impl Job {
+    /// The UTC day or month, the rows to write and the files they come from.
+    fn about(&self) -> (String, u64, usize) {
+        let date = crate::value::timestamp(self.place.1.0);
+        let (len, (rows, files)) = match &self.work {
+            Work::Range(r) => (10, r.size()),
+            Work::Days(d) => (7, d.size()),
+        };
+        let end = date.find('T').unwrap_or(date.len());
+        (date[..end - (10 - len)].to_owned(), rows, files)
+    }
     pub(crate) fn run(
         &self,
         dir: &std::path::Path,
         installed: u64,
         cancel: &AtomicBool,
     ) -> Result<Finished> {
-        let step = |_| {
+        let (period, _, files) = self.about();
+        let step = |rows| {
+            self.rows.store(rows, Ordering::Relaxed);
+            #[cfg(feature = "test-controls")]
+            crate::faults::slow_merge();
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::unavailable("time slice cancelled"));
             }
@@ -371,6 +450,8 @@ impl Job {
             table: self.table.clone(),
             place: self.place.clone(),
             merge: self.merge,
+            period,
+            files,
             installed,
             done: match &self.work {
                 Work::Range(r) => Output::Range(r.run(dir, &step)?),
@@ -541,7 +622,17 @@ pub async fn merge(node: Replica) -> std::io::Result<()> {
         let Some(job) = job else { continue };
         let closed = store.slices.closed.load(Ordering::Acquire);
         store.slices.stop_merge.store(closed, Ordering::Release);
+        let (period, total, files) = job.about();
+        *store.slices.running.lock() = Some(Running {
+            table: job.place.0.clone(),
+            period,
+            started: crate::value::now(),
+            files,
+            total,
+            rows: job.rows.clone(),
+        });
         let result = write(&node, job).await;
+        *store.slices.running.lock() = None;
         *store.slices.merging.lock() = None;
         if let Err(e) = result
             && !store.slices.stop_merge.load(Ordering::Acquire)

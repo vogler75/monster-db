@@ -490,10 +490,7 @@ impl Store {
         tokio::task::spawn_blocking(move || store.publish(snapshot, false, flushed))
             .await
             .map_err(err)??;
-        self.slices
-            .finished
-            .lock()
-            .retain(|f| !taken.iter().any(|t| Arc::ptr_eq(f, t)));
+        self.slices.publish(&taken);
         self.compacted.lock().retain(|d| {
             let published = replaced.iter().any(|r| Arc::ptr_eq(d, r));
             if published {

@@ -46,6 +46,17 @@ A corrected or deleted row can still be in an older file until a merge removes i
 - **A large slice has several files.** One file ends at 33,554,432 rows or 256 MiB.
 - **An idle server** merges finished days too.
 
+### Watch the progress
+
+Open a time series in the console. **Automatic merging** under **Table settings** shows:
+
+- the day or month that is being merged, with a progress bar
+- how many finished days still wait for their turn
+- new files that the next checkpoint takes into use. Until then the file list shows the old files.
+- the last merge since the server started, and when the next day can be merged
+
+In a cluster this is the work of the node you are connected to. Each node merges its own files. Clients read the same values with the GraphQL query `automaticMerge`.
+
 ## When a day is merged
 
 A finished UTC day is merged about an hour after its last change. If values for past days often arrive late, let the table wait some days. Each day is then usually written only once.

@@ -38,6 +38,13 @@ pub fn slow_compact() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
+/// Slow down every step of an automatic merge.
+static SLOW_MERGE: AtomicBool = AtomicBool::new(false);
+pub fn slow_merge() {
+    if SLOW_MERGE.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
 /// Pretend to be another build.
 static OTHER_VERSION: AtomicBool = AtomicBool::new(false);
 pub fn other_version() -> bool {
@@ -74,6 +81,7 @@ pub fn arm(action: &str) -> bool {
         (&SLOW_HASH, "slow-hash", "fast-hash"),
         (&SLOW_VERIFY, "slow-verify", "fast-verify"),
         (&SLOW_COMPACT, "slow-compact", "fast-compact"),
+        (&SLOW_MERGE, "slow-merge", "fast-merge"),
         (&OTHER_VERSION, "other-version", "own-version"),
     ] {
         if action == on || action == off {

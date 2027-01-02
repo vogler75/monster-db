@@ -221,6 +221,7 @@ pub(crate) async fn resolve(app: &App, id: &Identity, op: &str, args: &J) -> Res
         "sqlStatements" => return queries::route(app, id, op, args).await,
         "exportJob" | "cancelExport" => return exports::route(app, id, op, args).await,
         "previewCompaction" => return compactions::preview(app, id, args).await,
+        "automaticMerge" => return compactions::automatic(app, id, args).await,
         "startCompaction" | "compactionJob" | "compactionJobs" | "cancelCompaction" => {
             return compactions::route(app, id, op, args).await;
         }

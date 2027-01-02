@@ -176,7 +176,7 @@ export function parquetFiles(id) {
   const body = div("", note("Loading files…"))
   // Also on the passive node of a pair, which has files of its own.
   const admin = state.status?.viewer?.permissions.includes("CONFIG_WRITE")
-  const combine = admin && combineFiles(id, () => load(current || target))
+  const combine = admin && combineFiles(id, () => load(target))
   const summary = span("muted")
   const head = div("")
   const panel = el(
@@ -425,6 +425,12 @@ export function parquetFiles(id) {
   if (!panel.open) total()
   return {
     panel,
+    // The server has merged files on its own.
+    reload() {
+      if (!ready) return total()
+      if (combine) combine.refresh()
+      load(target)
+    },
     // Follow the period selected in the chart.
     show(within) {
       if (within === target.period) return

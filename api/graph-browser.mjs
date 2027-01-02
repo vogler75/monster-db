@@ -7,7 +7,7 @@ const executablePath =
     : process.platform === "darwin"
       ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
       : "/usr/bin/chromium")
-export const launchGraphBrowser = () => chromium.launch({ executablePath, headless: true })
+export const launchGraphBrowser = (args = []) => chromium.launch({ executablePath, headless: true, args })
 
 // The same journey runs on the opt-in private restore and on synthetic data.
 // Keep values in memory for the oracle. Never save a private screenshot.

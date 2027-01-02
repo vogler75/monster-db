@@ -291,7 +291,15 @@ export async function download(path, filename) {
   save(url, filename)
   setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
-export const state = { status: null, db: null, route: "overview", page: 0 }
+export const state = {
+  status: null,
+  databases: [],
+  db: null,
+  // The database of the address, if it cannot be opened.
+  missing: null,
+  route: "overview",
+  page: 0,
+}
 export const can = (permission) =>
   state.status?.viewer?.permissions.includes(permission) &&
   !(state.status?.redundancy && !state.status.redundancy.writable && permission.endsWith("_WRITE"))
@@ -347,10 +355,47 @@ export async function pages(operationName, field, variables = {}, cursor = "afte
   return items
 }
 export async function databases() {
-  const list = await pages("DatabaseList", "databases")
-  state.db = list.find((db) => db.id === state.db?.id) || list[0]
-  return list
+  state.databases = await pages("DatabaseList", "databases")
+  return state.databases
 }
+
+// The address names the page and what it shows, for example #graphs?db=lab&graph=home.
+export function address() {
+  const [page, ...query] = location.hash.slice(1).split("?")
+  return { page, params: new URLSearchParams(query.join("?")) }
+}
+export function href(page, params) {
+  const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value != null))
+  return "#" + page + (query.size ? "?" + query : "")
+}
+/** Opens a page. `replace` keeps the current page out of the history. */
+export function visit(page, params, replace = false) {
+  const next = href(page, params)
+  if (next === location.hash) window.dispatchEvent(new Event("reload-page"))
+  else if (replace) location.replace(next)
+  else location.hash = next
+}
+/** Describes the open page without loading it again. `push` lets Back return to what it showed before. */
+export function setAddress(params, push = false) {
+  const next = href(state.route, params)
+  if (next !== location.hash) history[push ? "pushState" : "replaceState"](null, "", next)
+  window.dispatchEvent(new Event("address"))
+}
+/** Applies the database of the address. Without one, the current database stays. */
+export function resolveDatabase() {
+  const list = state.databases
+  const name = address().params.get("db")
+  const db = name ? list.find((d) => d.name === name) : list.find((d) => d.name === state.db?.name) || list[0]
+  state.missing = db || !list.length ? null : name
+  if (db || !list.length) state.db = db
+}
+export const notFound = (kind, name, next) =>
+  section(
+    kind + " not found",
+    empty(kind + ' "' + name + '" does not exist, or you do not have access to it. ' + next)
+  )
+export const databaseNotFound = () =>
+  notFound("Database", state.missing, "Select another database in the top bar.")
 export async function explore(db) {
   const first = await api("ExploreDatabase", { db })
   const all = async (name, cursor) => {

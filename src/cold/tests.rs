@@ -485,6 +485,22 @@ fn finished_days_become_one_slice_once_they_are_old_enough() {
     let dump = table(&s).dump();
     assert_eq!((names(&s).len(), s.slice_totals().0), (12, 0));
     assert!(s.plan_merge(later(1800), 3, &[]).is_none(), "too recent");
+    // Each of these days can become a slice in an hour, but never before it ends.
+    let now = crate::value::now();
+    let in_an_hour = now + 3600 * 1_000_000_000;
+    let times = table(&s).merge_times(now).collect::<Vec<_>>();
+    assert_eq!(times.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    let near = |at: i64| (in_an_hour - at).abs() < 60 * 1_000_000_000;
+    assert!(times.iter().all(|t| near(t.1)), "{times:?}");
+    assert!(
+        table(&s).merge_times(in_an_hour).all(|t| t.1 == in_an_hour),
+        "due"
+    );
+    change_merging([&mut s], |e| e.merge_after_days = 3650 * 10);
+    let held = table(&s)
+        .merge_times(now)
+        .map(|(day, at)| at - day * crate::schema::DAY);
+    assert!(held.into_iter().all(|at| at == 36_501 * crate::schema::DAY));
     change_merging([&mut s], |e| e.merge_after_days = 2);
     assert_eq!(settle(&mut s, dir, 2), 0);
     assert_eq!(settle(&mut s, dir, 3), 1);
@@ -501,6 +517,8 @@ fn finished_days_become_one_slice_once_they_are_old_enough() {
         table(&s).rows == 120 && table(&s).dump() == dump
     };
     assert!(same(&s));
+
+    assert_eq!(table(&s).merge_times(now).count(), 0, "all days are merged");
 
     // The same with a file for the month, whose days are all single slices.
     change_merging([&mut s], |e| (e.monthly, e.merge_after_days) = (true, 2));

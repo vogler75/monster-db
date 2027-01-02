@@ -48,7 +48,7 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Overview | `Dashboard`, `NodeHistory`, `WatchCluster` | Leader, quorum, minimum copies, reachability, replication lag, snapshot progress, CPU history, node activity, throughput, latency and storage |
 | Databases | `DatabaseList`, `NewDatabase`, `ExploreDatabase`, `RemoveDatabase` | Paginated databases and tables, sizes and estimated row counts. [Dropping a database](operations.md#dropping-a-database) is available through the API and SQL. |
 | Influx databases | `ExploreDatabase` | [Influx database names](architecture.md#influx-database-names) of the selected database with their target and access. Create and drop them with SQL. |
-| Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport`, `CompactionPreview`, `StartCompaction`, `CompactionStatus`, `CompactionJobs`, `CancelCompaction` | Rows per year, month or day, Parquet file details, downloads, time-range exports and [combining small files](#combine-files) |
+| Table storage | `RowsOverTime`, `SegmentPeriods`, `TableSegments`, `SegmentLayout`, `ExportRange`, `ExportStatus`, `CancelExport`, `CompactionPreview`, `StartCompaction`, `CompactionStatus`, `CompactionJobs`, `CancelCompaction`, `AutomaticMerge` | Rows per year, month or day, Parquet file details, downloads, time-range exports, [combining small files](#combine-files) and the [progress of automatic merging](parquet-files.md#watch-the-progress) |
 | Tables | `InspectTable`, `ExternalFileStatus`, `NewTable`, `ExtendTable`, `RemoveTable` | Column types, keys, indexes and external file state. Confirm name and revision before dropping a table. |
 | Measurements | `PublishMeasurement`, `RemoveMeasurement` | Expose an existing table as a read-only measurement, or [add tags from a lookup table](architecture.md#measurements-joined-with-a-lookup-table) with `lookup`. Removing the measurement preserves the data. |
 | [Graphs](graphs.md) | `Graphs`, `Graph`, `GraphNodes`, `Neighborhood`, `GraphLinks`, `Memberships` | Browse a tree or network at a UTC instant and look up a signal across projections. |
@@ -59,6 +59,22 @@ For browser regression tests, set `MONSTERDB_BIN` to the server executable and r
 | Settings | `Configuration`, `PreviewConfiguration`, `SaveConfiguration`, `CheckOperation` | Show validity and restart requirements. Display configured and active values separately. |
 
 The embedded [console](../ui/index.html) loads the same operation catalog as external clients and polls status every five seconds. It keeps access tokens in memory. You can also [host it separately](#host-the-dashboard-separately). Configure accounts in the node YAML file and use the authenticated [membership and backup endpoints](operations.md) for operator tasks.
+
+### Select the database
+
+Databases, Graphs and the query editor share one selector in the top bar. The choice applies to all three pages. Other pages do not show it.
+
+The address contains the database and what is open, so reload, Back and shared links work:
+
+| Page | Address |
+|---|---|
+| Databases | `#databases?db=lab&table=readings`, or `influx=` with an Influx database name |
+| Graphs | `#graphs?db=lab&graph=home`, optionally with `node`, `asOf`, `start` and `end` to open a node and a time range once |
+| Query editor | `#query?db=lab`, optionally with `table` to start with an example for it |
+
+Encode names as in any URL query. A link without `db` keeps the current database, or opens the first one in a new page. If a database, table or graph of a link does not exist or you have no access to it, the page says so and opens nothing else.
+
+In the query editor, selecting another database keeps the statement, language, parameters and limits. Only an example that you have not edited changes. A running query stays with its database. Every result names its database and is marked if another one is selected. The confirmation of a change names the database that was selected when you started it.
 
 ### Host the dashboard separately
 
@@ -129,7 +145,7 @@ Each row represents a file reference on the responding node. The source is `chec
 
 Cluster administrators can [combine the small files](operations.md#combine-files-manually) of a table in the same section, for all periods or for the one that is open. **Merge now** lists each kind of file with its number now and after merging. **Merge…** asks for confirmation and starts a background job, and the section shows its progress. The responding node does the work.
 
-**Table settings** is a separate card for time series. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on and [how many days it waits first](parquet-files.md#when-a-day-is-merged). It starts no merge.
+**Table settings** is a separate card for time series. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on and [how many days it waits first](parquet-files.md#when-a-day-is-merged). It starts no merge. The card also shows the [progress of automatic merging](parquet-files.md#watch-the-progress), from the GraphQL query `automaticMerge`.
 
 With GraphQL, pass the `id` of `previewCompaction` and a new request ID to `startCompaction`, then poll `compactionJob`. Repeat the same request ID after a lost reply. For bulk uploads, `maxFileBytes` and `filePeriod` of the preview set the size and the period of the new files. A changed table or an expired preview returns `REVISION_CONFLICT`, and a node that already runs a job returns `BUSY`. `compactionJobs` lists the recent jobs of all reachable nodes and `cancelCompaction` stops one. The [examples](../api/examples/dashboard.graphql) contain all five operations. Jobs are kept in memory until the node restarts.
 

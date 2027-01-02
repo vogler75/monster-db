@@ -430,6 +430,21 @@ impl Partition {
         let cold = cold.filter(|(_, f)| !f.joined()).map(|(b, _)| b);
         self.blocks.iter().chain(cold)
     }
+    /// How long a finished day must not change before it becomes one slice. None
+    /// if it is one, or if its late points are not worth writing it again.
+    fn merge_wait(&self) -> Option<Duration> {
+        if self.cold.len() < 2 && self.index.is_empty() {
+            return None;
+        }
+        let sizes = || self.cold.values().map(|s| s.meta.rows);
+        let largest = sizes().max().unwrap_or(0);
+        let rows = sizes().sum::<u64>() + self.index.len() as u64;
+        if largest <= rows / 10 * 9 {
+            Some(SETTLE)
+        } else {
+            (rows <= LEFTOVER_ROWS).then_some(LEFTOVER)
+        }
+    }
     /// Time since the last of these files was written.
     fn quiet(&self, now: SystemTime) -> Duration {
         let age = |b: &Arc<Block>| b.modified().and_then(|t| now.duration_since(t).ok());
@@ -2206,30 +2221,33 @@ impl Table {
         const FAN: usize = 8;
         let part = self.parts.get(&day)?;
         let slices = part.cold.values().collect::<Vec<_>>();
-        let size = |s: &[&Arc<Slice>]| {
+        let even = |s: &[&Arc<Slice>]| {
             let rows = s.iter().map(|s| s.meta.rows);
-            (rows.clone().max().unwrap_or(0), rows.sum::<u64>())
+            rows.clone().max().unwrap_or(0) * 2 <= rows.sum::<u64>()
         };
-        if let Some(group) = slices.windows(FAN).find(|w| {
-            let (largest, total) = size(w);
-            largest * 2 <= total
-        }) {
+        if let Some(group) = slices.windows(FAN).find(|w| even(w)) {
             return Some((group[0].meta.start, group[FAN - 1].meta.end));
         }
-        let open = slices.len() > 1 || !part.index.is_empty();
-        if !open || day >= self.merge_before(today) || !part.dirty.is_empty() {
+        if day >= self.merge_before(today) || !part.dirty.is_empty() {
             return None;
         }
-        let (largest, total) = size(&slices);
-        let rows = total + part.index.len() as u64;
-        let wait = if largest <= rows / 10 * 9 {
-            SETTLE
-        } else if rows <= LEFTOVER_ROWS {
-            LEFTOVER
-        } else {
-            return None;
-        };
-        (part.quiet(now) >= wait).then(|| part.range())?
+        (part.quiet(now) >= part.merge_wait()?).then(|| part.range())?
+    }
+    /// Days that become one slice, with the time in nanoseconds from which they
+    /// can, as long as nothing else is written to them.
+    pub(crate) fn merge_times(&self, now: i64) -> impl Iterator<Item = (i64, i64)> {
+        let clock = SystemTime::UNIX_EPOCH + Duration::from_nanos(now.max(0) as u64);
+        self.parts.iter().filter_map(move |(&day, part)| {
+            let quiet = if part.dirty.is_empty() {
+                part.quiet(clock)
+            } else {
+                Duration::ZERO
+            };
+            let wait = part.merge_wait()?.saturating_sub(quiet);
+            let end = day.saturating_add(1 + i64::from(self.schema.extras.merge_after_days));
+            let settled = now.saturating_add(wait.as_nanos() as i64);
+            Some((day, settled.max(end.saturating_mul(DAY))))
+        })
     }
     /// Days before this one are old enough to be merged.
     fn merge_before(&self, today: i64) -> i64 {
@@ -2765,6 +2783,23 @@ impl Rewrite {
         let part = &self.table.parts[&self.day];
         part.own_files().map(|b| b.path.clone()).collect()
     }
+    /// Rows to write and the files that they come from.
+    pub fn size(&self) -> (u64, usize) {
+        let part = &self.table.parts[&self.day];
+        let (start, end) = self.range;
+        let cold = || part.slices(start, end);
+        let hot = part
+            .minutes
+            .range(start.div_euclid(MINUTE)..=end.div_euclid(MINUTE));
+        let rows = hot.map(|(_, keys)| keys.len() as u64).sum::<u64>();
+        // Other files of the day stay when only some slices are combined.
+        let whole = part.range() == Some(self.range);
+        let own = if whole { part.blocks.len() } else { 0 };
+        (
+            rows + cold().map(|s| s.meta.rows).sum::<u64>(),
+            own + cold().map(|s| s.blocks.len()).sum::<usize>(),
+        )
+    }
     /// Calls `step` with the number of rows so far. An error ends the work.
     pub fn run(&self, dir: &Path, step: &dyn Fn(u64) -> Result<()>) -> Result<Rewritten> {
         let part = &self.table.parts[&self.day];
@@ -2834,6 +2869,13 @@ impl Joining {
         let all = || self.slices.iter().map(|(_, s)| &s.meta);
         let start = all().map(|m| m.start).min().unwrap_or(0);
         (start, all().map(|m| m.end).max().unwrap_or(0))
+    }
+    /// Rows to write and the files that they come from.
+    pub fn size(&self) -> (u64, usize) {
+        let slices = || self.slices.iter().map(|(_, s)| s);
+        let files = slices().flat_map(|s| &s.blocks).map(|b| &b.meta.hash);
+        let files = files.collect::<BTreeSet<_>>();
+        (slices().map(|s| s.meta.rows).sum(), files.len())
     }
     pub fn run(&self, dir: &Path, step: &dyn Fn(u64) -> Result<()>) -> Result<Joined> {
         let t = &self.table;
