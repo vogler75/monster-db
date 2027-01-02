@@ -20,6 +20,7 @@ import {
   bytes,
   words,
   number,
+  quote,
   types,
   api,
   change,
@@ -45,42 +46,49 @@ const droppable = (external = false) => {
 const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
 
-/** Whether finished days keep their own files. */
-function mergePeriod(db, t, period, reload) {
-  const choices = { DAY: "one file per day", MONTH: "files per month" }
-  const choice = select(Object.entries(choices), period, {
-    "aria-label": "Merge finished days",
-    disabled: !editable(),
-    onchange: () => {
-      const next = choice.value
-      // The table keeps its setting until the dialog is confirmed.
-      choice.value = period
-      const statement =
-        'ALTER TABLE "' +
-        t.name.replaceAll('"', '""') +
-        "\" SET (merge_period = '" +
-        next.toLowerCase() +
-        "')"
-      const effect =
-        next === "MONTH"
-          ? "Finished days join ordinary Parquet files of up to 128 MiB for their month, including the days that already exist. Afterwards, versions before this setting cannot open the database."
-          : "New finished days get files of their own. Files for a month stay as they are."
-      dialog(
-        "Merge into " + choices[next] + "?",
-        [note(effect), el("pre", { class: "statement" }, statement)],
-        {
-          ok: "Change setting",
-          submit: async () => {
-            const body = { databaseId: db.id, statement, parameters: [], timeoutMs: 10000 }
-            await change("RunStatement", body, { reload: false })
-            toast("Setting changed")
-            await reload()
-          },
-        }
-      )
-    },
-  })
-  return div("merge-period", note("Merge finished days into"), choice)
+/** Settings of a time series. They apply from now on and start no merge. */
+function tableSettings(db, t, period, reload) {
+  const choices = { DAY: "One file per day", MONTH: "Shared files per month" }
+  function edit() {
+    const choice = select(Object.entries(choices), period)
+    const effect = note()
+    const statement = el("pre", { class: "statement" })
+    const describe = () => {
+      effect.textContent =
+        choice.value === "MONTH"
+          ? "Each finished day joins an ordinary Parquet file of up to 128 MiB for its month. This includes days that already exist. Versions before this setting cannot open the database afterwards, so make a backup first."
+          : "Each finished day gets files of its own. Files that already contain a month stay as they are."
+      statement.textContent =
+        "ALTER TABLE " + quote(t.name) + " SET (merge_period = '" + choice.value.toLowerCase() + "')"
+    }
+    choice.addEventListener("change", describe)
+    describe()
+    dialog("Automatic merging", [field("Live data of finished days", choice), effect, statement], {
+      ok: "Save setting",
+      submit: async () => {
+        if (choice.value === period) return
+        const body = { databaseId: db.id, statement: statement.textContent, parameters: [], timeoutMs: 10000 }
+        await change("RunStatement", body, { reload: false })
+        toast("Setting saved")
+        await reload()
+      },
+    })
+  }
+  return section(
+    "Table settings",
+    div(
+      "table-setting",
+      div(
+        "",
+        el("strong", null, "Automatic merging"),
+        note(
+          "How the server stores live data once a day is finished. Bulk uploads are not affected. To merge existing files yourself, open Parquet files below."
+        )
+      ),
+      span("setting-value", choices[period]),
+      editable() && button("Change", edit, null, "small", { "aria-label": "Change automatic merging" })
+    )
+  )
 }
 
 function createDb(reload) {
@@ -630,9 +638,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
       button("Export", () => exportRange(t), "download"),
     droppable(external) && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
-  const files = external
-    ? null
-    : parquetFiles(t.id, summary.mergePeriod && mergePeriod(db, t, summary.mergePeriod, reload))
+  const files = external ? null : parquetFiles(t.id)
   if (!external && can("DATA_READ")) actions.append(graphLink(t.name))
   const sections = [
     div(
@@ -699,6 +705,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ])
         )
       ),
+    summary.mergePeriod && tableSettings(db, t, summary.mergePeriod, reload),
     files?.panel,
   ]
   target.replaceChildren(...sections.filter(Boolean))

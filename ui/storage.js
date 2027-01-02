@@ -172,18 +172,18 @@ const clock = (time) => (time ? time.slice(0, 19).replace("T", " ").replace("Z",
 const until = ({ minTime, maxTime }) =>
   clock(maxTime).slice(minTime && minTime.slice(0, 10) === maxTime.slice(0, 10) ? 11 : 0)
 
-/** `setting` is an optional element with a choice for all files of the table. */
-export function parquetFiles(id, setting) {
+export function parquetFiles(id) {
   const body = div("", note("Loading files…"))
   // Also on the passive node of a pair, which has files of its own.
   const admin = state.status?.viewer?.permissions.includes("CONFIG_WRITE")
   const combine = admin && combineFiles(id, () => load(current || target))
   const summary = span("muted")
+  const head = div("")
   const panel = el(
     "details",
     { class: "card files", open: opened === id },
     el("summary", { class: "section-head" }, el("h2", null, "Parquet files"), summary),
-    setting,
+    head,
     combine && combine.panel,
     body
   )
@@ -350,7 +350,7 @@ export function parquetFiles(id, setting) {
     const revision = ++run
     const { period, listed, pages } = (target = view)
     body.querySelector(".file-problem")?.remove()
-    body.inert = true
+    head.inert = body.inert = true
     try {
       const page = await segmentGroups(period, pages.at(-1))
       const { items, totalCount, totalBytes, totalRows, minTime, maxTime } = page
@@ -375,13 +375,15 @@ export function parquetFiles(id, setting) {
           : period
             ? "No Parquet files in this period."
             : "No Parquet files yet. Pending writes appear after checkpoint."
-      const parts = [
+      head.replaceChildren(
         div(
           "file-facts",
           minTime || period ? path(period) : null,
           note(facts.filter(Boolean).join(" · ")),
           periods && button("List files", () => go(period, true), null, "small")
-        ),
+        )
+      )
+      const parts = [
         !items.length ? empty(missing) : periods ? periodTable(periods.periods) : fileTable(items),
         !periods && pager(view, page.pageInfo),
       ]
@@ -400,7 +402,7 @@ export function parquetFiles(id, setting) {
         body.prepend(problem)
       } else body.replaceChildren(problem)
     } finally {
-      if (revision === run) body.inert = false
+      if (revision === run) head.inert = body.inert = false
     }
   }
   // Closed, only the totals are needed.

@@ -1,10 +1,11 @@
 // Combine the Parquet files of a table in the dashboard. Uses a single node, so
 // that it does not depend on the history of the other browser tests.
 import assert from "node:assert/strict"
-import { mkdir } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { launchGraphBrowser } from "./graph-browser.mjs"
-import { root, testLab } from "./lab.mjs"
+import { root, testLab, until } from "./lab.mjs"
 
 const shots = join(root, ".local", "screens")
 await mkdir(shots, { recursive: true })
@@ -33,47 +34,79 @@ try {
         await nav("Databases")
         await button("small").click()
       }
-      const mode = page.getByLabel("Combine files", { exact: true })
+      const row = (name) => folder.locator(".merge-plan tbody tr").filter({ hasText: name })
+      const merge = (name) => button("Merge " + name, folder)
+      const dialog = page.getByRole("dialog")
       const status = folder.getByRole("status")
+      /** Uploads of ten hours each, so that some of them cross midnight. */
+      async function uploads(page) {
+        const sql = await node.pg()
+        for (const name of ["steps", "history"])
+          await sql.query(
+            `CREATE TIMESERIES TABLE ${name} (time TIMESTAMPTZ NOT NULL, k TEXT NOT NULL, v FLOAT8) TIME time TAGS (k)`
+          )
+        await sql.end()
+        const start = 1735689600
+        await node.lp(
+          Array.from({ length: 120 }, (_, h) => `steps,k=a v=${h} ${start + h * 3600}`).join("\n")
+        )
+        const call = (name, variables) =>
+          page.evaluate(
+            async ([name, variables]) => (await import("./core.js")).api(name, variables),
+            [name, variables]
+          )
+        const { databases } = await call("DatabaseList", {})
+        const { tables } = await call("ExploreDatabase", {
+          db: databases.items.find((d) => d.name === "lab").id,
+        })
+        const tableId = tables.items.find((t) => t.name === "steps").id
+        const at = (h) => new Date((start + h * 3600) * 1000).toISOString()
+        for (let h = 0; h < 120; h += 10) {
+          const input = { tableId, from: at(h), to: at(h + 10), requestId: randomUUID() }
+          const { id } = (await call("ExportRange", { input })).startExport
+          const job = await until(
+            async () => {
+              const latest = (await call("ExportStatus", { id })).exportJob
+              return latest.state !== "RUNNING" && latest
+            },
+            20000,
+            "export"
+          )
+          const r = await fetch(node.admin + "/bulk?db=lab&table=history", {
+            method: "POST",
+            body: await readFile(job.path),
+          })
+          assert.equal(r.status, 200, await r.text())
+        }
+        await node.persist()
+      }
       try {
         await page.goto(node.admin + "/ui/")
         await open()
         await folder.getByText("60 files ·").first().waitFor()
         await folder.locator("summary").click()
         await folder.getByText("60 files · 60 stored rows").waitFor()
-        const size = page.getByLabel("Merged file size", { exact: true })
-        const each = page.getByLabel("Merged file period", { exact: true })
-        assert(!(await size.isVisible()), "checkpoint files have no choice of size")
-        await mode.selectOption("MERGE_BULK")
-        await size.selectOption({ label: "up to 256 MiB" })
-        await each.selectOption("MONTH")
-        await snap("combine-bulk")
-        await button("Preview", folder).click()
-        await folder.getByText("No files to combine on node 1.").waitFor()
-
-        await mode.selectOption({ label: "Merge slices" })
-        assert(!(await size.isVisible()))
-        await button("Preview", folder).click()
-        await folder.getByText("No files to combine on node 1.").waitFor()
-
-        // The opened period limits the preview.
-        await mode.selectOption("MERGE_CHECKPOINTS")
-        await button("Preview", folder).click()
-        await folder.getByText("60 files become 30 on node 1").waitFor()
+        // Every kind of file is checked without a choice.
+        await row("Checkpoint files").getByText("30 files", { exact: true }).waitFor()
+        assert.match(await row("Checkpoint files").innerText(), /60 files\s+30 files/)
+        assert.equal(await row("Bulk uploads").count(), 0, "only kinds that exist")
+        // The opened period limits the merge.
         await page.getByLabel("Count rows").selectOption("MONTH")
         await page.locator(".bars svg").press("Enter")
         await folder.getByText("in 2025-01 (UTC)").waitFor()
-        assert.equal(await folder.getByText("60 files become 30").count(), 0, "an old preview is gone")
-        await button("Preview", folder).click()
-        await folder.getByText("60 files become 30 on node 1").waitFor()
-        await snap("combine-preview")
+        await row("Checkpoint files").getByText("30 files", { exact: true }).waitFor()
+        await snap("merge-now")
+        await merge("checkpoint files").click()
+        await dialog.getByText("Merge 60 files into 30?").waitFor()
+        await snap("merge-confirm")
 
         await node.control("slow-compact")
-        await button("Combine files", folder).click()
+        await button("Merge files", dialog).click()
         await status.getByText("Running", { exact: true }).waitFor()
+        assert(await merge("checkpoint files").isDisabled(), "one merge at a time")
         await status.getByRole("progressbar", { name: "New files" }).waitFor()
         await status.getByText("Writing new files").waitFor()
-        await snap("combine-running")
+        await snap("merge-running")
         // The job goes on without the page, which finds it again.
         await nav("Overview")
         await page.getByText("Compacting Parquet files").first().waitFor()
@@ -85,7 +118,8 @@ try {
         await status.getByText("Finished", { exact: true }).waitFor()
         await status.getByText("60 files became 30").waitFor()
         await folder.getByText("30 files · 60 stored rows").waitFor()
-        await snap("combine-finished")
+        await row("Checkpoint files").getByText("No change").waitFor()
+        await snap("merge-finished")
 
         // Cancel a second job on new files.
         await node.lp(
@@ -94,34 +128,52 @@ try {
           )
         )
         await node.persist()
-        await button("Preview", folder).click()
-        await folder.getByText("60 files become 30 on node 1").waitFor()
+        await open()
+        await row("Checkpoint files").getByText("60 files", { exact: true }).waitFor()
         await node.control("slow-compact")
-        await button("Combine files", folder).click()
+        await merge("checkpoint files").click()
+        await button("Merge files", dialog).click()
         await button("Cancel", status).click()
         await status.getByText("Cancelled", { exact: true }).waitFor()
         await node.control("fast-compact")
 
-        // The setting changes only after a confirmation.
-        const merging = page.getByLabel("Merge finished days", { exact: true })
-        assert.equal(await merging.inputValue(), "DAY")
-        const dialog = page.getByRole("dialog")
-        await merging.selectOption("MONTH")
+        await uploads(page)
+        await nav("Overview")
+        await nav("Databases")
+        await button("history").click()
+        if (!(await folder.evaluate((e) => e.open))) await folder.locator("summary").click()
+        const bulk = row("Bulk uploads")
+        await bulk.getByText("1 file", { exact: true }).waitFor()
+        await page.getByLabel("Files per period").selectOption("DAY")
+        await bulk.getByText("5 files", { exact: true }).waitFor()
+        assert.match(await bulk.innerText(), /12 files\s+5 files/)
+        assert.equal(await row("Checkpoint files").count(), 0)
+        await snap("merge-uploads")
+        await merge("bulk uploads").click()
+        await dialog.getByText("Merge 12 files into 5?").waitFor()
+        await button("Merge files", dialog).click()
+        await status.getByText("12 files became 5").waitFor()
+        await bulk.getByText("already merged as far as possible").waitFor()
+        console.info("PASS uploads that cross midnight are offered and merged into one file per day")
+
+        // The setting of the table is separate and changes only when it is saved.
+        const settings = page.locator("section").filter({ hasText: "Table settings" })
+        await settings.getByText("One file per day", { exact: true }).waitFor()
+        const change = button("Change automatic merging", settings)
+        await change.click()
+        await dialog.getByLabel("Live data of finished days").selectOption("MONTH")
         await dialog.getByText("SET (merge_period = 'month')").waitFor()
-        await snap("merge-period")
+        await snap("merge-setting")
         await button("Cancel", dialog).click()
-        assert.equal(await merging.inputValue(), "DAY")
-        await merging.selectOption("MONTH")
-        await button("Change setting", dialog).click()
-        await page
-          .locator('select[aria-label="Merge finished days"]:has(option[value="MONTH"]:checked)')
-          .waitFor()
-        await open()
-        assert.equal(await merging.inputValue(), "MONTH")
+        await settings.getByText("One file per day", { exact: true }).waitFor()
+        await change.click()
+        await dialog.getByLabel("Live data of finished days").selectOption("MONTH")
+        await button("Save setting", dialog).click()
+        await settings.getByText("Shared files per month", { exact: true }).waitFor()
         assert.deepEqual(errors, [])
         console.info("PASS preview, progress, result and cancellation of combining files in the dashboard")
       } catch (e) {
-        await snap("combine-failure").catch(() => {})
+        await snap("merge-failure").catch(() => {})
         console.error((await folder.innerText()).slice(-900), errors)
         throw e
       } finally {

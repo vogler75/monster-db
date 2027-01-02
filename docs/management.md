@@ -127,7 +127,9 @@ Each row represents a file reference on the responding node. The source is `chec
 
 ### Combine files
 
-Cluster administrators can [combine the small files](operations.md#combine-files-manually) of a table in the same section, for all periods or for the one that is open. **Preview** lists the effect, **Combine files** starts a background job and the section shows its progress. The responding node does the work.
+Cluster administrators can [combine the small files](operations.md#combine-files-manually) of a table in the same section, for all periods or for the one that is open. **Merge now** lists each kind of file with its number now and after merging. **Merge…** asks for confirmation and starts a background job, and the section shows its progress. The responding node does the work.
+
+**Table settings** is a separate card for time series. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on, and starts no merge.
 
 With GraphQL, pass the `id` of `previewCompaction` and a new request ID to `startCompaction`, then poll `compactionJob`. Repeat the same request ID after a lost reply. For bulk uploads, `maxFileBytes` and `filePeriod` of the preview set the size and the period of the new files. A changed table or an expired preview returns `REVISION_CONFLICT`, and a node that already runs a job returns `BUSY`. `compactionJobs` lists the recent jobs of all reachable nodes and `cancelCompaction` stops one. The [examples](../api/examples/dashboard.graphql) contain all five operations. Jobs are kept in memory until the node restarts.
 

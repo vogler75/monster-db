@@ -937,36 +937,51 @@ tbody tr:hover {
 .compaction-job:empty {
   display: none;
 }
-.merge-period {
+.table-setting {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 14px;
-  padding: 12px 20px;
-  border-bottom: 1px solid var(--line);
+  gap: 10px 20px;
+  padding: 14px 20px;
 }
-.merge-period select {
-  width: auto;
+.table-setting > :first-child {
+  flex: 1 1 320px;
+}
+.setting-value {
+  font-weight: 620;
 }
 .compaction {
   display: grid;
   gap: 12px;
-  padding: 12px 20px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--pale) 35%, transparent);
+}
+.compaction[hidden] {
+  display: none;
 }
 .compaction-head,
-.compaction-target,
-.compaction-skips {
+.merge-target {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 14px;
 }
-.compaction-target[hidden] {
-  display: none;
+.compaction-head h3 {
+  margin: 0;
+  font-size: 15px;
 }
-.compaction-head select {
+.merge-target select {
   width: auto;
+}
+.merge-plan td {
+  vertical-align: top;
+}
+.merge-kind {
+  display: grid;
+  gap: 4px;
+  min-width: 260px;
+  white-space: normal;
 }
 .compaction-plan,
 .compaction-job {

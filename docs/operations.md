@@ -358,25 +358,25 @@ Checkpoints need pending writes. An idle node merges finished days after the nex
 
 ### Combine files manually
 
-Background merges leave small files behind when a day is large, when it changed recently or when history arrived in many [bulk uploads](bulk-import.md). A cluster administrator can combine the files of one table on one node. Open the table under **Databases**, expand **Parquet files** and choose what to combine.
+Background merges leave small files behind when a day is large, when it changed recently or when history arrived in many [bulk uploads](bulk-import.md). A cluster administrator can combine the files of one table on one node. Open the table under **Databases**, expand **Parquet files**. **Merge now** lists the kinds of files in the open period, how many there are and how many remain after merging. Choose **Merge…** beside one of them.
 
-| Choice | Files | Result |
+| Kind | Files | Result |
 |---|---|---|
-| **Merge checkpoint files** (`MERGE_CHECKPOINTS`) | Two or more checkpoint files of a past UTC day, or of an ordinary table | One Parquet file per day or table. It keeps every stored key, version and deletion marker. |
-| **Merge slices** (`MERGE_SLICES`) | The [slices](#memory-for-time-series) of a past UTC day, together with its checkpoint files | One slice per day, in several files only above 2,097,152 rows or 256 MiB each. Its rows leave the key index. |
-| **Merge bulk uploads** (`MERGE_BULK`) | Neighbouring bulk uploads | One Parquet file for up to 128 MiB and 1,024 uploads, with the columns of the table. It can be combined again with later uploads. |
+| **Checkpoint files** (`MERGE_CHECKPOINTS`) | Two or more checkpoint files of a past UTC day, or of an ordinary table | One Parquet file per day or table. It keeps every stored key, version and deletion marker. |
+| **Slices** (`MERGE_SLICES`) | The [slices](#memory-for-time-series) of a past UTC day, together with its checkpoint files | One slice per day, in several files only above 2,097,152 rows or 256 MiB each. Its rows leave the key index. |
+| **Bulk uploads** (`MERGE_BULK`) | Neighbouring bulk uploads | One Parquet file for up to 128 MiB and 1,024 uploads, with the columns of the table. It can be combined again with later uploads. |
 
-For a time series, the period opened in the file list also limits the work to that UTC year, month or day. An ordinary table has no periods and is always combined as a whole. **Preview** changes nothing. It shows the files before and after, the free space needed and the files that stay as they are. The current day, days that are already one slice, and checkpoint files above 1,048,576 rows or 64 MiB together are left alone. A day above this limit counts as already combined once it has as few files as possible. A preview is valid for ten minutes and for the node that created it.
+For a time series, the period opened in the file list also limits the work to that UTC year, month or day. An ordinary table has no periods and is always combined as a whole. The list only reads metadata and changes nothing. It also names the files that stay as they are and why. The confirmation shows the data to read and the free space needed. The current day, days that are already one slice, and checkpoint files above 1,048,576 rows or 64 MiB together are left alone. A day above this limit counts as already combined once it has as few files as possible. A file that crosses the start or end of the open period is left out, so open the month instead of a single day for uploads that cross midnight. With the API, a preview is valid for ten minutes and for the node that created it.
 
 - **Queries and writes continue.** The job works on a fixed state beside them. New data is never blocked, also not for the day being combined. A late value takes precedence over the combined file. If its source files were merged, deleted or replaced in the meantime, a group stays as it is and is counted as changed.
-- **Progress** appears below the preview and continues after a reload of the page. The overview shows the node as **Compacting Parquet files**. Any node of a majority cluster can show or cancel the job.
-- **Limits.** One job runs at a time on each node, with up to 8 GiB and 256 groups. Preview again for the rest. It needs room for the new files while the old ones exist, plus 256 MiB in reserve.
+- **Progress** appears below the list and continues after a reload of the page. The overview shows the node as **Compacting Parquet files**. Any node of a majority cluster can show or cancel the job.
+- **Limits.** One job runs at a time on each node, with up to 8 GiB and 256 groups. Start another merge for the rest. It needs room for the new files while the old ones exist, plus 256 MiB in reserve.
 - **Cancel** stops after the current step. Files that a checkpoint already uses stay combined. After a restart the job is gone, unfinished files are removed and finished ones stay in use.
 - **Old files** are deleted after the checkpoint and their last reader. A long query, backup or transfer can delay this. The job reports how many are left.
 
 In a cluster, repeat the job on each node that needs it. Replicas keep their own file layout with equal contents. Do not combine files as routine maintenance, because finished days already merge on their own.
 
-**Choose the size and period of merged uploads.** A file takes neighbouring uploads up to 64, 128, 256 or 512 MiB. This counts the uploads as they were stored, and the new file is usually smaller. **Per day**, **per month** or **per year** also starts a new file with each UTC period, and a period above the size becomes several files. An upload stays whole and belongs to the period in which it begins. The preview shows how many files result. 128 MiB suits most tables. Larger files save more files, but a query has to read more metadata from each one. Merged files can become larger later but are never split again.
+**Choose the size and period of merged uploads.** A file takes neighbouring uploads up to 64, 128, 256 or 512 MiB. This counts the uploads as they were stored, and the new file is usually smaller. **One per day**, **one per month** (the default in the console) or **one per year** also starts a new file with each UTC period, and a period above the size becomes several files. An upload stays whole and belongs to the period in which it begins. The list shows how many files result. 128 MiB suits most tables. Larger files save more files, but a query has to read more metadata from each one. Merged files can become larger later but are never split again.
 
 Merging uses up to four processor cores and at most a quarter of them, so that queries and writes keep the rest.
 

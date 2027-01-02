@@ -1,11 +1,15 @@
-// Fewer files for one table on this node: preview, start and observe the work.
+// Merge the files of one table on this node: preview, start and observe the work.
 import {
+  el,
   div,
   span,
   button,
   select,
   note,
   pill,
+  table,
+  dialog,
+  toast,
   bytes,
   files,
   words,
@@ -17,22 +21,22 @@ import {
   requestId,
 } from "./core.js"
 
-const modes = {
-  MERGE_CHECKPOINTS: "Merge checkpoint files",
-  MERGE_SLICES: "Merge slices",
-  MERGE_BULK: "Merge bulk uploads",
+const modes = { MERGE_BULK: "Bulk uploads", MERGE_SLICES: "Slices", MERGE_CHECKPOINTS: "Checkpoint files" }
+const origins = {
+  MERGE_BULK: "Uploaded history. Merged only when you start it here.",
+  MERGE_SLICES: "Live data outside the memory index. Finished days are merged automatically.",
+  MERGE_CHECKPOINTS: "Live data. Finished days are merged automatically.",
 }
 const mib = 1024 * 1024
 const sizes = [64, 128, 256, 512].map((n) => [String(n * mib), "up to " + n + " MiB"])
-const periods = { "": "of any period", DAY: "per day", MONTH: "per month", YEAR: "per year" }
+const periods = { DAY: "one per day", MONTH: "one per month", YEAR: "one per year", "": "any period" }
 const reasons = {
-  SINGLE: "without another file to combine with",
-  CURRENT_DAY: "of the current day, which still receives rows",
+  SINGLE: "with no other file to merge with",
+  CURRENT_DAY: "of today, which still receives values",
   TOO_LARGE: "whose rows do not fit in one file (at most 1,048,576 rows or 64 MiB)",
   SHARED: "used more than once on this node",
-  SLICE: "in time slices, see Merge slices",
-  MERGED: "already combined as far as possible",
-  CROSSES_PERIOD: "only partly within this period",
+  MERGED: "already merged as far as possible",
+  CROSSES_PERIOD: "also with rows outside this period, open a longer period to include them",
 }
 const phases = {
   WRITING: "Writing new files",
@@ -41,86 +45,115 @@ const phases = {
 }
 const results = { SUCCEEDED: "Finished", CANCELLED: "Cancelled", FAILED: "Failed" }
 
+/** The files of the open period that can be merged, and the progress of a merge. */
 export function combineFiles(id, reload) {
   let period = null,
-    series = false,
+    series = null,
     request = null,
+    running = false,
     run = 0,
     previews = 0
   const scope = span("muted")
-  // An answer for an earlier choice can still be on its way.
-  const forget = () => {
-    previews++
-    plan.replaceChildren()
-  }
-  const choice = select(Object.entries(modes), "MERGE_CHECKPOINTS", {
-    "aria-label": "Combine files",
-    onchange: () => {
-      target.hidden = choice.value !== "MERGE_BULK"
-      forget()
-    },
+  const each = select(Object.entries(periods), "MONTH", {
+    "aria-label": "Files per period",
+    onchange: refresh,
   })
-  const size = select(sizes, String(128 * mib), {
-    "aria-label": "Merged file size",
-    onchange: forget,
-  })
-  const each = select(Object.entries(periods), "", {
-    "aria-label": "Merged file period",
-    onchange: forget,
-  })
-  const target = div("compaction-target", note("into files"), size, each)
-  target.hidden = true
+  const size = select(sizes, String(128 * mib), { "aria-label": "Largest file", onchange: refresh })
   const plan = div("compaction-plan")
   const status = div("compaction-job")
   status.setAttribute("role", "status")
-  const panel = div(
-    "compaction",
-    div("compaction-head", choice, scope, target, button("Preview", preview, "search", "small")),
-    plan,
-    status
-  )
-  async function preview() {
-    const within = series ? period : null
-    const options = { mode: choice.value, within }
-    if (choice.value === "MERGE_BULK") {
+  const panel = div("compaction", div("compaction-head", el("h3", null, "Merge now"), scope), plan, status)
+  panel.hidden = true
+  async function preview(mode) {
+    const options = { id, mode, within: series ? period : null }
+    if (mode === "MERGE_BULK") {
       options.maxFileBytes = size.value
       options.filePeriod = each.value || null
     }
+    return (await api("CompactionPreview", options)).previewCompaction
+  }
+  // Previews read only metadata, so every kind of file is checked at once.
+  async function refresh() {
     const asked = ++previews
-    const found = (await api("CompactionPreview", { id, ...options })).previewCompaction
+    let found
+    try {
+      found = await Promise.all((series ? Object.keys(modes) : ["MERGE_CHECKPOINTS"]).map(preview))
+    } catch (error) {
+      if (asked === previews) {
+        plan.replaceChildren(note(error.message), button("Try again", refresh, null, "small"))
+        panel.hidden = false
+      }
+      return
+    }
+    // An answer for an earlier choice can still be on its way.
     if (asked !== previews) return
-    const skipped = found.skipped.map((s) => note(files(s.files) + " " + (reasons[s.reason] || s.reason)))
+    const sliced = found.some((p) => p.mode === "MERGE_SLICES" && p.groups > 0)
+    const rows = found.map((p) => row(p, sliced)).filter(Boolean)
     plan.replaceChildren(
-      ...[
-        found.groups
-          ? note(
-              files(found.filesBefore) + " become " + number(found.filesAfter),
-              " on node " + found.nodeId + " · ",
-              bytes(found.inputBytes) + " to read · ",
-              bytes(found.temporaryBytes) + " of free space needed"
-            )
-          : note("No files to combine on node " + found.nodeId + "."),
-        skipped.length > 0 && div("compaction-skips", note("Left as they are:"), skipped),
-        Number(found.remainingFiles) > 0 &&
-          note(files(found.remainingFiles) + " more remain for another run."),
-        found.groups > 0 &&
-          div(
-            "actions",
-            button("Combine files", () => begin(found), "start", "small primary"),
-            note("Queries and writes continue.")
-          ),
-      ].filter(Boolean)
+      rows.length
+        ? table(["Files", "Now", "After merging", "New files", ""], rows, "merge-plan")
+        : note("No files to merge.")
+    )
+    panel.hidden = false
+  }
+  function row(found, sliced) {
+    const { mode } = found
+    // Checkpoint files of a day with slices belong to the slices.
+    const skipped = found.skipped.filter(
+      ({ reason }) => reason !== "SLICE" && !(sliced && mode === "MERGE_CHECKPOINTS" && reason === "SINGLE")
+    )
+    const kept = skipped.reduce((sum, s) => sum + Number(s.files), 0)
+    const waiting = Number(found.remainingFiles)
+    const before = Number(found.filesBefore)
+    if (!before && !kept) return null
+    const mergeable = found.groups > 0
+    return [
+      div(
+        "merge-kind",
+        el("strong", null, modes[mode]),
+        note(origins[mode]),
+        skipped.map((s) => note("Stays: " + files(s.files) + " " + (reasons[s.reason] || s.reason) + ".")),
+        waiting > 0 && note("Later: " + files(waiting) + " for another run.")
+      ),
+      files(before + kept + waiting),
+      mergeable ? files(Number(found.filesAfter) + kept + waiting) : "No change",
+      mode === "MERGE_BULK" ? div("merge-target", each, size) : "",
+      mergeable
+        ? button("Merge…", () => confirm(mode), null, "small primary", {
+            "aria-label": "Merge " + modes[mode].toLowerCase(),
+            disabled: running,
+          })
+        : "",
+    ]
+  }
+  // The files can have changed since the list was loaded.
+  async function confirm(mode) {
+    const found = await preview(mode)
+    if (!found.groups) {
+      toast("These files have changed. There is nothing left to merge.")
+      return refresh()
+    }
+    dialog(
+      "Merge " + files(found.filesBefore) + " into " + number(found.filesAfter) + "?",
+      [
+        note(modes[mode] + " " + scope.textContent + ", on node " + found.nodeId + "."),
+        note(bytes(found.inputBytes) + " to read, " + bytes(found.temporaryBytes) + " of free space needed."),
+        note("Queries and writes continue. The new files are ordinary Parquet files with the same rows."),
+        mode === "MERGE_BULK" &&
+          note("Version 0.7.0 and older cannot open the database afterwards. Make a backup first."),
+      ].filter(Boolean),
+      { ok: "Merge files", submit: () => begin(found) }
     )
   }
   async function begin(found) {
     // Keep the ID when a response is lost, so a retry joins the same job.
     if (request?.plan !== found.id) request = { plan: found.id, id: requestId() }
     const job = (await api("StartCompaction", { planId: found.id, requestId: request.id })).startCompaction
-    plan.replaceChildren()
     follow(job)
+    refresh()
   }
   function draw(job) {
-    const running = job.state === "RUNNING"
+    running = job.state === "RUNNING"
     const saved = Number(job.publishedGroups)
     const left = Number(job.changedGroups) + Number(job.oversizedGroups)
     const waiting = Number(job.filesAwaitingRemoval)
@@ -154,7 +187,7 @@ export function combineFiles(id, reload) {
             files(job.filesBefore) + " became " + number(job.filesAfter) + " · ",
             bytes(job.bytesBefore) + " before, " + bytes(job.bytesAfter) + " now"
           ),
-        !running && !saved && job.state === "SUCCEEDED" && note("No files were combined."),
+        !running && !saved && job.state === "SUCCEEDED" && note("No files were merged."),
         left > 0 &&
           note(
             number(left) + (left === 1 ? " group" : " groups") + " kept because of other changes or size."
@@ -182,9 +215,9 @@ export function combineFiles(id, reload) {
       }
       if (revision !== run) return
       if (!latest) {
-        status.replaceChildren(
-          note("The node has restarted. Files that were already combined stay combined. Preview again.")
-        )
+        status.replaceChildren(note("The node has restarted. Files that were already merged stay merged."))
+        running = false
+        refresh()
         return reload()
       }
       const ended = job.state === "RUNNING" && latest.state !== "RUNNING"
@@ -193,6 +226,7 @@ export function combineFiles(id, reload) {
       if (ended || job.publishedGroups !== published) {
         published = job.publishedGroups
         reload()
+        if (ended) refresh()
       }
     }
   }
@@ -200,7 +234,7 @@ export function combineFiles(id, reload) {
     panel,
     // The period of the file list limits the work too.
     show(within, dated) {
-      if (within !== period) forget()
+      if (within === period && dated === series) return
       period = within
       series = dated
       scope.textContent = dated
@@ -208,6 +242,7 @@ export function combineFiles(id, reload) {
           ? "in " + within + " (UTC)"
           : "in all periods"
         : "in the whole table"
+      refresh()
     },
     // Continue to show a job after a reload of the page.
     async resume() {

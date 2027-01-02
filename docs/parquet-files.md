@@ -58,7 +58,7 @@ CREATE TIMESERIES TABLE readings (time TIMESTAMPTZ NOT NULL, sensor TEXT, value 
 ALTER TABLE readings SET (merge_period = 'month');
 ```
 
-In the console, open the table, expand **Parquet files** and use **Merge finished days into**.
+In the console, open the table and choose **Change** under **Table settings**. The setting applies from now on. It is not needed to [merge existing files yourself](#manual-merging).
 
 1. New data is written as before, in small files of the current day.
 2. When a finished day has not changed for an hour, it becomes one slice and leaves the memory index.
@@ -79,15 +79,15 @@ In the console, open the table, expand **Parquet files** and use **Merge finishe
 
 ## Manual merging
 
-Open the table in the console, expand **Parquet files** and choose what to combine. A year, month or day opened in the list limits the work to that period.
+Open the table in the console, expand **Parquet files** and look at **Merge now**. It lists the kinds of files that exist, with their number now and after merging. A year, month or day opened in the list limits the work to that period.
 
-| Choice | What it does | Further choices |
+| Kind | What merging does | Choices |
 |---|---|---|
-| **Merge checkpoint files** | One file per finished day, or for a whole ordinary table, up to 1,048,576 rows and 64 MiB | |
-| **Merge slices** | One slice per finished day, from its slices and checkpoint files | |
-| **Merge bulk uploads** | Neighbouring uploads become larger files | File size from 64 to 512 MiB, and a new file per day, month or year |
+| **Checkpoint files** | One file per finished day, or for a whole ordinary table, up to 1,048,576 rows and 64 MiB | |
+| **Slices** | One slice per finished day, from its slices and checkpoint files | |
+| **Bulk uploads** | Neighbouring uploads become larger files | File size from 64 to 512 MiB, and a new file per day, month or year |
 
-Live data needs no manual work. Use the first two only if you do not want to wait or want to combine the leftovers of a large day. Bulk uploads are the only files that always wait for you, usually once after an import. [Combine files manually](operations.md#combine-files-manually) describes the preview, progress, limits and the effect on older versions.
+Live data needs no manual work. Merge the first two only if you do not want to wait or want to combine the leftovers of a large day. Bulk uploads are the only files that always wait for you, usually once after an import. [Combine files manually](operations.md#combine-files-manually) describes the preview, progress, limits and the effect on older versions.
 
 ## Example: 60 values per second for two months
 
