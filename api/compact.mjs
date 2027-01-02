@@ -368,10 +368,73 @@ async function pair() {
   }
 }
 
+// Slices of a past day, a checkpoint file beside them and points that arrive later.
+async function slices(lab, n) {
+  await query(
+    n,
+    "CREATE TIMESERIES TABLE live (time TIMESTAMPTZ NOT NULL, k TEXT NOT NULL, v FLOAT8) TIME time TAGS (k)"
+  )
+  const live = await tableId(n, "live")
+  const sources = async () => {
+    const found = {}
+    for (const f of (await listed(n, live)).items) found[f.source] = (found[f.source] || 0) + 1
+    return found
+  }
+  for (const minute of [0, 1, 2]) {
+    const lines = Array.from(
+      { length: 5000 },
+      (_, i) => `live,k=t${i % 100} v=${i} ${epoch + minute * 60 + Math.floor(i / 100)}`
+    )
+    await n.lp(lines.join("\n"))
+    const rows = (minute + 1) * 5000
+    await until(async () => (await n.control("footprint")).slicedRows >= rows, 30000, "slice")
+  }
+  await n.lp(`live,k=t1 v=1 ${epoch + 600}`)
+  await n.persist()
+  const old = await names(n)
+  assert((await sources()).slice >= 3 && (await sources()).checkpoint === 1, JSON.stringify(await sources()))
+  const total = async () => (await query(n, "SELECT count(*)::int AS n, sum(v) AS s FROM live"))[0]
+  const before = await total()
+  const kept = await preview(n, live, "MERGE_CHECKPOINTS")
+  assert.equal(kept.groups, 0)
+  assert(kept.skipped.some((s) => s.reason === "SLICE"))
+
+  // A crash before the checkpoint leaves the old files in use.
+  await n.control("crash-after-compact")
+  await begin(n, await preview(n, live, "MERGE_SLICES")).catch(() => {})
+  await restarted(n)
+  assert.deepEqual(await total(), before)
+  assert((await sources()).slice >= 3)
+
+  await n.control("slow-compact")
+  const job = await begin(n, await preview(n, live, "MERGE_SLICES", "2025-01"))
+  await n.lp(`live,k=t1 v=1000 ${epoch + 660}\nlive,k=t1 v=8 ${epoch}`)
+  const changed = await total()
+  assert.equal(changed.n, before.n + 1)
+  await n.control("fast-compact")
+  const done = await ended(n, job)
+  assert.deepEqual([done.state, done.filesAfter, done.changedGroups], ["SUCCEEDED", "1", 0])
+  await removed(n, done)
+  assert.equal((await sources()).slice, 1)
+  assert.deepEqual(await total(), changed)
+  await combine(n, live, "MERGE_SLICES")
+  assert.deepEqual(await sources(), { slice: 1 })
+  await removed(n, done)
+  assert(!(await names(n)).some((f) => old.includes(f)))
+  await n.kill()
+  await restarted(n)
+  assert.deepEqual(await sources(), { slice: 1 })
+  assert.deepEqual(await total(), changed)
+  const again = await preview(n, live, "MERGE_SLICES")
+  assert.deepEqual([again.groups, again.skipped[0].reason], [0, "SINGLE"])
+  console.info("PASS slices and checkpoint files of a day become one slice, with later points and a crash")
+}
+
 const parts = {
   node: () => testLab(single, { size: 1 }),
   cluster: () => testLab(cluster, { settings: { checkpoint_interval: 8, retained_logs: 1 } }),
   pair,
+  slices: () => testLab(slices, { size: 1, settings: { index_memory_bytes: 1 << 20 } }),
 }
 assert(!part || Object.hasOwn(parts, part), "Choose " + Object.keys(parts).join(", "))
 for (const [name, run] of Object.entries(parts)) if (!part || part === name) await run()

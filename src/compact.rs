@@ -10,7 +10,8 @@ use crate::{
     error::{Error, Result},
     replication::{cluster::Replica, machine::Store},
     schema::DAY,
-    table::{MergedFiles, Merging, Table},
+    storage::Block,
+    table::{MergedFiles, Merging, Rewrite, Rewritten, Table},
 };
 use chrono::Datelike;
 use std::{
@@ -36,19 +37,22 @@ const RESERVE: u64 = 256 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// Write consecutive uploads as one file.
-    MergeBulk,
+    Bulk,
     /// Write the checkpoint files of a partition as one file.
-    MergeCheckpoints,
+    Checkpoints,
+    /// Write the slices and checkpoint files of a day as one slice.
+    Slices,
 }
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
-            Self::MergeBulk => "MERGE_BULK",
-            Self::MergeCheckpoints => "MERGE_CHECKPOINTS",
+            Self::Bulk => "MERGE_BULK",
+            Self::Checkpoints => "MERGE_CHECKPOINTS",
+            Self::Slices => "MERGE_SLICES",
         }
     }
     pub fn parse(name: &str) -> Result<Self> {
-        [Self::MergeBulk, Self::MergeCheckpoints]
+        [Self::Bulk, Self::Checkpoints, Self::Slices]
             .into_iter()
             .find(|m| m.name() == name)
             .ok_or_else(|| Error::invalid("unknown compaction mode"))
@@ -106,6 +110,8 @@ impl Default for Target {
 pub(crate) struct Group {
     source: Source,
     pub files: usize,
+    /// Expected number of new files. Only a large day needs more than one.
+    pub after: usize,
     pub bytes: u64,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +120,8 @@ enum Source {
     Runs(Vec<(i64, String)>),
     /// Partition and the hashes of its files.
     Files(i64, Vec<String>),
+    /// Day and the hashes of the files of its slices.
+    Slices(i64, Vec<String>),
 }
 impl Group {
     /// Space for the new file. Merged rows can compress less well.
@@ -132,6 +140,9 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn files(&self) -> usize {
         self.groups.iter().map(|g| g.files).sum()
+    }
+    pub fn after(&self) -> usize {
+        self.groups.iter().map(|g| g.after).sum()
     }
     pub fn bytes(&self) -> u64 {
         self.groups.iter().map(|g| g.bytes).sum()
@@ -153,6 +164,7 @@ impl Plan {
             files => self.add(Group {
                 source: Source::Runs(open.files),
                 files,
+                after: 1,
                 bytes: open.bytes,
             }),
         }
@@ -199,7 +211,7 @@ pub(crate) fn plan(
     let inside = |day: i64| within.is_none_or(|days| days.contains(&day));
     let mut plan = Plan::default();
     match mode {
-        Mode::MergeBulk => {
+        Mode::Bulk => {
             // The original sizes decide, so that a file which compresses better
             // than its uploads is not written again and again.
             let mut open = Open::default();
@@ -235,12 +247,12 @@ pub(crate) fn plan(
             }
             plan.close(&mut open);
         }
-        Mode::MergeCheckpoints => {
+        Mode::Checkpoints => {
             for part in table.fragments() {
                 if table.schema.series && !inside(part.day) {
                     continue;
                 }
-                plan.skip("SLICE", part.slices);
+                plan.skip("SLICE", part.cold.len());
                 let files = part.hashes.len();
                 let reason = if files < 2 {
                     Some("SINGLE")
@@ -258,7 +270,39 @@ pub(crate) fn plan(
                     None => plan.add(Group {
                         source: Source::Files(part.day, part.hashes),
                         files,
+                        after: 1,
                         bytes: part.bytes,
+                    }),
+                }
+            }
+        }
+        Mode::Slices => {
+            for part in table.fragments() {
+                if part.slices == 0 || !inside(part.day) {
+                    continue;
+                }
+                let bytes = part.cold_bytes + part.bytes;
+                let files = part.cold.len() + part.hashes.len();
+                let after = crate::cold::files(part.rows, bytes);
+                let mut hashes = part.cold.iter().chain(&part.hashes);
+                let reason = if part.day >= today {
+                    Some("CURRENT_DAY")
+                } else if part.slices == 1 && part.hashes.is_empty() {
+                    Some("SINGLE")
+                } else if files <= after {
+                    Some("TOO_LARGE")
+                } else if hashes.any(|h| shared(h)) {
+                    Some("SHARED")
+                } else {
+                    None
+                };
+                match reason {
+                    Some(reason) => plan.skip(reason, files),
+                    None => plan.add(Group {
+                        source: Source::Slices(part.day, part.cold),
+                        files,
+                        after,
+                        bytes,
                     }),
                 }
             }
@@ -270,10 +314,12 @@ pub(crate) fn plan(
 enum Pinned {
     Runs(merge::Merging),
     Files(Merging),
+    Slice(Rewrite),
 }
 enum Output {
     Runs(MergedRun),
     Files(MergedFiles),
+    Slice(Rewritten),
 }
 /// A new file for the next checkpoint.
 pub(crate) struct Done {
@@ -285,17 +331,18 @@ pub(crate) struct Done {
     settled: AtomicU8,
 }
 impl Done {
-    pub fn path(&self) -> &Path {
+    fn files(&self) -> Vec<&Block> {
         match &self.output {
-            Output::Runs(r) => &r.file().path,
-            Output::Files(f) => &f.file.path,
+            Output::Runs(r) => vec![r.file()],
+            Output::Files(f) => vec![&f.file],
+            Output::Slice(s) => s.slice.blocks.iter().map(|b| &**b).collect(),
         }
     }
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files().into_iter().map(|b| b.path.as_path())
+    }
     fn size(&self) -> u64 {
-        match &self.output {
-            Output::Runs(r) => r.file().meta.size,
-            Output::Files(f) => f.file.meta.size,
-        }
+        self.files().iter().map(|b| b.meta.size).sum()
     }
     /// A snapshot of another node can have replaced the pinned state.
     pub fn valid(&self, store: &Store) -> bool {
@@ -315,6 +362,7 @@ impl State {
             .is_some_and(|t| match &done.output {
                 Output::Runs(r) => t.place_runs(r),
                 Output::Files(f) => t.place_files(f),
+                Output::Slice(s) => t.swap(s),
             })
     }
 }
@@ -373,6 +421,11 @@ fn pin(state: &State, order: &Order, group: &Group) -> Option<(Pinned, Vec<PathB
             let paths = job.paths();
             Some((Pinned::Files(job), paths))
         }
+        Source::Slices(day, hashes) => {
+            let job = table.rewrite_day(*day, hashes, state.index)?;
+            let paths = job.paths();
+            Some((Pinned::Slice(job), paths))
+        }
     }
 }
 struct Staged {
@@ -426,6 +479,10 @@ fn write(
     let files = paths.len() as u64;
     let output = match job {
         Pinned::Runs(job) => Output::Runs(job.run(&dir, &step)?),
+        Pinned::Slice(job) => {
+            let rows = job.rows();
+            Output::Slice(job.run(&dir, &|done| step(done, rows))?)
+        }
         Pinned::Files(job) => match job.run(&dir, &step)? {
             Ok(merged) => Output::Files(merged),
             Err(partial) => {
@@ -471,7 +528,7 @@ async fn publish(node: &Replica, staged: &mut Vec<Staged>, progress: &Progress) 
                 1 => {
                     result.groups += 1;
                     result.files_before += s.files;
-                    result.files_after += 1;
+                    result.files_after += s.done.files().len() as u64;
                     result.bytes_before += s.bytes;
                     result.bytes_after += s.done.size();
                     result.replaced.extend(s.paths.iter().cloned());
@@ -500,6 +557,17 @@ async fn publish(node: &Replica, staged: &mut Vec<Staged>, progress: &Progress) 
 pub(crate) async fn run(node: Replica, order: Order, progress: Arc<Progress>) -> Result<()> {
     let store = node.store.clone();
     let _task = store.work.compaction.start();
+    // The background merge would only repeat the work on the same slices.
+    struct Manual<'a>(&'a AtomicBool);
+    impl Drop for Manual<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let slices = |g: &Group| matches!(g.source, Source::Slices(..));
+    let manual = order.groups.iter().any(slices);
+    store.slices.manual.store(manual, Ordering::Release);
+    let _manual = Manual(&store.slices.manual);
     let order = Arc::new(order);
     let mut staged = vec![];
     let mut outcome = Ok(());
@@ -523,7 +591,7 @@ pub(crate) async fn run(node: Replica, order: Order, progress: Arc<Progress>) ->
                 // of the same name from an earlier attempt.
                 let guard = store.serial.lock().await;
                 let waiting = new.done.settled.load(Ordering::Acquire) == 0;
-                if waiting && !new.done.path().is_file() {
+                if waiting && !new.done.paths().all(Path::is_file) {
                     store
                         .compacted
                         .lock()

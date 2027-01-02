@@ -82,6 +82,8 @@ pub(crate) struct Slices {
     merging: Mutex<Option<Place>>,
     moving: Mutex<Vec<Place>>,
     stop_merge: AtomicBool,
+    /// An administrator merges slices, possibly the same ones.
+    pub(crate) manual: AtomicBool,
     closed: AtomicBool,
 }
 impl Slices {
@@ -317,7 +319,12 @@ impl Job {
             place: self.place.clone(),
             merge: self.merge,
             installed,
-            done: self.rewrite.run(dir, cancel)?,
+            done: self.rewrite.run(dir, &|_| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::unavailable("time slice cancelled"));
+                }
+                Ok(())
+            })?,
         })
     }
 }
@@ -463,7 +470,9 @@ pub async fn merge(node: Replica) -> std::io::Result<()> {
             let busy = busy.collect::<Vec<_>>();
             let today = crate::value::now().div_euclid(DAY);
             let state = store.state.load_full();
-            let job = state.plan_merge(SystemTime::now(), today, &busy);
+            let manual = store.slices.manual.load(Ordering::Acquire);
+            let job = (!manual).then(|| state.plan_merge(SystemTime::now(), today, &busy));
+            let job = job.flatten();
             *store.slices.merging.lock() = job.as_ref().map(|j| j.place.clone());
             (job, state.pending_bytes)
         };

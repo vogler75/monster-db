@@ -118,8 +118,7 @@ pub(super) async fn preview(app: &App, id: &Identity, args: &J) -> Result<J> {
     let index = state.index;
     let user = id.clone();
     let mut size = compact::Target::default();
-    if mode != Mode::MergeBulk && !(args["maxFileBytes"].is_null() && args["filePeriod"].is_null())
-    {
+    if mode != Mode::Bulk && !(args["maxFileBytes"].is_null() && args["filePeriod"].is_null()) {
         return Err(Error::invalid(
             "only merged uploads have a file size and a file period",
         ));
@@ -168,7 +167,7 @@ pub(super) async fn preview(app: &App, id: &Identity, args: &J) -> Result<J> {
         "id":preview.id,"mode":mode.name(),"tableId":preview.target.table,
         "within":preview.target.within,"nodeId":node.to_string(),"readIndex":index.to_string(),
         "expiresAt":value::timestamp(preview.expires),"groups":plan.groups.len(),
-        "filesBefore":plan.files().to_string(),"filesAfter":plan.groups.len().to_string(),
+        "filesBefore":plan.files().to_string(),"filesAfter":plan.after().to_string(),
         "inputBytes":plan.bytes().to_string(),"temporaryBytes":plan.space().to_string(),
         "remainingGroups":plan.left.0,"remainingFiles":plan.left.1.to_string(),
         "skipped":plan.skipped.iter()

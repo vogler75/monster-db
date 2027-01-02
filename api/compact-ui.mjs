@@ -51,6 +51,11 @@ try {
         await button("Preview", folder).click()
         await folder.getByText("No files to combine on node 1.").waitFor()
 
+        await mode.selectOption({ label: "Merge slices" })
+        assert(!(await size.isVisible()))
+        await button("Preview", folder).click()
+        await folder.getByText("No files to combine on node 1.").waitFor()
+
         // The opened period limits the preview.
         await mode.selectOption("MERGE_CHECKPOINTS")
         await button("Preview", folder).click()

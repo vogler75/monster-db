@@ -850,6 +850,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Files of a slice with this many rows and bytes.
+pub(crate) fn files(rows: u64, bytes: u64) -> usize {
+    let by_rows = rows.div_ceil(FILE_ROWS as u64);
+    by_rows.max(bytes.div_ceil(FILE_BYTES as u64)) as usize
+}
+
 /// Writes one slice from rows in strictly ascending key order.
 pub(crate) struct Builder<'a> {
     #[cfg(feature = "test-controls")]

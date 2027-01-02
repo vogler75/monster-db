@@ -19,6 +19,7 @@ import {
 
 const modes = {
   MERGE_CHECKPOINTS: "Merge checkpoint files",
+  MERGE_SLICES: "Merge slices",
   MERGE_BULK: "Merge bulk uploads",
 }
 const mib = 1024 * 1024
@@ -29,7 +30,7 @@ const reasons = {
   CURRENT_DAY: "of the current day, which still receives rows",
   TOO_LARGE: "too large for a single file",
   SHARED: "used more than once on this node",
-  SLICE: "in time slices, which merge on their own",
+  SLICE: "in time slices, see Merge slices",
   MERGED: "already combined",
   CROSSES_PERIOD: "only partly within this period",
 }

@@ -52,6 +52,13 @@ pub(crate) const MINUTE: i64 = 60_000_000_000;
 /// Files of a past day must be this old before the day counts as finished.
 /// Late data and backfills would otherwise rewrite it again and again.
 const SETTLE: Duration = Duration::from_secs(3600);
+/// Files with late points that a large finished day keeps beside its full ones.
+const LATE_FILES: usize = 4;
+/// A finished day keeps small slices beside a large one for this long. Most late
+/// points arrive until then, and each rewrite writes the whole day.
+const LEFTOVER: Duration = Duration::from_secs(86400);
+/// Larger days keep them. A few late points are not worth that much work.
+const LEFTOVER_ROWS: u64 = 1 << 22;
 
 /// Row allowance for merging finished days in one checkpoint. A backlog is
 /// spread over several checkpoints instead of delaying pending writes.
@@ -377,12 +384,15 @@ impl Partition {
     /// rows need more files than their number suggests. Without them, a day
     /// that was just merged would look fragmented again.
     fn ideal_blocks(&self, limits: &Limits) -> usize {
+        self.blocks_of(limits.merge_rows, limits)
+    }
+    fn blocks_of(&self, file_rows: usize, limits: &Limits) -> usize {
         let rows = self.index.len();
         let bytes: u64 = self.blocks.iter().map(|b| b.meta.size).sum();
         // Files can also contain replaced rows, which a merge leaves out.
         let expected = u128::from(bytes) * rows as u128 / self.stored_rows().max(1) as u128;
         let by_size = expected.div_ceil(limits.file_bytes as u128) as usize;
-        rows.div_ceil(limits.merge_rows).max(by_size)
+        rows.div_ceil(file_rows).max(by_size)
     }
     /// Whether to merge a day with new rows, because it has too many files or
     /// too many replaced rows. A file counts by its rows for the latter, as a
@@ -398,11 +408,14 @@ impl Partition {
             || (units >= 6 && replaced > self.index.len() / 3)
     }
     /// Whether an unchanged day has avoidable files and none is recent.
-    /// Large days tolerate a few extra files before a complete rewrite.
+    /// It receives no more rows, so its files become as large as possible. Large
+    /// days tolerate a few extra files before a complete rewrite, because late
+    /// points can still arrive.
     fn settled(&self, now: SystemTime, limits: &Limits) -> bool {
-        let ideal = self.ideal_blocks(limits);
+        let full = self.blocks_of(limits.file_rows, limits);
+        let extra = (self.ideal_blocks(limits) / 4).min(LATE_FILES);
         self.dirty.is_empty()
-            && self.blocks.len() > ideal + ideal / 4
+            && self.blocks.len() > full + extra.max(full / 4)
             && self.blocks.iter().all(|b| {
                 b.modified()
                     .and_then(|time| now.duration_since(time).ok())
@@ -416,7 +429,11 @@ pub(crate) struct Fragment {
     pub hashes: Vec<String>,
     pub bytes: u64,
     /// Files of slices, which have their own background merge.
+    pub cold: Vec<String>,
     pub slices: usize,
+    pub cold_bytes: u64,
+    /// Rows in the index and in the slices.
+    pub rows: u64,
     /// Small enough for a single file.
     pub fits: bool,
 }
@@ -438,6 +455,26 @@ pub(crate) struct MergedFiles {
     pub file: Arc<Block>,
 }
 impl Partition {
+    fn cold_files(&self) -> impl Iterator<Item = &Arc<Block>> {
+        self.cold.values().flat_map(|s| &s.blocks)
+    }
+    /// Whole minutes around all rows.
+    fn range(&self) -> Option<(i64, i64)> {
+        let hot = |m: Option<(&i64, _)>| m.map(|(m, _)| m.saturating_mul(MINUTE));
+        let first = hot(self.minutes.get_min().map(|(m, k)| (m, k)));
+        let last = hot(self.minutes.get_max().map(|(m, k)| (m, k)));
+        let start = self
+            .cold
+            .values()
+            .map(|s| s.meta.start)
+            .chain(first)
+            .min()?;
+        let end = self.cold.values().map(|s| s.meta.end);
+        let end = end
+            .chain(last.map(|t| t.saturating_add(MINUTE - 1)))
+            .max()?;
+        Some((start, end))
+    }
     fn fits(&self, limits: &Limits) -> bool {
         let bytes: u64 = self.blocks.iter().map(|b| b.meta.size).sum();
         self.index.len() <= limits.file_rows && bytes <= limits.file_bytes as u64
@@ -2144,7 +2181,7 @@ impl Table {
     }
     /// A range of neighbouring slices worth combining. A row takes part in few
     /// merges because no slice may dominate the others. A finished day ends up
-    /// in one slice.
+    /// in one slice, with small leftovers once it has been quiet for long.
     pub(crate) fn merge_range(&self, day: i64, today: i64, now: SystemTime) -> Option<(i64, i64)> {
         const FAN: usize = 8;
         let slices = self.parts.get(&day)?.cold.values().collect::<Vec<_>>();
@@ -2159,16 +2196,25 @@ impl Table {
         }) {
             return Some(range(group));
         }
-        let settled = || {
-            slices.iter().flat_map(|s| &s.blocks).all(|b| {
-                b.modified()
-                    .and_then(|time| now.duration_since(time).ok())
-                    .is_some_and(|age| age >= SETTLE)
-            })
-        };
+        if day >= today || slices.is_empty() {
+            return None;
+        }
+        let part = &self.parts[&day];
+        let age = part
+            .cold_files()
+            .chain(&part.blocks)
+            .map(|b| b.modified().and_then(|time| now.duration_since(time).ok()))
+            .min()
+            .flatten()?;
         let (largest, total) = size(&slices);
-        (day < today && slices.len() > 1 && largest <= total / 10 * 9 && settled())
-            .then(|| range(&slices))
+        if slices.len() > 1 && largest <= total / 10 * 9 && age >= SETTLE {
+            return Some(range(&slices));
+        }
+        // Small slices and checkpoint files that are left beside a large slice.
+        let left = slices.len() > 1 || !part.blocks.is_empty();
+        let rows = total + part.index.len() as u64;
+        (left && rows <= LEFTOVER_ROWS && age >= LEFTOVER && part.dirty.is_empty())
+            .then(|| part.range())?
     }
     /// Pin everything needed to write a range as one slice at the log index of
     /// this table. A range has whole minutes and contains any slice it touches.
@@ -2295,7 +2341,7 @@ impl Table {
             let job = self
                 .rewrite(day, range, height)
                 .ok_or_else(|| Error::internal("missing day"))?;
-            let done = job.run(dir, &AtomicBool::new(false))?;
+            let done = job.run(dir, &|_| Ok(()))?;
             if !self.swap(&done) {
                 return Err(Error::internal("conflicting time slice"));
             }
@@ -2412,7 +2458,10 @@ impl Table {
             day,
             hashes: p.blocks.iter().map(|b| b.meta.hash.clone()).collect(),
             bytes: p.blocks.iter().map(|b| b.meta.size).sum(),
-            slices: p.cold.values().map(|s| s.blocks.len()).sum(),
+            cold: p.cold_files().map(|b| b.meta.hash.clone()).collect(),
+            slices: p.cold.len(),
+            cold_bytes: p.cold_files().map(|b| b.meta.size).sum(),
+            rows: p.index.len() as u64 + p.cold.values().map(|s| s.meta.rows).sum::<u64>(),
             fits: p.fits(&LIMITS),
         })
     }
@@ -2434,6 +2483,15 @@ impl Table {
             day,
             horizon,
         })
+    }
+    /// Write a day that still has these slices as one. Includes its indexed rows,
+    /// so that its checkpoint files are not needed any more either.
+    pub(crate) fn rewrite_day(&self, day: i64, files: &[String], height: u64) -> Option<Rewrite> {
+        let part = self.parts.get(&day)?;
+        if !part.cold_files().map(|b| &b.meta.hash).eq(files) {
+            return None;
+        }
+        self.rewrite(day, part.range()?, height)
     }
     /// Replace the files of a partition by the merged one. Rows that changed in
     /// the meantime keep their new values, and files of later checkpoints stay.
@@ -2599,7 +2657,20 @@ pub(crate) struct Rewritten {
     pub slice: Arc<Slice>,
 }
 impl Rewrite {
-    pub fn run(&self, dir: &Path, cancel: &AtomicBool) -> Result<Rewritten> {
+    /// Rows to read, including replaced ones.
+    pub fn rows(&self) -> u64 {
+        let part = &self.table.parts[&self.day];
+        let cold = part.slices(self.range.0, self.range.1);
+        part.index.len() as u64 + cold.map(|s| s.meta.rows).sum::<u64>()
+    }
+    /// Files that are not needed once the new slice has taken a whole day.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        let part = &self.table.parts[&self.day];
+        let files = part.cold_files().chain(&part.blocks);
+        files.map(|b| b.path.clone()).collect()
+    }
+    /// Calls `step` with the number of rows so far. An error ends the work.
+    pub fn run(&self, dir: &Path, step: &dyn Fn(u64) -> Result<()>) -> Result<Rewritten> {
         let part = &self.table.parts[&self.day];
         let (start, end) = self.range;
         let inputs = part.slices(start, end).cloned().collect::<Vec<_>>();
@@ -2624,10 +2695,10 @@ impl Rewrite {
         for source in hot.clone().filter_map(|(_, e)| e.file()) {
             source.confirm()?;
         }
+        let mut done = 0;
         self.table.merged(part, self.range, hot, &mut |rows| {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Error::unavailable("time slice cancelled"));
-            }
+            done += rows.len() as u64;
+            step(done)?;
             let items = rows
                 .iter()
                 .map(|r| DiskRow {

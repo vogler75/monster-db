@@ -561,6 +561,8 @@ enum CompactionMode {
   MERGE_BULK
   "Writes the small checkpoint files of a table or of each past UTC day as one file."
   MERGE_CHECKPOINTS
+  "Writes the slices of each past UTC day as one slice, together with its checkpoint files."
+  MERGE_SLICES
 }
 
 "An upload belongs to the period of its first row."
@@ -569,7 +571,7 @@ enum CompactionPeriod { DAY MONTH YEAR }
 type CompactionSkip {
   """
   SINGLE has no neighbour to combine with. CURRENT_DAY still receives rows. TOO_LARGE exceeds one file.
-  SHARED is used more than once on this node. SLICE has its own background merge. MERGED has already been combined.
+  SHARED is used more than once on this node. SLICE needs MERGE_SLICES. MERGED has already been combined.
   CROSSES_PERIOD is only partly within the chosen period.
   """
   reason: String!
@@ -584,7 +586,7 @@ type CompactionPlan {
   nodeId: ID!
   readIndex: UInt64!
   expiresAt: Instant!
-  "Each group becomes one file."
+  "Each group becomes one file, or a few for a day with many rows."
   groups: Int!
   filesBefore: UInt64!
   filesAfter: UInt64!

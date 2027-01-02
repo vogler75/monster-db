@@ -68,6 +68,7 @@ fn work(s: &State, group: &Group, dir: &Path) -> Done {
     let step = |_, _| Ok(());
     let output = match pin(s, &order, group).unwrap().0 {
         Pinned::Runs(job) => Output::Runs(job.run(dir, &step).unwrap()),
+        Pinned::Slice(job) => Output::Slice(job.run(dir, &|_| Ok(())).unwrap()),
         Pinned::Files(job) => Output::Files(job.run(dir, &step).unwrap().ok().unwrap()),
     };
     Done {
@@ -111,21 +112,21 @@ fn five_files_become_one_with_the_same_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = fragmented(dir.path());
     let (before, dump) = (s.fingerprint().unwrap(), table(&s).dump());
-    let plan = choose(&s, Mode::MergeCheckpoints);
+    let plan = choose(&s, Mode::Checkpoints);
     assert_eq!((plan.groups.len(), plan.files()), (1, 5));
     assert!(plan.skipped.is_empty());
 
     let done = work(&s, &plan.groups[0], dir.path());
     assert!(s.compact(&done));
     assert_eq!(table(&s).fragments().next().unwrap().hashes.len(), 1);
-    assert!(paths(&s).contains(done.path()));
+    assert!(paths(&s).contains(done.paths().next().unwrap()));
     for s in [&s, &reopen(&s, dir.path())] {
         assert_eq!(s.fingerprint().unwrap(), before);
         assert_eq!(table(s).dump(), dump);
     }
     // The same file cannot replace its inputs twice, and nothing is left to do.
     assert!(!s.compact(&done));
-    let plan = choose(&s, Mode::MergeCheckpoints);
+    let plan = choose(&s, Mode::Checkpoints);
     assert_eq!(plan.skipped, BTreeMap::from([("SINGLE", 1)]));
 }
 
@@ -133,7 +134,7 @@ fn five_files_become_one_with_the_same_rows() {
 fn writes_during_a_merge_win() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = fragmented(dir.path());
-    let plan = choose(&s, Mode::MergeCheckpoints);
+    let plan = choose(&s, Mode::Checkpoints);
     // A write that no checkpoint has yet, before and after the job begins.
     write(&mut s, "m,a=x v=100 10");
     let done = work(&s, &plan.groups[0], dir.path());
@@ -161,7 +162,7 @@ fn writes_during_a_merge_win() {
 fn the_active_state_takes_merged_rows_from_a_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let mut active = fragmented(dir.path());
-    let plan = choose(&active, Mode::MergeCheckpoints);
+    let plan = choose(&active, Mode::Checkpoints);
     let done = work(&active, &plan.groups[0], dir.path());
     let mut pinned = active.clone();
     write(&mut active, "m,a=x v=7 10\nm,a=new v=7 3");
@@ -178,7 +179,7 @@ fn the_active_state_takes_merged_rows_from_a_checkpoint() {
 fn a_merge_gives_way_to_other_changes_of_its_files() {
     let dir = tempfile::tempdir().unwrap();
     let s = fragmented(dir.path());
-    let plan = choose(&s, Mode::MergeCheckpoints);
+    let plan = choose(&s, Mode::Checkpoints);
     let done = work(&s, &plan.groups[0], dir.path());
 
     let mut purged = s.clone();
@@ -209,7 +210,7 @@ fn only_past_days_in_the_chosen_period_are_merged() {
         let plan = plan(
             &s,
             t,
-            Mode::MergeCheckpoints,
+            Mode::Checkpoints,
             Target::default(),
             within.as_ref(),
             today,
@@ -255,14 +256,14 @@ fn ordinary_tables_merge_as_a_whole() {
         plan(
             &s,
             t,
-            Mode::MergeCheckpoints,
+            Mode::Checkpoints,
             Target::default(),
             Some(&(0..=1)),
             9
         )
         .is_err()
     );
-    let plan = choose(&s, Mode::MergeCheckpoints);
+    let plan = choose(&s, Mode::Checkpoints);
     assert_eq!(plan.files(), 5);
     let before = rows(&s);
     let done = work(&s, &plan.groups[0], dir.path());
@@ -345,11 +346,11 @@ fn merged_uploads_keep_their_identity() {
     table(&s).build_tags(|_| {}).unwrap();
     let (before, print, listed) = (ordered(&s), s.fingerprint().unwrap(), inventory(&s));
     let old = paths(&s);
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     assert_eq!((plan.groups.len(), plan.files()), (1, 6));
     let done = work(&s, &plan.groups[0], dir.path());
     assert!(s.compact(&done));
-    assert_eq!(paths(&s), [done.path().to_owned()].into());
+    assert_eq!(paths(&s), [done.paths().next().unwrap().to_owned()].into());
     // The tag index stays complete, so no query falls back to a full read.
     let filter = Filter {
         tags: [(1, "t20".to_owned())].into(),
@@ -361,13 +362,13 @@ fn merged_uploads_keep_their_identity() {
         std::fs::remove_file(path).unwrap();
     }
     // Any Parquet reader gets the columns of the table and nothing else.
-    let file = std::fs::File::open(done.path()).unwrap();
+    let file = std::fs::File::open(done.paths().next().unwrap()).unwrap();
     let file = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file);
     let file = file.unwrap();
     let names = file.schema().fields().iter().map(|f| f.name().as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["time", "tag", "v"]);
     assert_eq!(file.metadata().file_metadata().num_rows(), 12);
-    assert!(crate::storage::is_segment(done.path()));
+    assert!(crate::storage::is_segment(done.paths().next().unwrap()));
 
     let mut reopened = reopen(&s, dir.path());
     table(&reopened).build_tags(|_| {}).unwrap();
@@ -388,7 +389,7 @@ fn merged_uploads_keep_their_identity() {
         write(s, "m,tag=A v=9 25");
         assert_eq!(rows(s).len(), before.len() + 1);
     }
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     assert!(plan.groups.is_empty());
     assert_eq!(plan.skipped, BTreeMap::from([("MERGED", 1)]));
 }
@@ -399,7 +400,7 @@ fn merged_and_separate_uploads_accept_the_same_changes() {
     let dir = tempfile::tempdir().unwrap();
     let mut plain = uploaded(dir.path(), 6, 10);
     let mut s = plain.clone();
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     let done = work(&s, &plan.groups[0], dir.path());
     assert!(s.compact(&done));
     let same = |a: &State, b: &State| {
@@ -469,7 +470,7 @@ fn merged_and_separate_uploads_accept_the_same_changes() {
         table(&reopened).build_tags(|_| {}).unwrap();
         same(&reopened, &plain);
     }
-    assert!(paths(&s).contains(done.path()));
+    assert!(paths(&s).contains(done.paths().next().unwrap()));
     assert_eq!(purge(&mut s, 99 * SECOND), 4);
     assert!(paths(&s).is_empty());
 }
@@ -479,7 +480,7 @@ fn merged_and_separate_uploads_accept_the_same_changes() {
 fn the_active_state_takes_merged_uploads_from_a_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let mut active = uploaded(dir.path(), 5, 10);
-    let plan = choose(&active, Mode::MergeBulk);
+    let plan = choose(&active, Mode::Bulk);
     let done = work(&active, &plan.groups[0], dir.path());
     let mut pinned = active.clone();
     assert_eq!(upload(&mut active, dir.path(), 14).unwrap(), 2);
@@ -505,13 +506,13 @@ fn merged_files_grow_with_later_uploads() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = uploaded(dir.path(), 3, 10);
     for at in [30, 40] {
-        let plan = choose(&s, Mode::MergeBulk);
+        let plan = choose(&s, Mode::Bulk);
         let done = work(&s, &plan.groups[0], dir.path());
         assert!(s.compact(&done));
         assert_eq!(table(&s).runs.len(), 1);
         upload(&mut s, dir.path(), at).unwrap();
     }
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     assert_eq!(plan.files(), 2);
     let (before, print) = (ordered(&s), s.fingerprint().unwrap());
     let done = work(&s, &plan.groups[0], dir.path());
@@ -540,7 +541,7 @@ fn uploads_with_different_columns_become_one_file() {
     )
     .unwrap();
     let (before, print) = (ordered(&s), s.fingerprint().unwrap());
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     let done = work(&s, &plan.groups[0], dir.path());
     assert!(s.compact(&done));
     for s in [&s, &reopen(&s, dir.path())] {
@@ -555,7 +556,7 @@ fn uploads_with_different_columns_become_one_file() {
 fn a_merge_of_changed_uploads_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = uploaded(dir.path(), 2, 10);
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     let done = work(&s, &plan.groups[0], dir.path());
     purge(&mut s, 5 * SECOND);
     let before = paths(&s);
@@ -567,7 +568,7 @@ fn a_merge_of_changed_uploads_is_refused() {
 fn a_damaged_upload_is_never_merged() {
     let dir = tempfile::tempdir().unwrap();
     let s = uploaded(dir.path(), 3, 10);
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     let (_, image) = s.checkpoint(dir.path(), false).unwrap();
     // A quick start has not verified the checksums yet.
     let quick = image
@@ -600,7 +601,7 @@ fn merged_files_are_bounded_by_the_size_of_their_uploads() {
     let split = |s: &State, mib: u64, period| {
         let bytes = mib << 20;
         let target = Target { bytes, period };
-        let groups = plan(s, table(s), Mode::MergeBulk, target, None, 100)
+        let groups = plan(s, table(s), Mode::Bulk, target, None, 100)
             .unwrap()
             .groups;
         groups.iter().map(|g| g.files).collect::<Vec<_>>()
@@ -631,7 +632,7 @@ fn merged_files_are_bounded_by_the_size_of_their_uploads() {
     let day = plan(
         &s,
         table(&s),
-        Mode::MergeBulk,
+        Mode::Bulk,
         Target::default(),
         Some(&(0..=0)),
         100,
@@ -649,6 +650,7 @@ fn one_job_is_limited() {
         plan.add(Group {
             source: Source::Files(i, vec![]),
             files: 2,
+            after: 1,
             bytes: 1,
         });
     }
@@ -658,6 +660,7 @@ fn one_job_is_limited() {
         plan.add(Group {
             source: Source::Files(0, vec![]),
             files: 2,
+            after: 1,
             bytes,
         });
     }
@@ -678,7 +681,7 @@ fn only_checkpoints_with_merged_uploads_have_the_new_field() {
         table[0] & 0x0f
     };
     assert_eq!(fields(&s), 6);
-    let plan = choose(&s, Mode::MergeBulk);
+    let plan = choose(&s, Mode::Bulk);
     let done = work(&s, &plan.groups[0], dir.path());
     assert!(s.compact(&done));
     assert_eq!(fields(&s), 9);
@@ -697,4 +700,109 @@ fn only_checkpoints_with_merged_uploads_have_the_new_field() {
         edit(&mut image.databases[0].tables[0].merged[0]);
         assert!(image.load(dir.path()).is_err());
     }
+}
+
+/// Two slices, a checkpoint file and a row that is only in the index.
+fn sliced(dir: &Path) -> State {
+    let mut s = State::initial("lab");
+    for minutes in [0..20, 20..22] {
+        for minute in minutes {
+            write(&mut s, &format!("m,tag=A v={minute} {}", minute * 60));
+            write(&mut s, &format!("m,tag=B v={minute} {}", minute * 60 + 1));
+        }
+        let (jobs, _) = s.plan_moves(crate::slices::Limit(1), &[]);
+        for job in jobs {
+            let done = job.run(dir, 0, &AtomicBool::new(false)).unwrap();
+            assert!(s.swap(&done));
+        }
+        // Small moves of this tiny limit first become one slice.
+        while s.slice_totals().0 > 1 && s.slice_totals().1 == 40 {
+            let all = table(&s).fragments().next().unwrap().cold;
+            let job = table(&s).rewrite_day(0, &all, s.index).unwrap();
+            let done = job.run(dir, &|_| Ok(())).unwrap();
+            let t = s.databases.get_mut("lab").unwrap().tables.get_mut("m");
+            assert!(t.unwrap().swap(&done));
+        }
+        save(&mut s, dir);
+    }
+    write(&mut s, "m,tag=A v=7 3000");
+    save(&mut s, dir);
+    write(&mut s, "m,tag=A v=8 3060");
+    let row = rows(&s)[3].clone();
+    delete(&mut s, &row);
+    assert!(s.slice_totals().0 > 1 && s.index_size() > 0);
+    s
+}
+
+#[test]
+fn slices_and_checkpoint_files_of_a_day_become_one_slice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sliced(dir.path());
+    let old = paths(&s);
+    let (before, print) = (ordered(&s), s.fingerprint().unwrap());
+    let today = |day| {
+        let target = Target::default();
+        plan(&s, table(&s), Mode::Slices, target, None, day).unwrap()
+    };
+    assert!(today(0).groups.is_empty(), "the day still receives rows");
+    assert_eq!(
+        today(0).skipped,
+        BTreeMap::from([("CURRENT_DAY", old.len())])
+    );
+    let plan = choose(&s, Mode::Slices);
+    assert_eq!(
+        (plan.groups.len(), plan.files(), plan.after()),
+        (1, old.len(), 1)
+    );
+    let pinned = s.clone();
+    let done = work(&pinned, &plan.groups[0], dir.path());
+    // A point and a correction arrive while the new slice is written.
+    write(&mut s, "m,tag=A v=9 3120\nm,tag=B v=99 1");
+    let changed = ordered(&s);
+    let mut saved = pinned.clone();
+    assert!(saved.compact(&done));
+    assert_eq!((saved.slice_totals().0, saved.index_size()), (1, 0));
+    assert_eq!(paths(&saved).len(), 1);
+    save(&mut saved, dir.path());
+    s.adopt(&saved, 0);
+    assert_eq!(ordered(&s), changed);
+    for path in old {
+        std::fs::remove_file(path).unwrap();
+    }
+    for s in [&saved, &reopen(&saved, dir.path())] {
+        assert_eq!(
+            (ordered(s), s.fingerprint().unwrap()),
+            (before.clone(), print.clone())
+        );
+    }
+    let plan = choose(&saved, Mode::Slices);
+    assert_eq!(plan.skipped, BTreeMap::from([("SINGLE", 1)]));
+    // The same result does not fit a state that already has it.
+    assert!(!saved.compact(&done));
+    save(&mut s, dir.path());
+    assert_eq!(ordered(&reopen(&s, dir.path())), changed);
+}
+
+#[test]
+fn leftover_slices_join_a_large_one_after_a_quiet_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sliced(dir.path());
+    save(&mut s, dir.path());
+    let later = |hours: u64| std::time::SystemTime::now() + Duration::from_secs(hours * 3600);
+    let before = ordered(&s);
+    assert!(
+        s.plan_merge(later(2), 5, &[]).is_none(),
+        "one slice has most rows"
+    );
+    assert!(
+        s.plan_merge(later(25), 0, &[]).is_none(),
+        "the day is not over"
+    );
+    let job = s.plan_merge(later(25), 5, &[]).unwrap();
+    let done = job.run(dir.path(), 0, &AtomicBool::new(false)).unwrap();
+    assert!(s.swap(&done));
+    save(&mut s, dir.path());
+    assert_eq!((paths(&s).len(), s.slice_totals().0), (1, 1));
+    assert_eq!(ordered(&s), before);
+    assert!(s.plan_merge(later(99), 5, &[]).is_none(), "merged again");
 }

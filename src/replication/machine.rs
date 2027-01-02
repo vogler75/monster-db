@@ -378,7 +378,7 @@ impl Store {
             .flat_map(|s| s.files())
             .chain(waiting.iter().flat_map(|f| &f.done.slice.blocks))
             .map(|b| b.path.as_path())
-            .chain(compacted.iter().map(|d| d.path()))
+            .chain(compacted.iter().flat_map(|d| d.paths()))
             .collect::<HashSet<_>>();
         let mut retired = std::mem::take(&mut self.header.lock().retired);
         // Keep a reader's file alive through its final row selection. Never
@@ -462,7 +462,9 @@ impl Store {
                 if !done.valid(&store) || !state.compact(done) {
                     // Its files have changed since. They stay as they are.
                     store.compacted.lock().retain(|o| !Arc::ptr_eq(o, done));
-                    store.discard(done.path());
+                    for path in done.paths() {
+                        store.discard(path);
+                    }
                     done.settle(false);
                 }
             }

@@ -340,3 +340,38 @@ fn small_tables_tolerate_replaced_rows() {
     assert_eq!(f.stored_rows(), SMALL.merge_rows);
     f.verify();
 }
+
+/// While a day grows, a file per `merge_rows` rows is fine. Afterwards, they
+/// become files as large as possible, and a few late points change nothing.
+#[test]
+fn finished_days_become_full_files() {
+    let mut f = Fixture::new(true);
+    let step = SMALL.merge_rows as i64 + 2;
+    for i in 0..12 {
+        for id in i * step..(i + 1) * step {
+            f.small(id);
+        }
+        assert!(!f.checkpoint(false).merged);
+    }
+    assert_eq!(f.blocks().len(), 12);
+    assert!(!f.checkpoint(false).merged, "merged recent files");
+    f.age();
+    assert!(f.checkpoint(false).merged);
+    let rows = |f: &Fixture| f.blocks().iter().map(|b| b.meta.rows).collect::<Vec<_>>();
+    assert_eq!(rows(&f), [SMALL.file_rows, 12 * 10 - SMALL.file_rows]);
+    f.verify();
+
+    // 120 rows tolerate four more files, a fifth one is worth the work.
+    for late in 0..5 {
+        f.age();
+        assert!(!f.checkpoint(false).merged, "rewritten for {late} files");
+        f.small(12 * step + late);
+        assert!(!f.checkpoint(false).merged);
+    }
+    f.age();
+    assert!(f.checkpoint(false).merged);
+    assert_eq!(f.blocks().len(), 2);
+    f.verify();
+    f.age();
+    assert!(!f.settled(), "a merged day would be merged again");
+}
