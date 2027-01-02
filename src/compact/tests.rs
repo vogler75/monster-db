@@ -806,3 +806,10 @@ fn leftover_slices_join_a_large_one_after_a_quiet_day() {
     assert_eq!(ordered(&s), before);
     assert!(s.plan_merge(later(99), 5, &[]).is_none(), "merged again");
 }
+
+#[test]
+fn a_day_in_the_fewest_files_is_already_merged() {
+    assert_eq!(oversize(37, 1), None);
+    assert_eq!(oversize(2, 2), Some("MERGED"));
+    assert_eq!(oversize(5, 2), Some("TOO_LARGE"));
+}

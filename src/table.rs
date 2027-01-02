@@ -438,8 +438,8 @@ pub(crate) struct Fragment {
     pub cold_bytes: u64,
     /// Rows in the index and in the slices.
     pub rows: u64,
-    /// Small enough for a single file.
-    pub fits: bool,
+    /// The fewest checkpoint files that hold the rows in the index.
+    pub least: usize,
 }
 /// A pinned partition whose files become one.
 pub(crate) struct Merging {
@@ -494,9 +494,11 @@ impl Partition {
             .max()?;
         Some((start, end))
     }
-    fn fits(&self, limits: &Limits) -> bool {
+    /// The fewest files for the rows in the index.
+    fn least(&self, limits: &Limits) -> usize {
         let bytes: u64 = self.blocks.iter().map(|b| b.meta.size).sum();
-        self.index.len() <= limits.file_rows && bytes <= limits.file_bytes as u64
+        let by_rows = self.index.len().div_ceil(limits.file_rows);
+        by_rows.max(bytes.div_ceil(limits.file_bytes as u64) as usize)
     }
 }
 impl Merging {
@@ -2633,7 +2635,7 @@ impl Table {
                 .map(cold::File::bytes)
                 .sum(),
             rows: p.index.len() as u64 + p.cold.values().map(|s| s.meta.rows).sum::<u64>(),
-            fits: p.fits(&LIMITS),
+            least: p.least(&LIMITS),
         })
     }
     /// Pin a partition that still begins with these files. Later checkpoints can
@@ -2641,7 +2643,8 @@ impl Table {
     pub(crate) fn merging(&self, day: i64, hashes: &[String], horizon: u64) -> Option<Merging> {
         let part = self.parts.get(&day)?;
         let found = part.blocks.iter().map(|b| &b.meta.hash);
-        if part.blocks.len() < 2 || !found.take(hashes.len()).eq(hashes) || !part.fits(&LIMITS) {
+        if part.blocks.len() < 2 || !found.take(hashes.len()).eq(hashes) || part.least(&LIMITS) > 1
+        {
             return None;
         }
         let mut table = Self::new((*self.schema).clone());

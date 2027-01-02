@@ -28,10 +28,10 @@ const periods = { "": "of any period", DAY: "per day", MONTH: "per month", YEAR:
 const reasons = {
   SINGLE: "without another file to combine with",
   CURRENT_DAY: "of the current day, which still receives rows",
-  TOO_LARGE: "too large for a single file",
+  TOO_LARGE: "whose rows do not fit in one file (at most 1,048,576 rows or 64 MiB)",
   SHARED: "used more than once on this node",
   SLICE: "in time slices, see Merge slices",
-  MERGED: "already combined",
+  MERGED: "already combined as far as possible",
   CROSSES_PERIOD: "only partly within this period",
 }
 const phases = {

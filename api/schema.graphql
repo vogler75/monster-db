@@ -570,8 +570,9 @@ enum CompactionPeriod { DAY MONTH YEAR }
 
 type CompactionSkip {
   """
-  SINGLE has no neighbour to combine with. CURRENT_DAY still receives rows. TOO_LARGE exceeds one file.
-  SHARED is used more than once on this node. SLICE needs MERGE_SLICES. MERGED has already been combined.
+  SINGLE has no neighbour to combine with. CURRENT_DAY still receives rows. TOO_LARGE are checkpoint
+  files with more than 1,048,576 rows or 64 MiB together, which do not fit in one file. SHARED is used more
+  than once on this node. SLICE needs MERGE_SLICES. MERGED is already combined into as few files as possible.
   CROSSES_PERIOD is only partly within the chosen period.
   """
   reason: String!

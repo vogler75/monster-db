@@ -258,8 +258,8 @@ pub(crate) fn plan(
                     Some("SINGLE")
                 } else if table.schema.series && part.day >= today {
                     Some("CURRENT_DAY")
-                } else if !part.fits {
-                    Some("TOO_LARGE")
+                } else if let Some(reason) = oversize(files, part.least) {
+                    Some(reason)
                 } else if part.hashes.iter().any(|h| shared(h)) {
                     Some("SHARED")
                 } else {
@@ -290,7 +290,7 @@ pub(crate) fn plan(
                 } else if part.slices == 1 && part.hashes.is_empty() {
                     Some("SINGLE")
                 } else if files <= after {
-                    Some("TOO_LARGE")
+                    Some("MERGED")
                 } else if hashes.any(|h| shared(h)) {
                     Some("SHARED")
                 } else {
@@ -309,6 +309,15 @@ pub(crate) fn plan(
         }
     }
     Ok(plan)
+}
+
+/// Why files that need at least `least` files cannot become a single one.
+fn oversize(files: usize, least: usize) -> Option<&'static str> {
+    match least {
+        0 | 1 => None,
+        _ if files <= least => Some("MERGED"),
+        _ => Some("TOO_LARGE"),
+    }
 }
 
 enum Pinned {
