@@ -11,7 +11,8 @@ use crate::{
     error::{Error, Result},
     replication::{cluster::Replica, machine::Store},
     schema::DAY,
-    table::{MINUTE, Rewrite, Rewritten},
+    storage::Block,
+    table::{Joined, Joining, MINUTE, Rewrite, Rewritten},
 };
 use parking_lot::Mutex;
 use std::{
@@ -64,7 +65,30 @@ pub(crate) struct Job {
     table: String,
     place: Place,
     merge: bool,
-    rewrite: Rewrite,
+    work: Work,
+}
+enum Work {
+    Range(Rewrite),
+    /// Finished days of a month share one file.
+    Days(Joining),
+}
+pub(crate) enum Output {
+    Range(Rewritten),
+    Days(Joined),
+}
+impl Output {
+    pub fn blocks(&self) -> &[Arc<Block>] {
+        match self {
+            Self::Range(r) => &r.slice.blocks,
+            Self::Days(d) => d.blocks(),
+        }
+    }
+    fn rows(&self) -> u64 {
+        match self {
+            Self::Range(r) => r.slice.meta.rows,
+            Self::Days(d) => d.rows(),
+        }
+    }
 }
 pub(crate) struct Finished {
     database: String,
@@ -72,7 +96,7 @@ pub(crate) struct Finished {
     place: Place,
     merge: bool,
     installed: u64,
-    pub done: Rewritten,
+    pub done: Output,
 }
 
 #[derive(Default)]
@@ -109,7 +133,7 @@ impl Slices {
 /// Whether to request a checkpoint for combined slices now. On a quiet node it
 /// writes no other files, and no regular checkpoint would follow.
 fn due(waiting: &[Arc<Finished>], quiet: bool, limit: u64) -> bool {
-    let files = waiting.iter().flat_map(|f| &f.done.slice.blocks);
+    let files = waiting.iter().flat_map(|f| f.done.blocks());
     !waiting.is_empty() && (quiet || files.map(|b| b.meta.size).sum::<u64>() >= limit)
 }
 fn places(finished: &[Arc<Finished>]) -> impl Iterator<Item = Place> {
@@ -184,7 +208,7 @@ impl State {
             table: table.schema.name.clone(),
             place: (table.schema.id.clone(), range),
             merge: false,
-            rewrite: table.rewrite(day, range, self.index)?,
+            work: Work::Range(table.rewrite(day, range, self.index)?),
         })
     }
     /// Ranges to move out of the index, oldest first, and whether they are
@@ -298,12 +322,32 @@ impl State {
             })
         })
     }
+    /// Days that wait for a file of their month, once nothing else is left to
+    /// do for their table.
+    pub(crate) fn plan_join(&self, today: i64, busy: &[Place]) -> Option<Job> {
+        self.series().find_map(|(database, t)| {
+            if busy.iter().any(|b| b.0 == t.schema.id) {
+                return None;
+            }
+            let days = t.join_days(today)?;
+            Some(Job {
+                database: database.into(),
+                table: t.schema.name.clone(),
+                place: (t.schema.id.clone(), days.range()),
+                merge: true,
+                work: Work::Days(days),
+            })
+        })
+    }
     /// Put a finished slice in place. False if its range has changed.
     pub(crate) fn swap(&mut self, f: &Finished) -> bool {
         self.databases
             .get_mut(&f.database)
             .and_then(|d| d.tables.get_mut(&f.table))
-            .is_some_and(|t| t.swap(&f.done))
+            .is_some_and(|t| match &f.done {
+                Output::Range(r) => t.swap(r),
+                Output::Days(d) => t.place_days(d),
+            })
     }
 }
 impl Job {
@@ -313,18 +357,22 @@ impl Job {
         installed: u64,
         cancel: &AtomicBool,
     ) -> Result<Finished> {
+        let step = |_| {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::unavailable("time slice cancelled"));
+            }
+            Ok(())
+        };
         Ok(Finished {
             database: self.database.clone(),
             table: self.table.clone(),
             place: self.place.clone(),
             merge: self.merge,
             installed,
-            done: self.rewrite.run(dir, &|_| {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(Error::unavailable("time slice cancelled"));
-                }
-                Ok(())
-            })?,
+            done: match &self.work {
+                Work::Range(r) => Output::Range(r.run(dir, &step)?),
+                Work::Days(d) => Output::Days(d.run(dir, &step)?),
+            },
         })
     }
 }
@@ -352,13 +400,13 @@ async fn write(node: &Replica, job: Job) -> Result<Arc<Finished>> {
         if merge {
             crate::faults::crash(crate::faults::SLICE_MERGED);
         }
-        let rows = f.done.slice.meta.rows;
+        let rows = f.done.rows();
         store.slices.finished.lock().push(f.clone());
         tracing::debug!(
             target: "monsterdb::storage",
             table = job.table,
             rows,
-            files = f.done.slice.blocks.len(),
+            files = f.done.blocks().len(),
             merge,
             seconds = begun.elapsed().as_secs_f64(),
             "wrote a time slice"
@@ -471,8 +519,11 @@ pub async fn merge(node: Replica) -> std::io::Result<()> {
             let today = crate::value::now().div_euclid(DAY);
             let state = store.state.load_full();
             let manual = store.slices.manual.load(Ordering::Acquire);
-            let job = (!manual).then(|| state.plan_merge(SystemTime::now(), today, &busy));
-            let job = job.flatten();
+            let plan = || {
+                let job = state.plan_merge(SystemTime::now(), today, &busy);
+                job.or_else(|| state.plan_join(today, &busy))
+            };
+            let job = (!manual).then(plan).flatten();
             *store.slices.merging.lock() = job.as_ref().map(|j| j.place.clone());
             (job, state.pending_bytes)
         };

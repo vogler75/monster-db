@@ -117,6 +117,9 @@ pub struct Extras {
     pub checks: Vec<Check>,
     pub foreign: Vec<Foreign>,
     pub indexes: Vec<Index>,
+    /// Combine the finished days of a time series into files for a month.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monthly: bool,
 }
 impl Extras {
     /// Names of constraints and indexes share one name space here.
@@ -415,7 +418,16 @@ impl Schema {
     }
     fn validate_extras(&self) -> Result<()> {
         let e = &self.extras;
-        if self.series && !e.is_empty() {
+        if e.monthly && !self.series {
+            return Err(Error::unsupported(
+                "only a time series can merge its files by month",
+            ));
+        }
+        let other = Extras {
+            monthly: false,
+            ..e.clone()
+        };
+        if self.series && !other.is_empty() {
             return Err(Error::unsupported(
                 "time-series tables have no constraints or indexes",
             ));

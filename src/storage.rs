@@ -366,19 +366,23 @@ impl SegmentWriter {
     pub fn size(&self) -> usize {
         self.writer.bytes_written()
     }
-    /// Publish the segment, with an optional extra entry in its footer. Such a
-    /// segment belongs to a time slice.
+    /// Start a new row group with the next row.
+    pub fn flush(&mut self) -> Result<()> {
+        self.writer.flush().map_err(Error::internal)
+    }
+    /// Publish the segment, with extra entries in its footer. A segment with
+    /// any belongs to time slices.
     pub fn finish(
         mut self,
         dir: &Path,
         schema: &Schema,
-        extra: Option<KeyValue>,
+        extra: Vec<KeyValue>,
     ) -> Result<Arc<Block>> {
         if self.rows == 0 {
             return Err(Error::internal("attempted to write empty segment"));
         }
-        let cold = extra.is_some();
-        if let Some(entry) = extra {
+        let cold = !extra.is_empty();
+        for entry in extra {
             self.writer.append_key_value_metadata(entry);
         }
         #[cfg(feature = "test-controls")]
@@ -429,7 +433,7 @@ impl Block {
         if writer.rows != row_count {
             return Err(Error::internal("Parquet row count mismatch"));
         }
-        let block = writer.finish(dir, schema, None)?;
+        let block = writer.finish(dir, schema, vec![])?;
         block.reader(schema)?;
         Ok(block)
     }
@@ -547,7 +551,7 @@ impl Block {
         #[cfg(feature = "test-controls")]
         let file = crate::scan_stats::Source(file, schema.series);
         if self.cold {
-            let footer = crate::cold::footer(self, &file)?;
+            let footer = crate::cold::footer(self, &file, 0)?;
             return self.checked_reader(schema, file, footer.arrow.clone());
         }
         // A segment is immutable, including its footer. Cache validated Arrow

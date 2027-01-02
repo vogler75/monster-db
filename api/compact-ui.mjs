@@ -101,6 +101,23 @@ try {
         await button("Cancel", status).click()
         await status.getByText("Cancelled", { exact: true }).waitFor()
         await node.control("fast-compact")
+
+        // The setting changes only after a confirmation.
+        const merging = page.getByLabel("Merge finished days", { exact: true })
+        assert.equal(await merging.inputValue(), "DAY")
+        const dialog = page.getByRole("dialog")
+        await merging.selectOption("MONTH")
+        await dialog.getByText("SET (merge_period = 'month')").waitFor()
+        await snap("merge-period")
+        await button("Cancel", dialog).click()
+        assert.equal(await merging.inputValue(), "DAY")
+        await merging.selectOption("MONTH")
+        await button("Change setting", dialog).click()
+        await page
+          .locator('select[aria-label="Merge finished days"]:has(option[value="MONTH"]:checked)')
+          .waitFor()
+        await open()
+        assert.equal(await merging.inputValue(), "MONTH")
         assert.deepEqual(errors, [])
         console.info("PASS preview, progress, result and cancellation of combining files in the dashboard")
       } catch (e) {

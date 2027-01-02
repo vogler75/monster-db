@@ -778,14 +778,20 @@ impl Serialize for Image {
 impl Image {
     /// All files except retry records and the active-active delivery queue.
     pub(crate) fn table_files(&self) -> impl Iterator<Item = &Segment> {
+        // Several days can share one file.
+        let mut seen = std::collections::HashSet::new();
         self.databases
             .iter()
             .flat_map(|d| &d.tables)
             .flat_map(|t| {
                 let cold = t.cold.values().flat_map(|d| &d.slices);
-                let cold = cold.flat_map(|s| s.files.iter().map(|f| &f.segment));
-                t.parts.values().flatten().chain(cold)
+                let cold = cold.flat_map(|s| s.files.iter());
+                let cold = cold.map(|f| (f.joined(), &f.segment));
+                let parts = t.parts.values().flatten();
+                parts.map(|s| (false, s)).chain(cold)
             })
+            .filter(move |(joined, s)| !joined || seen.insert(s.hash.as_str()))
+            .map(|(_, s)| s)
             .chain(self.databases.iter().flat_map(|d| &d.tables).flat_map(|t| {
                 let merged = t.merged.iter().map(|r| &r.segment);
                 t.runs.iter().map(|r| &r.segment).chain(merged)
@@ -891,6 +897,10 @@ impl Image {
             }
         }
         days.sort_by_key(|d| std::cmp::Reverse(d.0));
+        let mut joined = std::collections::HashMap::new();
+        for t in self.databases.iter().flat_map(|d| &d.tables) {
+            joined.extend(t.joined(verify)?);
+        }
         let mut used = 0;
         for (day, db, image) in days {
             let table = state
@@ -898,7 +908,7 @@ impl Image {
                 .get_mut(db)
                 .and_then(|d| d.tables.get_mut(&image.schema.name))
                 .ok_or_else(|| Error::internal("missing table"))?;
-            let part = table.load_part(image, day, self.index, verify)?;
+            let part = table.load_part(image, day, self.index, &joined, verify)?;
             used += part.index_size();
             table.add_part(day, part);
             if used > limit.low() {

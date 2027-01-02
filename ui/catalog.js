@@ -45,6 +45,44 @@ const droppable = (external = false) => {
 const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
 
+/** Whether finished days keep their own files. */
+function mergePeriod(db, t, period, reload) {
+  const choices = { DAY: "one file per day", MONTH: "files per month" }
+  const choice = select(Object.entries(choices), period, {
+    "aria-label": "Merge finished days",
+    disabled: !editable(),
+    onchange: () => {
+      const next = choice.value
+      // The table keeps its setting until the dialog is confirmed.
+      choice.value = period
+      const statement =
+        'ALTER TABLE "' +
+        t.name.replaceAll('"', '""') +
+        "\" SET (merge_period = '" +
+        next.toLowerCase() +
+        "')"
+      const effect =
+        next === "MONTH"
+          ? "Finished days join ordinary Parquet files of up to 128 MiB for their month, including the days that already exist. Afterwards, versions before this setting cannot open the database."
+          : "New finished days get files of their own. Files for a month stay as they are."
+      dialog(
+        "Merge into " + choices[next] + "?",
+        [note(effect), el("pre", { class: "statement" }, statement)],
+        {
+          ok: "Change setting",
+          submit: async () => {
+            const body = { databaseId: db.id, statement, parameters: [], timeoutMs: 10000 }
+            await change("RunStatement", body, { reload: false })
+            toast("Setting changed")
+            await reload()
+          },
+        }
+      )
+    },
+  })
+  return div("merge-period", note("Merge finished days into"), choice)
+}
+
 function createDb(reload) {
   const name = identifier("production")
   dialog("Create database", [field("Database name", name)], {
@@ -592,7 +630,9 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
       button("Export", () => exportRange(t), "download"),
     droppable(external) && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
-  const files = external ? null : parquetFiles(t.id)
+  const files = external
+    ? null
+    : parquetFiles(t.id, summary.mergePeriod && mergePeriod(db, t, summary.mergePeriod, reload))
   if (!external && can("DATA_READ")) actions.append(graphLink(t.name))
   const sections = [
     div(

@@ -172,7 +172,8 @@ const clock = (time) => (time ? time.slice(0, 19).replace("T", " ").replace("Z",
 const until = ({ minTime, maxTime }) =>
   clock(maxTime).slice(minTime && minTime.slice(0, 10) === maxTime.slice(0, 10) ? 11 : 0)
 
-export function parquetFiles(id) {
+/** `setting` is an optional element with a choice for all files of the table. */
+export function parquetFiles(id, setting) {
   const body = div("", note("Loading files…"))
   // Also on the passive node of a pair, which has files of its own.
   const admin = state.status?.viewer?.permissions.includes("CONFIG_WRITE")
@@ -182,6 +183,7 @@ export function parquetFiles(id) {
     "details",
     { class: "card files", open: opened === id },
     el("summary", { class: "section-head" }, el("h2", null, "Parquet files"), summary),
+    setting,
     combine && combine.panel,
     body
   )

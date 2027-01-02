@@ -372,6 +372,7 @@ pub fn create_schema(
     }
     let mut schema = Schema::new(table, series.is_some(), cols, primary)?;
     schema.extras = extras;
+    schema.extras.monthly = series.is_some_and(|s| s.monthly);
     schema.validate()?;
     Ok(schema)
 }
@@ -621,9 +622,15 @@ fn alter(state: &State, db: &str, a: &ast::AlterTable) -> Result<Option<Command>
                     ));
                 }
             }
+            AlterTableOperation::SetOptionsParens { options } => {
+                schema.extras.monthly = syntax::monthly(options)?;
+                if !old.series {
+                    return Err(Error::unsupported("merge_period needs a time series"));
+                }
+            }
             _ => {
                 return Err(Error::unsupported(
-                    "ALTER TABLE supports ADD COLUMN, ADD CONSTRAINT and DROP CONSTRAINT",
+                    "ALTER TABLE supports ADD COLUMN, ADD CONSTRAINT, DROP CONSTRAINT and SET (merge_period)",
                 ));
             }
         }

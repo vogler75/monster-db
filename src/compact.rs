@@ -76,7 +76,7 @@ impl Period {
         }
     }
     /// The same number for all times of one period.
-    fn of(self, time: i64) -> i64 {
+    pub fn of(self, time: i64) -> i64 {
         let date = chrono::DateTime::from_timestamp_nanos(time);
         match self {
             Self::Day => time.div_euclid(DAY),

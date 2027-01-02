@@ -57,6 +57,30 @@ pub struct File {
     pub segment: Segment,
     /// The first key, so that a lookup opens only the file it needs.
     first: Vec<u8>,
+    /// Set if the file also has other days. An older version rejects a manifest
+    /// with this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    section: Option<Section>,
+}
+/// One of several slices in the same file, in whole row groups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Section {
+    index: u32,
+    rows: u64,
+    bytes: u64,
+}
+impl File {
+    pub fn joined(&self) -> bool {
+        self.section.is_some()
+    }
+    /// Rows and bytes of this slice, without other days in the file.
+    pub fn rows(&self) -> u64 {
+        let all = self.segment.rows as u64;
+        self.section.as_ref().map_or(all, |s| s.rows)
+    }
+    pub fn bytes(&self) -> u64 {
+        self.section.as_ref().map_or(self.segment.size, |s| s.bytes)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
@@ -139,7 +163,8 @@ impl Footer {
     }
 }
 struct Cached {
-    footer: Arc<Footer>,
+    /// One for each slice in the file.
+    footers: Vec<Arc<Footer>>,
     bytes: usize,
     used: u64,
 }
@@ -167,14 +192,19 @@ pub(crate) fn clear_cache() {
     c.files.clear();
     c.bytes = 0;
 }
-pub(crate) fn footer(block: &Block, file: &ParquetSource) -> Result<Arc<Footer>> {
+/// The footer for one of the slices in a file.
+pub(crate) fn footer(block: &Block, file: &ParquetSource, section: usize) -> Result<Arc<Footer>> {
+    let pick = |footers: &[Arc<Footer>]| {
+        let found = footers.get(section).cloned();
+        found.ok_or_else(|| Error::internal("missing time slice in its file"))
+    };
     {
         let mut c = CACHE.lock();
         c.clock += 1;
         let now = c.clock;
         if let Some(hit) = c.files.get_mut(&block.meta.hash) {
             hit.used = now;
-            return Ok(hit.footer.clone());
+            return pick(&hit.footers);
         }
     }
     let options = || ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
@@ -185,28 +215,46 @@ pub(crate) fn footer(block: &Block, file: &ParquetSource) -> Result<Arc<Footer>>
         .key_value_metadata()
         .cloned()
         .unwrap_or_default();
-    let at = entries
-        .iter()
-        .position(|e| e.key == SUMMARY)
-        .ok_or_else(|| Error::internal("time slice without a summary"))?;
-    let text = entries.swap_remove(at).value.unwrap_or_default();
-    let data = BASE.decode(&text).map_err(Error::internal)?;
-    let summary: Summary = rmp_serde::from_slice(&data).map_err(Error::internal)?;
-    let mut offsets = Vec::with_capacity(summary.series.len());
+    let mut texts = BTreeMap::new();
+    entries.retain_mut(|e| {
+        let index = match e.key.strip_prefix(SUMMARY) {
+            Some("") => Some(0),
+            Some(rest) => rest.strip_prefix('.').and_then(|n| n.parse::<usize>().ok()),
+            None => None,
+        };
+        if let Some(i) = index {
+            texts.insert(i, e.value.take().unwrap_or_default());
+        }
+        index.is_none()
+    });
+    if texts.is_empty() || texts.keys().ne(&(0..texts.len()).collect::<Vec<_>>()) {
+        return Err(Error::internal("time slice without a summary"));
+    }
     let mut rows = 0;
     let mut bytes = 0;
-    for s in &summary.series {
-        if s.times.len() != (s.rows as usize).div_ceil(STEP) + 1
-            || !s.times.is_sorted()
-            || s.deleted > s.rows
-        {
+    let mut sections = Vec::with_capacity(texts.len());
+    for text in texts.into_values() {
+        let data = BASE.decode(&text).map_err(Error::internal)?;
+        let summary: Summary = rmp_serde::from_slice(&data).map_err(Error::internal)?;
+        let mut offsets = Vec::with_capacity(summary.series.len());
+        for s in &summary.series {
+            if s.times.len() != (s.rows as usize).div_ceil(STEP) + 1
+                || !s.times.is_sorted()
+                || s.deleted > s.rows
+            {
+                return Err(Error::internal("invalid time slice summary"));
+            }
+            offsets.push(rows);
+            rows += s.rows as usize;
+            bytes += s.prefix.len() + s.times.len() * 8 + 80;
+        }
+        if !summary.series.is_sorted_by(|a, b| a.prefix < b.prefix) {
             return Err(Error::internal("invalid time slice summary"));
         }
-        offsets.push(rows);
-        rows += s.rows as usize;
-        bytes += s.prefix.len() + s.times.len() * 8 + 80;
+        bytes += summary.minutes.len() * 16;
+        sections.push((summary, offsets));
     }
-    if rows != block.meta.rows || !summary.series.is_sorted_by(|a, b| a.prefix < b.prefix) {
+    if rows != block.meta.rows {
         return Err(Error::internal("time slice summary does not match"));
     }
     // Keep the decoded form only. The text can be as large as everything else.
@@ -214,13 +262,19 @@ pub(crate) fn footer(block: &Block, file: &ParquetSource) -> Result<Arc<Footer>>
         .into_builder()
         .set_key_value_metadata(Some(entries))
         .build();
-    bytes += slim.memory_size() + summary.minutes.len() * 16;
+    bytes += slim.memory_size();
     let arrow = ArrowReaderMetadata::try_new(Arc::new(slim), options()).map_err(Error::internal)?;
-    let footer = Arc::new(Footer {
-        arrow,
-        summary,
-        offsets,
-    });
+    let footers = sections
+        .into_iter()
+        .map(|(summary, offsets)| {
+            Arc::new(Footer {
+                arrow: arrow.clone(),
+                summary,
+                offsets,
+            })
+        })
+        .collect::<Vec<_>>();
+    let footer = pick(&footers)?;
     let mut c = CACHE.lock();
     if bytes <= c.capacity && !c.files.contains_key(&block.meta.hash) {
         while c.bytes + bytes > c.capacity {
@@ -235,7 +289,7 @@ pub(crate) fn footer(block: &Block, file: &ParquetSource) -> Result<Arc<Footer>>
         c.files.insert(
             block.meta.hash.clone(),
             Cached {
-                footer: footer.clone(),
+                footers,
                 bytes,
                 used,
             },
@@ -493,14 +547,15 @@ impl Slice {
         meta: &Meta,
         day: i64,
         height: u64,
+        joined: &HashMap<String, Arc<Block>>,
         verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
     ) -> Result<Self> {
-        let rows: usize = meta.files.iter().map(|f| f.segment.rows).sum();
+        let rows: u64 = meta.files.iter().map(File::rows).sum();
         if meta.start > meta.end
             || meta.start.div_euclid(DAY) != day
             || meta.end.div_euclid(DAY) != day
             || meta.height > height
-            || meta.rows != rows as u64
+            || meta.rows != rows
             || meta.live > meta.rows
             || meta.files.is_empty()
             || !meta.files.is_sorted_by(|a, b| a.first < b.first)
@@ -510,7 +565,10 @@ impl Slice {
         let blocks = meta
             .files
             .iter()
-            .map(|f| Block::cold_block(verify(&f.segment)?, f.segment.clone()))
+            .map(|f| match joined.get(&f.segment.hash) {
+                Some(block) if f.joined() && block.meta == f.segment => Ok(block.clone()),
+                _ => Block::cold_block(verify(&f.segment)?, f.segment.clone()),
+            })
             .collect::<Result<_>>()?;
         Ok(Self {
             meta: meta.clone(),
@@ -525,13 +583,15 @@ impl Slice {
         (self.meta.start..=self.meta.end).contains(&ts)
     }
     fn footer(&self, block: usize, schema: &Schema) -> Result<Arc<Footer>> {
+        let section = self.meta.files[block].section.as_ref();
+        let section = section.map_or(0, |s| s.index as usize);
         let block = &self.blocks[block];
         let file = block.checked_file(false)?;
         #[cfg(feature = "test-controls")]
         let file = crate::scan_stats::Source(file, schema.series);
         #[cfg(not(feature = "test-controls"))]
         let _ = schema;
-        footer(block, &file)
+        footer(block, &file, section)
     }
     /// Files that can contain keys within the inclusive bounds.
     fn files(&self, low: &[u8], high: &[u8]) -> Range<usize> {
@@ -865,6 +925,8 @@ pub(crate) struct Builder<'a> {
     meta: Meta,
     blocks: Vec<Arc<Block>>,
     writer: Option<SegmentWriter>,
+    /// The file continues with another slice, whatever its size.
+    joined: bool,
     first: Vec<u8>,
     summary: Summary,
     minutes: BTreeMap<i64, (u32, u32)>,
@@ -888,6 +950,7 @@ impl<'a> Builder<'a> {
             },
             blocks: vec![],
             writer: None,
+            joined: false,
             first: vec![],
             summary: Summary::default(),
             minutes: BTreeMap::new(),
@@ -899,10 +962,13 @@ impl<'a> Builder<'a> {
         let limit = FILE_ROWS;
         #[cfg(feature = "test-controls")]
         let limit = if self.crash_file > 0 { 1000 } else { limit };
+        let limit = if self.joined { usize::MAX } else { limit };
         while !items.is_empty() {
             // Only close a full file once more rows follow. The last file has
             // to describe the whole slice.
-            let full = |w: &SegmentWriter| w.rows >= limit || w.size() >= FILE_BYTES;
+            let full = |w: &SegmentWriter| {
+                w.rows >= limit || (w.size() >= FILE_BYTES && limit < usize::MAX)
+            };
             if self.writer.as_ref().is_some_and(full) {
                 self.close(vec![])?;
             }
@@ -911,8 +977,10 @@ impl<'a> Builder<'a> {
             for item in now {
                 self.describe(item)?;
             }
-            if self.writer.is_none() {
+            if self.first.is_empty() {
                 self.first = now[0].key.to_vec();
+            }
+            if self.writer.is_none() {
                 self.writer = Some(SegmentWriter::new(
                     self.dir,
                     self.schema,
@@ -973,21 +1041,24 @@ impl<'a> Builder<'a> {
             s.times.push(ts);
         }
     }
-    fn close(&mut self, minutes: Vec<(i64, u32, u32)>) -> Result<()> {
-        let Some(writer) = self.writer.take() else {
-            return Ok(());
-        };
+    fn describes(&mut self, minutes: Vec<(i64, u32, u32)>) -> Result<String> {
         self.end_series();
         let mut summary = std::mem::take(&mut self.summary);
         summary.minutes = minutes;
         summary.height = self.meta.height;
         let data = rmp_serde::to_vec(&summary).map_err(Error::internal)?;
-        let entry = KeyValue::new(SUMMARY.into(), BASE.encode(data));
+        Ok(BASE.encode(data))
+    }
+    fn close(&mut self, minutes: Vec<(i64, u32, u32)>) -> Result<()> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(());
+        };
+        let entry = KeyValue::new(SUMMARY.into(), self.describes(minutes)?);
         #[cfg(feature = "test-controls")]
         if crate::faults::take(crate::faults::SLICE_FULL) {
             return Err(Error::internal(std::io::ErrorKind::StorageFull));
         }
-        let block = writer.finish(self.dir, self.schema, Some(entry))?;
+        let block = writer.finish(self.dir, self.schema, vec![entry])?;
         #[cfg(feature = "test-controls")]
         if self.blocks.len() + 1 == usize::from(self.crash_file) {
             std::process::exit(86);
@@ -995,6 +1066,7 @@ impl<'a> Builder<'a> {
         self.meta.files.push(File {
             segment: block.meta.clone(),
             first: std::mem::take(&mut self.first),
+            section: None,
         });
         self.blocks.push(block);
         Ok(())
@@ -1010,4 +1082,94 @@ impl<'a> Builder<'a> {
             blocks: self.blocks,
         }))
     }
+}
+
+/// Copy slices into one file, each with row groups of its own. Everything else
+/// about them stays the same. A slice whose rows have all been deleted by time
+/// has no copy.
+pub(crate) fn join(
+    dir: &Path,
+    schema: &Schema,
+    slices: &[Arc<Slice>],
+    batch: usize,
+    step: &dyn Fn(u64) -> Result<()>,
+) -> Result<Vec<Option<Arc<Slice>>>> {
+    let cols = (0..schema.columns.len()).collect::<Vec<_>>();
+    let mut writer = None;
+    let mut entries = vec![];
+    let mut copies = vec![];
+    let mut done = 0;
+    for s in slices {
+        for block in &s.blocks {
+            block.confirm()?;
+        }
+        let mut b = Builder::new(dir, schema, (s.meta.start, s.meta.end), s.meta.height);
+        b.joined = true;
+        b.writer = writer.take();
+        let before = b.writer.as_ref().map_or(0, SegmentWriter::size);
+        let mut cursor = Cursor::new(s, schema, &cols, batch, (s.meta.start, s.meta.end))?;
+        loop {
+            let mut rows = Vec::with_capacity(batch);
+            while rows.len() < batch
+                && let Some(row) = cursor.pop()?
+            {
+                rows.push(row);
+            }
+            if rows.is_empty() {
+                break;
+            }
+            done += rows.len() as u64;
+            step(done)?;
+            let items = rows.iter().map(|r| DiskRow {
+                key: &r.key,
+                version: r.version,
+                row: (!r.deleted).then_some(r.row.as_slice()),
+            });
+            b.append(&items.collect::<Vec<_>>())?;
+        }
+        if b.meta.rows == 0 {
+            writer = b.writer.take();
+            copies.push(None);
+            continue;
+        }
+        let index = entries.len();
+        let minutes = std::mem::take(&mut b.minutes);
+        let text = b.describes(minutes.into_iter().map(|(m, n)| (m, n.0, n.1)).collect())?;
+        let key = match index {
+            0 => SUMMARY.into(),
+            n => format!("{SUMMARY}.{n}"),
+        };
+        entries.push(KeyValue::new(key, text));
+        let mut w = b.writer.take().expect("open slice file");
+        w.flush()?;
+        let section = Section {
+            index: index as u32,
+            rows: b.meta.rows,
+            bytes: (w.size() - before) as u64,
+        };
+        writer = Some(w);
+        copies.push(Some((b.meta, b.first, b.latest, s.from, section)));
+    }
+    let Some(writer) = writer else {
+        return Ok(slices.iter().map(|_| None).collect());
+    };
+    #[cfg(feature = "test-controls")]
+    if crate::faults::take(crate::faults::SLICE_FULL) {
+        return Err(Error::internal(std::io::ErrorKind::StorageFull));
+    }
+    let block = writer.finish(dir, schema, entries)?;
+    let place = |(mut meta, first, latest, from, section): (Meta, _, _, _, _)| {
+        meta.files = vec![File {
+            segment: block.meta.clone(),
+            first,
+            section: Some(section),
+        }];
+        Arc::new(Slice {
+            meta,
+            blocks: vec![block.clone()],
+            latest,
+            from,
+        })
+    };
+    Ok(copies.into_iter().map(|c| c.map(place)).collect())
 }

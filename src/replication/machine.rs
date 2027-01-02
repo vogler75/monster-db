@@ -376,7 +376,7 @@ impl Store {
         let live = states
             .iter()
             .flat_map(|s| s.files())
-            .chain(waiting.iter().flat_map(|f| &f.done.slice.blocks))
+            .chain(waiting.iter().flat_map(|f| f.done.blocks()))
             .map(|b| b.path.as_path())
             .chain(compacted.iter().flat_map(|d| d.paths()))
             .collect::<HashSet<_>>();
@@ -452,7 +452,7 @@ impl Store {
                 if !f.valid(&store) || !state.swap(f) {
                     // Remove its files with the next checkpoint.
                     store.slices.finished.lock().retain(|o| !Arc::ptr_eq(o, f));
-                    for block in &f.done.slice.blocks {
+                    for block in f.done.blocks() {
                         store.discard(&block.path);
                     }
                 }

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, utimes, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { parse, print, separateOperations } from "graphql"
@@ -430,10 +430,185 @@ async function slices(lab, n) {
   console.info("PASS slices and checkpoint files of a day become one slice, with later points and a crash")
 }
 
+// Finished days of a table with merge_period = 'month', on three nodes.
+async function months(lab, leader) {
+  const create = (name, options) =>
+    query(
+      leader,
+      `CREATE TIMESERIES TABLE ${name} (time TIMESTAMPTZ NOT NULL, k TEXT NOT NULL, v FLOAT8) TIME time TAGS (k) ${options}`
+    )
+  await create("live", "WITH (merge_period = 'month')")
+  await assert.rejects(create("wrong", "WITH (merge_period = 'week')"), /merge_period/)
+  const live = await tableId(leader, "live")
+  const point = (d, i, v) => `live,k=t${i % 5} v=${v} ${epoch + d * DAY + i * 60}`
+  // 20 days of January and 5 of February, in two files each.
+  const days = [...Array(20).keys(), ...Array.from({ length: 5 }, (_, i) => 31 + i)]
+  for (const part of [0, 1]) {
+    await leader.lp(
+      days.flatMap((d) => Array.from({ length: 40 }, (_, i) => point(d, 2 * i + part, i))).join("\n")
+    )
+    await settled()
+    await Promise.all(lab.nodes.map((n) => n.persist()))
+  }
+  async function settled() {
+    const states = await Promise.all(lab.live().map((n) => n.status()))
+    const index = Math.max(...states.map((s) => s.applied_index))
+    for (const n of lab.live())
+      await until(async () => (await n.status()).applied_index >= index, 20000, "replication")
+  }
+  const all = async (n) => [
+    await query(n, "SELECT k,count(*)::int AS n,sum(v) AS s FROM live GROUP BY k ORDER BY k"),
+    await query(n, "SELECT count(*)::int AS n FROM live WHERE time >= '2025-01-05' AND time < '2025-01-06'"),
+    await query(n, "SELECT time,v FROM live WHERE k='t2' ORDER BY time DESC LIMIT 5"),
+  ]
+  // Files of a past day count as finished after an hour. Make them older.
+  const age = async (hours) => {
+    await Promise.all(lab.nodes.map((n) => n.kill()))
+    const then = new Date(Date.now() - hours * 3600000)
+    for (const n of lab.nodes) {
+      const dir = join(n.dir, "data", "tables")
+      for (const f of await readdir(dir)) await utimes(join(dir, f), then, then)
+    }
+    await Promise.all(lab.nodes.map((n) => n.start()))
+    await lab.ready()
+  }
+  const merged = (n) =>
+    until(
+      async () => {
+        const { items } = await listed(n, live)
+        return items.length === 2 && items.every((f) => f.source === "slice") && items
+      },
+      60000,
+      "files for two months"
+    )
+  let before = await all(leader)
+  const crashed = lab.nodes.find((n) => n !== leader)
+  assert.equal(Number((await listed(crashed, live)).totalCount), 50)
+  await age(2)
+  for (const n of lab.nodes) {
+    const items = await merged(n)
+    assert.deepEqual(items.map((f) => Number(f.rowCount)).sort(), [1600, 400])
+    assert.deepEqual(await all(n), before)
+  }
+  const hashes = async () => {
+    await settled()
+    const prints = await Promise.all(lab.nodes.map((n) => n.control("fingerprint")))
+    if (prints.every((p) => p.index === prints[0].index))
+      assert.equal(new Set(prints.map((p) => p.hash)).size, 1)
+  }
+  await hashes()
+  console.info("PASS 25 finished days become one file for each of two months on every node")
+
+  // A late value has a file of its own until its day has been quiet. One node
+  // stops when it has written the day again.
+  await leader.lp(point(4, 1, 1000) + "\n" + point(4, 1001, 7))
+  await settled()
+  await Promise.all(lab.nodes.map((n) => n.persist()))
+  before = await all(crashed)
+  assert.equal(Number((await listed(crashed, live)).totalCount), 3)
+  await Promise.all(lab.nodes.map((n) => n.kill()))
+  const then = new Date(Date.now() - 30 * 3600000)
+  for (const n of lab.nodes) {
+    const dir = join(n.dir, "data", "tables")
+    for (const f of await readdir(dir)) await utimes(join(dir, f), then, then)
+  }
+  await Promise.all(lab.nodes.map((n) => n.start()))
+  // The merge starts up to a second after the node is ready.
+  await until(
+    () =>
+      crashed.control("crash-slice-merge").then(
+        () => true,
+        () => false
+      ),
+    20000,
+    "crash point"
+  )
+  await until(() => crashed.child.exitCode != null, 20000, "crash while merging")
+  await restarted(crashed)
+  await lab.ready()
+  for (const n of lab.nodes) {
+    const items = await merged(n)
+    assert.equal(
+      items.map((f) => Number(f.rowCount)).reduce((a, b) => a + b),
+      2001
+    )
+    assert.deepEqual(await all(n), before)
+  }
+  await hashes()
+  const files = await names(crashed)
+  await until(async () => (await names(crashed)).length <= files.length, 5000, "cleanup")
+  console.info("PASS a late value joins the file of its month, also after a crash")
+
+  // A node that was away for too long gets the files of the leader.
+  const source = await until(
+    async () => {
+      const id = (await lab.nodes[0].status()).leader_id
+      return lab.nodes.find((n) => n.id === id)
+    },
+    20000,
+    "leader"
+  )
+  const lagging = lab.nodes.find((n) => n !== source)
+  await lagging.kill()
+  for (let i = 0; i < 60; i++) await source.lp(`other,k=x v=${i} ${epoch + i}`)
+  await source.persist()
+  await lagging.start()
+  await lab.ready()
+  await settled()
+  assert.deepEqual(await all(lagging), before)
+  const fileNames = async (n) => (await listed(n, live)).items.map((f) => f.fileName).sort()
+  assert.deepEqual(await fileNames(lagging), await fileNames(source))
+  await hashes()
+  console.info("PASS a node that catches up gets the files for a month")
+
+  // Another reader sees ordinary Parquet files.
+  const [file] = (await merged(leader)).filter((f) => Number(f.rowCount) > 400)
+  const script =
+    "import sys,pyarrow.parquet as p; t=p.read_table(sys.argv[1]); print(t.num_rows, len(set(zip(t['k'].to_pylist(), t['time'].cast('int64').to_pylist()))), sum(t['v'].to_pylist()))"
+  const found = await promisify(execFile)(
+    process.env.MDB_PYTHON || "python",
+    ["-c", script, join(leader.dir, "data", "tables", file.fileName)],
+    { windowsHide: true }
+  ).catch((e) => ({ problem: String(e.stderr || e) }))
+  if (/No module named|ENOENT/.test(found.problem)) console.info("SKIP PyArrow is not installed")
+  else {
+    const [january] = await query(
+      leader,
+      "SELECT count(*)::int AS n, sum(v) AS s FROM live WHERE time < '2025-02-01'"
+    )
+    const [rows, keys, sum] = (found.stdout || "").trim().split(" ").map(Number)
+    assert.deepEqual([rows, keys, sum], [january.n, january.n, january.s], found.problem)
+    console.info("PASS PyArrow reads the same rows from a file for a month")
+  }
+
+  const answer = await fetch(leader.admin + "/cluster/backup", { method: "POST" })
+  assert.equal(answer.status, 200)
+  const backup = join(lab.dir, "months.mdbpack")
+  await writeFile(backup, Buffer.from(await answer.arrayBuffer()))
+  const cli = (...args) => promisify(execFile)(binary, args, { windowsHide: true, timeout: 60000 })
+  assert(JSON.parse((await cli("verify", "--backup", backup)).stdout).verified)
+  const target = await Lab.create({ size: 1 })
+  try {
+    const [copy] = target.nodes
+    await mkdir(copy.dir, { recursive: true })
+    const config = join(copy.dir, "node.yaml")
+    await writeFile(config, nodeYaml(copy.config))
+    await cli("restore", "--config", config, "--backup", backup)
+    await copy.start()
+    await target.ready()
+    assert.deepEqual(await all(copy), before)
+    assert.equal(Number((await listed(copy, live)).totalCount), 2)
+  } finally {
+    await target.close()
+  }
+  console.info("PASS backup and restore of files for a month")
+}
+
 const parts = {
   node: () => testLab(single, { size: 1 }),
   cluster: () => testLab(cluster, { settings: { checkpoint_interval: 8, retained_logs: 1 } }),
   pair,
+  months: () => testLab(months, { settings: { checkpoint_interval: 8, retained_logs: 1 } }),
   slices: () => testLab(slices, { size: 1, settings: { index_memory_bytes: 1 << 20 } }),
 }
 assert(!part || Object.hasOwn(parts, part), "Choose " + Object.keys(parts).join(", "))

@@ -46,7 +46,7 @@ query DatabaseList($after: String) {
 
 query ExploreDatabase($db: ID!, $tablesAfter: String, $viewsAfter: String, $influxAfter: String) {
   tables(databaseId: $db, after: $tablesAfter) {
-    items { id name kind revision estimatedRows parquetBytes sharedWrites mergePolicy }
+    items { id name kind revision estimatedRows parquetBytes sharedWrites mergePolicy mergePeriod }
     pageInfo { endCursor hasNextPage }
   }
   measurements(databaseId: $db, after: $viewsAfter) {

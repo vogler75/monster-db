@@ -343,10 +343,12 @@ The dashboard at `/ui/` is available as soon as the server process runs. While t
 
 ### Checkpoints and small files
 
+[Parquet files and merging](parquet-files.md) gives an overview of all kinds of files with an example.
+
 A checkpoint writes at least one Parquet file for every changed table and UTC day. A file ends at 1,048,576 rows or about 64 MiB. Frequent checkpoints with slow sensors therefore create files with only a few rows. MonsterDB merges them in two steps.
 
 - **Current data:** a checkpoint that adds data to a day can rewrite its files into as few as possible. It does so when there are too many files for the amount of data, but at least six, or when more than a third of the rows are old versions. Small tables keep up to six files with old versions.
-- **Finished days:** a checkpoint merges a past UTC day of a time series when its files have not changed for an hour. Each checkpoint limits this work to about one million rows or 256 days across all tables, so a backlog takes several checkpoints. The result is one file, or several full ones for a day above 1,048,576 rows or 64 MiB. A large day keeps up to four small files with late points, because a complete rewrite costs more than these files. Days that were [moved out of the key index](#memory-for-time-series) become one slice instead.
+- **Finished days:** a checkpoint merges a past UTC day of a time series when its files have not changed for an hour. Each checkpoint limits this work to about one million rows or 256 days across all tables, so a backlog takes several checkpoints. The result is one file, or several full ones for a day above 1,048,576 rows or 64 MiB. A large day keeps up to four small files with late points, because a complete rewrite costs more than these files. Days that were [moved out of the key index](#memory-for-time-series) become one slice instead. A table can also [share files between the days of a month](parquet-files.md#daily-or-monthly-files).
 
 **Many tables** share each checkpoint, so every table gets only its part of the rows. A checkpoint starts after `FLUSH_BATCH_BYTES` of new data, `checkpoint_seconds` or `checkpoint_interval` log entries, whichever comes first. Moving rows [out of the key index](#memory-for-time-series) also starts one. A low `index_memory_bytes` therefore creates smaller files.
 

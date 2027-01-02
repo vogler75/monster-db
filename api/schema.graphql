@@ -659,6 +659,11 @@ type Table {
   sharedWrites: Boolean
   "LAST_WRITE_WINS by primary key or NEWEST_FIELD_WINS for measurements. Null outside active-active mode."
   mergePolicy: String
+  """
+  Whether finished UTC days keep files of their own (DAY) or share files with the other days of their
+  month (MONTH). Change it with ALTER TABLE name SET (merge_period = 'month'). Null for other tables.
+  """
+  mergePeriod: MergePeriod
   revision: UInt64!
   columns: [Column!]!
   primaryKey: [ID!]!
@@ -666,6 +671,11 @@ type Table {
   estimatedRows: UInt64
   parquetBytes: UInt64
   partitionCount: UInt64
+}
+
+enum MergePeriod {
+  DAY
+  MONTH
 }
 
 type TableIndex {

@@ -59,6 +59,10 @@ const LATE_FILES: usize = 4;
 const LEFTOVER: Duration = Duration::from_secs(86400);
 /// Larger days keep them. A few late points are not worth that much work.
 const LEFTOVER_ROWS: u64 = 1 << 22;
+/// Size of a file with the days of one month.
+const MONTH_BYTES: u64 = if cfg!(test) { 48 << 10 } else { 128 << 20 };
+/// More rows would cost too much memory for the footer.
+const MONTH_ROWS: u64 = 1 << 25;
 
 /// Row allowance for merging finished days in one checkpoint. A backlog is
 /// spread over several checkpoints instead of delaying pending writes.
@@ -458,6 +462,21 @@ impl Partition {
     fn cold_files(&self) -> impl Iterator<Item = &Arc<Block>> {
         self.cold.values().flat_map(|s| &s.blocks)
     }
+    /// Files that belong to this day alone.
+    fn own_files(&self) -> impl Iterator<Item = &Arc<Block>> {
+        let cold = self
+            .cold
+            .values()
+            .flat_map(|s| s.blocks.iter().zip(&s.meta.files));
+        let cold = cold.filter(|(_, f)| !f.joined()).map(|(b, _)| b);
+        self.blocks.iter().chain(cold)
+    }
+    /// Time since the last of these files was written.
+    fn quiet(&self, now: SystemTime) -> Duration {
+        let age = |b: &Arc<Block>| b.modified().and_then(|t| now.duration_since(t).ok());
+        let ages = self.own_files().map(|b| age(b).unwrap_or_default());
+        ages.min().unwrap_or(Duration::MAX)
+    }
     /// Whole minutes around all rows.
     fn range(&self) -> Option<(i64, i64)> {
         let hot = |m: Option<(&i64, _)>| m.map(|(m, _)| m.saturating_mul(MINUTE));
@@ -594,6 +613,24 @@ pub struct TableImage {
     /// Files with several uploads each.
     #[serde(default)]
     pub merged: Vec<crate::bulk::Merged>,
+}
+impl TableImage {
+    /// Files that several days share, each opened once.
+    pub(crate) fn joined(
+        &self,
+        verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
+    ) -> Result<HashMap<String, Arc<Block>>> {
+        use rayon::prelude::*;
+        let files = self.cold.values().flat_map(|d| &d.slices);
+        let files = files.flat_map(|s| &s.files).filter(|f| f.joined());
+        let files = files.map(|f| (&f.segment.hash, &f.segment));
+        let files = files.collect::<BTreeMap<_, _>>();
+        let open = |s: &Segment| Block::cold_block(verify(s)?, s.clone());
+        files
+            .into_par_iter()
+            .map(|(hash, s)| Ok((hash.clone(), open(s)?)))
+            .collect()
+    }
 }
 // Fields are stored by position, so one that is used needs all before it.
 impl Serialize for TableImage {
@@ -1042,31 +1079,52 @@ impl Table {
         self.parts.len() + self.runs.len()
     }
     pub fn files(&self) -> impl Iterator<Item = &Arc<Block>> {
+        // Several days can share one file.
+        let mut seen = std::collections::HashSet::new();
+        let joined = self.parts.values().flat_map(|p| p.cold.values());
+        let joined = joined
+            .filter(|s| s.meta.files.iter().any(cold::File::joined))
+            .flat_map(|s| &s.blocks)
+            .filter(move |b| seen.insert(Arc::as_ptr(b)));
         self.parts
             .values()
-            .flat_map(|p| {
-                let cold = p.cold.values().flat_map(|s| &s.blocks);
-                p.blocks.iter().chain(cold).chain(&p.superseded)
-            })
+            .flat_map(|p| p.own_files().chain(&p.superseded))
+            .chain(joined)
             .chain(self.runs.values().map(|r| &r.block))
     }
     pub(crate) fn segments(&self) -> impl Iterator<Item = SegmentInfo> {
         let blocks = self.parts.values().flat_map(|p| &p.blocks).map(|block| {
             SegmentInfo::native(&block.meta, "checkpoint", block.time_bounds(&self.schema))
         });
-        let cold = self.parts.values().flat_map(|p| p.cold.values());
-        let cold = cold.flat_map(|s| {
+        let slices = || self.parts.values().flat_map(|p| p.cold.values());
+        let mut joined = BTreeMap::<&str, (&Segment, i64, i64)>::new();
+        for s in slices() {
+            for f in s.meta.files.iter().filter(|f| f.joined()) {
+                let all =
+                    joined
+                        .entry(&f.segment.hash)
+                        .or_insert((&f.segment, s.meta.start, s.meta.end));
+                (all.1, all.2) = (all.1.min(s.meta.start), all.2.max(s.meta.end));
+            }
+        }
+        let joined = joined
+            .into_values()
+            .map(|(f, start, end)| SegmentInfo::native(f, "slice", Some((start, end))));
+        let cold = slices().flat_map(|s| {
             let bounds = Some((s.meta.start, s.meta.end));
-            let files = s.meta.files.iter();
+            let files = s.meta.files.iter().filter(|f| !f.joined());
             files.map(move |f| SegmentInfo::native(&f.segment, "slice", bounds))
         });
-        blocks.chain(cold).chain(self.runs.values().map(|run| {
-            SegmentInfo::native(
-                &run.meta.segment,
-                "bulk",
-                Some((run.meta.start, run.meta.end)),
-            )
-        }))
+        blocks
+            .chain(cold)
+            .chain(joined)
+            .chain(self.runs.values().map(|run| {
+                SegmentInfo::native(
+                    &run.meta.segment,
+                    "bulk",
+                    Some((run.meta.start, run.meta.end)),
+                )
+            }))
     }
     pub(crate) fn part_days(&self) -> Option<(i64, i64)> {
         Some((self.parts.get_min()?.0, self.parts.get_max()?.0))
@@ -1876,12 +1934,13 @@ impl Table {
     ) -> Result<Self> {
         use rayon::prelude::*;
         let mut table = Self::shell(image)?;
+        let joined = image.joined(verify)?;
         let parts = image
             .parts
             .keys()
             .collect::<Vec<_>>()
             .into_par_iter()
-            .map(|&day| Ok((day, table.load_part(image, day, height, verify)?)))
+            .map(|&day| Ok((day, table.load_part(image, day, height, &joined, verify)?)))
             .collect::<Result<Vec<_>>>()?;
         for (day, part) in parts {
             table.add_part(day, part);
@@ -1940,6 +1999,7 @@ impl Table {
         image: &TableImage,
         day: i64,
         height: u64,
+        joined: &HashMap<String, Arc<Block>>,
         verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
     ) -> Result<LoadedPart> {
         let mut p = Partition::default();
@@ -1948,7 +2008,7 @@ impl Table {
             if p.cold.values().any(|s| s.meta.end >= meta.start) {
                 return Err(Error::internal("overlapping time slices"));
             }
-            let mut slice = Slice::load(meta, day, height, verify)?;
+            let mut slice = Slice::load(meta, day, height, joined, verify)?;
             if let Some(end) = self.purges.end(meta.height) {
                 slice = slice.cut(end);
             }
@@ -2196,10 +2256,27 @@ impl Table {
         }) {
             return Some(range(group));
         }
-        if day >= today || slices.is_empty() {
+        if day >= today {
             return None;
         }
         let part = &self.parts[&day];
+        if self.schema.extras.monthly {
+            // The file for the month takes days that are one slice. A few late
+            // points wait longer, because each time writes the day again.
+            let (largest, total) = size(&slices);
+            let rows = total + part.index.len() as u64;
+            let wait = if largest > rows / 10 * 9 {
+                LEFTOVER
+            } else {
+                SETTLE
+            };
+            let open = slices.len() > 1 || !part.index.is_empty();
+            return (open && part.dirty.is_empty() && part.quiet(now) >= wait)
+                .then(|| part.range())?;
+        }
+        if slices.is_empty() {
+            return None;
+        }
         let age = part
             .cold_files()
             .chain(&part.blocks)
@@ -2215,6 +2292,95 @@ impl Table {
         let rows = total + part.index.len() as u64;
         (left && rows <= LEFTOVER_ROWS && age >= LEFTOVER && part.dirty.is_empty())
             .then(|| part.range())?
+    }
+    /// Finished days of one month that should share a file. New ones join the
+    /// last file until it is full. Files that late points have left with many
+    /// unused rows are written again as well.
+    pub(crate) fn join_days(&self, today: i64) -> Option<Joining> {
+        #[derive(Default)]
+        struct Unit {
+            slices: Vec<(i64, Arc<Slice>)>,
+            rows: u64,
+            bytes: u64,
+            sparse: bool,
+        }
+        if !self.schema.extras.monthly {
+            return None;
+        }
+        let months = self.parts.range(..today).collect::<Vec<_>>();
+        let month = |day: i64| crate::compact::Period::Month.of(day.saturating_mul(DAY));
+        for days in months.chunk_by(|a, b| month(*a.0) == month(*b.0)) {
+            let mut units = BTreeMap::<(i64, &str), Unit>::new();
+            let mut names = HashMap::<&str, i64>::new();
+            for &(&day, part) in days {
+                let single = part.cold.len() == 1 && part.index.is_empty();
+                for s in part.cold.values() {
+                    let file = &s.meta.files[0];
+                    let name = file.segment.hash.as_str();
+                    if !file.joined() && !single {
+                        continue;
+                    }
+                    let first = *names.entry(name).or_insert(day);
+                    let unit = units.entry((first, name)).or_default();
+                    unit.slices.push((day, s.clone()));
+                    unit.rows += s.meta.rows;
+                    unit.bytes += s.meta.files.iter().map(cold::File::bytes).sum::<u64>();
+                    unit.sparse = file.joined() && unit.rows * 4 < file.segment.rows as u64 * 3;
+                }
+            }
+            let mut group = Unit::default();
+            let mut count = 0;
+            let open = |u: &Unit| u.sparse || u.bytes < MONTH_BYTES / 4 * 3;
+            for unit in units.into_values().filter(open) {
+                if count > 0
+                    && (group.bytes + unit.bytes > MONTH_BYTES
+                        || group.rows + unit.rows > MONTH_ROWS)
+                {
+                    if count > 1 || group.sparse {
+                        break;
+                    }
+                    (group, count) = (Unit::default(), 0);
+                }
+                group.slices.extend(unit.slices);
+                group.rows += unit.rows;
+                group.bytes += unit.bytes;
+                group.sparse |= unit.sparse;
+                count += 1;
+            }
+            if count > 1 || group.sparse {
+                group.slices.sort_by_key(|(day, s)| (*day, s.meta.start));
+                let mut table = Self::new((*self.schema).clone());
+                table.schema = self.schema.clone();
+                table.widths = self.widths.clone();
+                return Some(Joining {
+                    table,
+                    slices: group.slices,
+                });
+            }
+        }
+        None
+    }
+    /// Use the shared file for every day that still has the same slice. False
+    /// if none has.
+    pub(crate) fn place_days(&mut self, done: &Joined) -> bool {
+        if self.schema.id != done.id {
+            return false;
+        }
+        let mut placed = false;
+        for (day, old, new) in &done.slices {
+            let start = old.meta.start;
+            let same = self.parts.get(day).and_then(|p| p.cold.get(&start));
+            if !same.is_some_and(|s| Arc::ptr_eq(s, old)) {
+                continue;
+            }
+            let p = Arc::make_mut(self.parts.get_mut(day).expect("checked day"));
+            match new {
+                Some(new) => p.cold.insert(start, new.clone()),
+                None => p.cold.remove(&start),
+            };
+            placed = true;
+        }
+        placed
     }
     /// Pin everything needed to write a range as one slice at the log index of
     /// this table. A range has whole minutes and contains any slice it touches.
@@ -2460,7 +2626,12 @@ impl Table {
             bytes: p.blocks.iter().map(|b| b.meta.size).sum(),
             cold: p.cold_files().map(|b| b.meta.hash.clone()).collect(),
             slices: p.cold.len(),
-            cold_bytes: p.cold_files().map(|b| b.meta.size).sum(),
+            cold_bytes: p
+                .cold
+                .values()
+                .flat_map(|s| &s.meta.files)
+                .map(cold::File::bytes)
+                .sum(),
             rows: p.index.len() as u64 + p.cold.values().map(|s| s.meta.rows).sum::<u64>(),
             fits: p.fits(&LIMITS),
         })
@@ -2580,7 +2751,7 @@ impl Table {
             entries.extend(window);
             written(entries.len())?;
         }
-        let file = writer.finish(dir, &self.schema, None)?;
+        let file = writer.finish(dir, &self.schema, vec![])?;
         // Keep the footer, it has the time range of the file.
         file.reader(&self.schema)?;
         Ok((file, entries))
@@ -2666,8 +2837,7 @@ impl Rewrite {
     /// Files that are not needed once the new slice has taken a whole day.
     pub fn paths(&self) -> Vec<PathBuf> {
         let part = &self.table.parts[&self.day];
-        let files = part.cold_files().chain(&part.blocks);
-        files.map(|b| b.path.clone()).collect()
+        part.own_files().map(|b| b.path.clone()).collect()
     }
     /// Calls `step` with the number of rows so far. An error ends the work.
     pub fn run(&self, dir: &Path, step: &dyn Fn(u64) -> Result<()>) -> Result<Rewritten> {
@@ -2719,6 +2889,46 @@ impl Rewrite {
             inputs,
             slice: Arc::new(slice),
         })
+    }
+}
+
+/// Pinned days of a month that become one file.
+pub(crate) struct Joining {
+    /// Without any rows.
+    table: Table,
+    slices: Vec<(i64, Arc<Slice>)>,
+}
+/// Days with their new place, none for a day without any row left.
+pub(crate) struct Joined {
+    id: String,
+    slices: Vec<(i64, Arc<Slice>, Option<Arc<Slice>>)>,
+}
+impl Joining {
+    pub fn range(&self) -> (i64, i64) {
+        let all = || self.slices.iter().map(|(_, s)| &s.meta);
+        let start = all().map(|m| m.start).min().unwrap_or(0);
+        (start, all().map(|m| m.end).max().unwrap_or(0))
+    }
+    pub fn run(&self, dir: &Path, step: &dyn Fn(u64) -> Result<()>) -> Result<Joined> {
+        let t = &self.table;
+        let old = self.slices.iter().map(|(_, s)| s.clone());
+        let batch = t.batch_size(&t.columns());
+        let new = cold::join(dir, &t.schema, &old.collect::<Vec<_>>(), batch, step)?;
+        let slices = self.slices.iter().zip(new);
+        Ok(Joined {
+            id: t.schema.id.clone(),
+            slices: slices.map(|((d, s), n)| (*d, s.clone(), n)).collect(),
+        })
+    }
+}
+impl Joined {
+    pub fn blocks(&self) -> &[Arc<Block>] {
+        let first = self.slices.iter().find_map(|(_, _, new)| new.as_ref());
+        first.map_or(&[], |s| &s.blocks)
+    }
+    pub fn rows(&self) -> u64 {
+        let new = self.slices.iter().filter_map(|(_, _, new)| new.as_ref());
+        new.map(|s| s.meta.rows).sum()
     }
 }
 

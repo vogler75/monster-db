@@ -166,6 +166,7 @@ Guides are in [docs](docs/). Design goals and implementation plans are in [plans
 | Check SQL, driver, InfluxQL and PromQL support | [Compatibility](docs/compatibility.md) |
 | Group measurements, traverse networks and query past membership | [Property graphs](docs/graphs.md) · [Validation and benchmarks](docs/graph-validation.md) |
 | Work with JSON, JSONB and generated columns | [JSON and SQL](docs/json-sql.md) |
+| See which Parquet files a table has and how they are merged | [Parquet files and merging](docs/parquet-files.md) |
 | Query existing Parquet files in place | [Read-only external tables](docs/external-parquet.md) |
 | Copy tables to Parquet files and back | [Export and import](docs/export-import.md) |
 | Run the MQTT broker MonsterMQ on MonsterDB | [MonsterMQ](docs/monstermq.md) |

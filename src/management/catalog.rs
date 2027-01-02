@@ -81,6 +81,9 @@ pub(crate) fn table(db: &Database, t: &Table, dual: bool) -> J {
             "kind":if s.series{"SERIES_TIME"}else{"PRIMARY_KEY"},"columnIds":primary,"state":"READY"}],
         "estimatedRows":t.rows.to_string(),"parquetBytes":t.bytes().to_string(),"partitionCount":t.partitions().to_string(),
     });
+    if s.series {
+        result["mergePeriod"] = json!(if s.extras.monthly { "MONTH" } else { "DAY" });
+    }
     if dual {
         result["sharedWrites"] = json!(true);
         result["mergePolicy"] = json!(if s.series {

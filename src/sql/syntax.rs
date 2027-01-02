@@ -19,6 +19,8 @@ use std::ops::ControlFlow;
 pub struct Series {
     pub time: String,
     pub tags: Vec<String>,
+    /// Combine finished days by month.
+    pub monthly: bool,
 }
 /// A column with an optional table name.
 #[derive(Debug, Clone)]
@@ -399,12 +401,34 @@ fn parse_tokens(tokens: &[Token], spans: &[Span]) -> Result<Sql> {
             } else {
                 vec![]
             };
+            let monthly = t.accept("WITH") && {
+                let end = close(t.0, 0)?;
+                let options = t.0[..=end].to_vec();
+                t.0 = &t.0[end + 1..];
+                let words = ["ALTER", "TABLE", "t", "SET"].map(|w| Token::make_word(w, None));
+                let all = [&words[..], &options].concat();
+                let Statement::AlterTable(set) = standard(&all, &vec![Span::empty(); all.len()])?
+                else {
+                    return Err(Error::syntax("expected table options"));
+                };
+                match &set.operations[..] {
+                    [ast::AlterTableOperation::SetOptionsParens { options }] => monthly(options)?,
+                    _ => return Err(Error::syntax("expected table options")),
+                }
+            };
             t.end()?;
             let Statement::CreateTable(create) = standard(&def, &vec![Span::empty(); def.len()])?
             else {
                 return Err(Error::syntax("expected CREATE TABLE"));
             };
-            return Ok(Sql::Series(Box::new(create), Series { time, tags }));
+            return Ok(Sql::Series(
+                Box::new(create),
+                Series {
+                    time,
+                    tags,
+                    monthly,
+                },
+            ));
         }
     } else if t.tag_column() {
         t.0 = &t.0[2..];
@@ -663,6 +687,20 @@ pub fn value_kind(f: &str) -> Result<Kind> {
         Kind::from_name(&format!("DECIMAL({})", params.replace('_', ",")))
     } else {
         Kind::from_name(t)
+    }
+}
+/// The option merge_period of a time series, which is the only one.
+pub(super) fn monthly(options: &[ast::SqlOption]) -> Result<bool> {
+    let [ast::SqlOption::KeyValue { key, value }] = options else {
+        return Err(Error::unsupported("the only table option is merge_period"));
+    };
+    if ident(key) != "merge_period" {
+        return Err(Error::unsupported("the only table option is merge_period"));
+    }
+    match value.to_string().trim_matches('\'').to_lowercase().as_str() {
+        "day" => Ok(false),
+        "month" => Ok(true),
+        _ => Err(Error::invalid("merge_period is 'day' or 'month'")),
     }
 }
 struct Cursor<'a>(&'a [Token]);

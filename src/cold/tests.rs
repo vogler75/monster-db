@@ -222,16 +222,30 @@ fn purge(states: [&mut State; 2], r: &mut Random) {
 fn indexed_and_sliced_rows_are_equivalent() {
     std::thread::scope(|threads| {
         for seed in 1..=8 {
-            threads.spawn(move || history(seed));
+            threads.spawn(move || history(seed, false));
         }
     });
 }
-fn history(seed: u64) {
+#[test]
+fn indexed_rows_and_files_for_a_month_are_equivalent() {
+    let joins = std::thread::scope(|threads| {
+        let all = (1..=8).map(|seed| threads.spawn(move || history(seed, true)));
+        let all = all.collect::<Vec<_>>();
+        all.into_iter().map(|t| t.join().unwrap()).sum::<usize>()
+    });
+    assert!(joins >= 8, "{joins}");
+}
+/// The number of times that days of a month became one file.
+fn history(seed: u64, monthly: bool) -> usize {
     let mut r = Random(u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15));
     let dir = tempfile::tempdir().unwrap();
     let mut a = State::initial("lab");
     let mut b = State::initial("lab");
     write([&mut a, &mut b], "m,a=a0,b=b0 x=0,y=\"first\" 0");
+    if monthly {
+        merge_by_month([&mut a, &mut b], true);
+    }
+    let mut joins = 0;
     let mut image = None;
     let mut sliced = false;
     for step in 0..60 {
@@ -256,8 +270,23 @@ fn history(seed: u64) {
             0 => pinned.plan_moves(Limit(size * 4 / 3), &[]).0,
             1 => pinned.plan_moves(Limit(size / 2 + 8), &[]).0,
             2 => {
-                let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9999);
-                pinned.plan_merge(later, 5, &[]).into_iter().collect()
+                let seconds = if monthly { 99_999 } else { 9999 };
+                pinned
+                    .plan_merge(later(seconds), 5, &[])
+                    .into_iter()
+                    .collect()
+            }
+            3 if monthly => {
+                // First a quiet time, in which each day becomes one slice.
+                image = Some(save(&mut b, dir.path()));
+                while let Some(job) = b.plan_merge(later(99_999), 5, &[]) {
+                    let done = run(vec![job], dir.path());
+                    let height = b.clone();
+                    image = Some(publish(&mut b, dir.path(), &done, height));
+                }
+                let job = b.plan_join(5, &[]);
+                joins += usize::from(job.is_some());
+                job.into_iter().collect()
             }
             _ => vec![],
         };
@@ -308,6 +337,153 @@ fn history(seed: u64) {
     compare(&a, &b, &mut r);
     let whole = b.checkpoint(dir.path(), true).unwrap().0;
     compare(&a, &whole, &mut r);
+    joins
+}
+
+fn later(seconds: u64) -> std::time::SystemTime {
+    std::time::SystemTime::now() + std::time::Duration::from_secs(seconds)
+}
+fn merge_by_month<const N: usize>(states: [&mut State; N], monthly: bool) {
+    // One command for all, because its request ID is part of the state.
+    let mut schema = (*table(states[0]).schema).clone();
+    let expected = Some(schema.revision);
+    schema.revision += 1;
+    schema.extras.monthly = monthly;
+    let change = Change::Schema {
+        schema,
+        expected,
+        guard_data: false,
+    };
+    let cmd = Command::new("lab", states[0].index, vec![change]);
+    for s in states {
+        s.apply(&cmd, s.index + 1).unwrap();
+    }
+}
+/// Run background work until nothing is left. Returns the number of files written.
+fn settle(s: &mut State, dir: &Path, today: i64) -> usize {
+    let mut n = 0;
+    loop {
+        let job = s.plan_merge(later(99_999), today, &[]);
+        let Some(job) = job.or_else(|| s.plan_join(today, &[])) else {
+            return n;
+        };
+        let done = run(vec![job], dir);
+        let height = s.clone();
+        publish(s, dir, &done, height);
+        n += 1;
+        assert!(n < 200, "the work never ends");
+    }
+}
+fn names(s: &State) -> std::collections::BTreeSet<String> {
+    s.files().map(|b| b.meta.hash.clone()).collect()
+}
+fn add(s: &mut State, lines: &str) {
+    let cmd = ingest::prepare(s, "lab", lines, "s", 0).unwrap();
+    s.apply(&cmd, s.index + 1).unwrap();
+}
+fn save(s: &mut State, dir: &Path) -> Image {
+    let (saved, image) = s.checkpoint(dir, false).unwrap();
+    *s = saved;
+    image
+}
+fn reload(image: &Image, dir: &Path) -> State {
+    let image: Image = rmp_serde::from_slice(&rmp_serde::to_vec(image).unwrap()).unwrap();
+    image.load(dir).unwrap()
+}
+
+/// January has the days 0 to 30. Each finished day joins the file of its month.
+#[test]
+fn finished_days_join_the_file_of_their_month() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut s = State::initial("lab");
+    add(&mut s, "m,a=a0 x=0 0");
+    merge_by_month([&mut s], true);
+    for day in 0..33 {
+        let lines = (0..20).map(|i| format!("m,a=a{} x={i} {}\n", i % 2, day * 86_400 + i * 60));
+        add(&mut s, &lines.collect::<String>());
+        save(&mut s, dir);
+        settle(&mut s, dir, day);
+        // Files of the month, and one for the current day.
+        let months = if day > 31 { 2 } else { 1 };
+        assert!(names(&s).len() <= months + 2, "{day} {:?}", names(&s).len());
+    }
+    settle(&mut s, dir, 33);
+    assert_eq!(names(&s).len(), 2, "January and February");
+    assert_eq!((table(&s).rows, s.index_size()), (33 * 20, 0));
+    let listed = table(&s).segments().map(|f| (f.source, f.rows, f.bounds));
+    let listed = listed.collect::<Vec<_>>();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|f| f.1 == 31 * 20), "{listed:?}");
+    let print = s.fingerprint().unwrap();
+
+    // Days of one file share it after a restart, and it is counted once.
+    let image = save(&mut s, dir);
+    assert_eq!(image.table_files().count(), 2);
+    let mut s = reload(&image, dir);
+    assert_eq!(s.files().count(), 2);
+    assert_eq!(s.fingerprint().unwrap(), print);
+
+    // A late value and a correction first get a file of their own.
+    add(&mut s, "m,a=late x=1 432000\nm,a=a0 x=99 432000");
+    save(&mut s, dir);
+    assert_eq!(names(&s).len(), 3);
+    assert!(s.plan_merge(later(7200), 33, &[]).is_none(), "too early");
+    let print = s.fingerprint().unwrap();
+    settle(&mut s, dir, 33);
+    assert_eq!((names(&s).len(), s.index_size()), (2, 0));
+    assert_eq!(s.fingerprint().unwrap(), print);
+    let all = table(&s).segments().map(|f| f.rows).sum::<usize>();
+    assert_eq!(all, 33 * 20 + 1, "no replaced rows are left");
+
+    // A deletion by time leaves unused rows until they are worth the work.
+    let t = table(&s);
+    let change = Change::Purge {
+        table: "m".into(),
+        id: t.schema.id.clone(),
+        revision: t.schema.revision,
+        before: 20 * 86_400 * 1_000_000_000 + 1,
+    };
+    let cmd = Command::new("lab", s.index, vec![change]);
+    s.apply(&cmd, s.index + 1).unwrap();
+    let print = s.fingerprint().unwrap();
+    assert_eq!(table(&s).rows, 13 * 20 - 1);
+    assert_eq!(settle(&mut s, dir, 33), 1);
+    let all = table(&s).segments().map(|f| f.rows).sum::<usize>();
+    assert_eq!(all, 13 * 20 - 1);
+    let image = save(&mut s, dir);
+    assert_eq!(reload(&image, dir).fingerprint().unwrap(), print);
+
+    // Back to days: what is in a file for a month stays there.
+    let before = names(&s);
+    merge_by_month([&mut s], false);
+    assert_eq!(settle(&mut s, dir, 33), 0);
+    assert_eq!(names(&s), before);
+}
+
+#[test]
+fn a_full_file_gets_a_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut s = State::initial("lab");
+    add(&mut s, "m,a=a0 x=0 0");
+    let mut r = Random(77);
+    let mut written = 0;
+    for day in 0..28 {
+        let value = |r: &mut Random| r.next(1 << 40) as f64 / 7.0;
+        let lines = (0..300).map(|i| format!("m,a=a x={} {}\n", value(&mut r), day * 86_400 + i));
+        let lines = lines.collect::<String>();
+        add(&mut s, &lines);
+        if day == 0 {
+            merge_by_month([&mut s], true);
+        }
+        save(&mut s, dir);
+        written += settle(&mut s, dir, day + 1);
+    }
+    let files = table(&s).segments().map(|f| f.rows).collect::<Vec<_>>();
+    assert!((3..=10).contains(&files.len()), "{files:?}");
+    assert!(written <= 2 * 28, "{written}");
+    assert_eq!(files.iter().sum::<usize>(), 28 * 300 + 1);
 }
 
 /// The index shrinks, late points only cost their own keys, and merges end with
