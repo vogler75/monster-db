@@ -445,7 +445,7 @@ await testLab(async (lab, leader) => {
     await a.lp("readings,machine=M9 temperature=1 " + (1735776000 + second), "s", "native")
     await a.persist()
   }
-  const past = { id: native, mode: "MERGE_CHECKPOINTS", within: "2025-01-02" }
+  const past = { id: native, mode: "MERGE_LIVE", within: "2025-01-02" }
   const plan = await call(a, "CompactionPreview", past)
   assert.deepEqual([plan.filesBefore, plan.filesAfter], ["2", "1"])
   const merging = await call(a, "StartCompaction", { planId: plan.id, requestId: "compact" })

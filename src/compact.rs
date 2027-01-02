@@ -38,21 +38,19 @@ const RESERVE: u64 = 256 << 20;
 pub(crate) enum Mode {
     /// Write consecutive uploads as one file.
     Bulk,
-    /// Write the checkpoint files of a partition as one file.
-    Checkpoints,
-    /// Write the slices and checkpoint files of a day as one slice.
-    Slices,
+    /// Write each day of a time series as one slice, or an ordinary table as
+    /// one checkpoint file.
+    Live,
 }
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Bulk => "MERGE_BULK",
-            Self::Checkpoints => "MERGE_CHECKPOINTS",
-            Self::Slices => "MERGE_SLICES",
+            Self::Live => "MERGE_LIVE",
         }
     }
     pub fn parse(name: &str) -> Result<Self> {
-        [Self::Bulk, Self::Checkpoints, Self::Slices]
+        [Self::Bulk, Self::Live]
             .into_iter()
             .find(|m| m.name() == name)
             .ok_or_else(|| Error::invalid("unknown compaction mode"))
@@ -118,7 +116,7 @@ pub(crate) struct Group {
 enum Source {
     /// Start and hash of each file with uploads.
     Runs(Vec<(i64, String)>),
-    /// Partition and the hashes of its files.
+    /// The only partition of an ordinary table and the hashes of its files.
     Files(i64, Vec<String>),
     /// Day and the hashes of the files of its slices.
     Slices(i64, Vec<String>),
@@ -198,7 +196,6 @@ pub(crate) fn plan(
     mode: Mode,
     target: Target,
     within: Option<&RangeInclusive<i64>>,
-    today: i64,
 ) -> Result<Plan> {
     if within.is_some() && !table.schema.series {
         return Err(Error::invalid("only a time series has files by period"));
@@ -247,47 +244,13 @@ pub(crate) fn plan(
             }
             plan.close(&mut open);
         }
-        Mode::Checkpoints => {
-            for part in table.fragments() {
-                if table.schema.series && !inside(part.day) {
-                    continue;
-                }
-                plan.skip("SLICE", part.cold.len());
-                let files = part.hashes.len();
-                let reason = if files < 2 {
-                    Some("SINGLE")
-                } else if table.schema.series && part.day >= today {
-                    Some("CURRENT_DAY")
-                } else if let Some(reason) = oversize(files, part.least) {
-                    Some(reason)
-                } else if part.hashes.iter().any(|h| shared(h)) {
-                    Some("SHARED")
-                } else {
-                    None
-                };
-                match reason {
-                    Some(reason) => plan.skip(reason, files),
-                    None => plan.add(Group {
-                        source: Source::Files(part.day, part.hashes),
-                        files,
-                        after: 1,
-                        bytes: part.bytes,
-                    }),
-                }
-            }
-        }
-        Mode::Slices => {
-            for part in table.fragments() {
-                if part.slices == 0 || !inside(part.day) {
-                    continue;
-                }
+        Mode::Live if table.schema.series => {
+            for part in table.fragments().filter(|p| inside(p.day)) {
                 let bytes = part.cold_bytes + part.bytes;
                 let files = part.cold.len() + part.hashes.len();
                 let after = crate::cold::files(part.rows, bytes);
                 let mut hashes = part.cold.iter().chain(&part.hashes);
-                let reason = if part.day >= today {
-                    Some("CURRENT_DAY")
-                } else if part.slices == 1 && part.hashes.is_empty() {
+                let reason = if files == 1 {
                     Some("SINGLE")
                 } else if files <= after {
                     Some("MERGED")
@@ -303,6 +266,29 @@ pub(crate) fn plan(
                         files,
                         after,
                         bytes,
+                    }),
+                }
+            }
+        }
+        Mode::Live => {
+            for part in table.fragments() {
+                let files = part.hashes.len();
+                let reason = if files < 2 {
+                    Some("SINGLE")
+                } else if let Some(reason) = oversize(files, part.least) {
+                    Some(reason)
+                } else if part.hashes.iter().any(|h| shared(h)) {
+                    Some("SHARED")
+                } else {
+                    None
+                };
+                match reason {
+                    Some(reason) => plan.skip(reason, files),
+                    None => plan.add(Group {
+                        source: Source::Files(part.day, part.hashes),
+                        files,
+                        after: 1,
+                        bytes: part.bytes,
                     }),
                 }
             }

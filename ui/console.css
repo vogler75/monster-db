@@ -948,7 +948,8 @@ tbody tr:hover {
   flex: 1 1 320px;
 }
 .setting-value {
-  font-weight: 620;
+  display: grid;
+  gap: 2px;
 }
 .compaction {
   display: grid;

@@ -47,32 +47,63 @@ const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
 
 /** Settings of a time series. They apply from now on and start no merge. */
-function tableSettings(db, t, period, reload) {
+function tableSettings(db, t, { mergePeriod: period, mergeAfterDays: after }, reload) {
   const choices = { DAY: "One file per day", MONTH: "Shared files per month" }
+  const age = (days) => (days === 0 ? "as soon as a day is finished" : "after " + plural(days, "day"))
+  const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s")
   function edit() {
     const choice = select(Object.entries(choices), period)
+    const days = input({ type: "number", min: 0, max: 3650, step: 1, required: true, value: after })
     const effect = note()
     const statement = el("pre", { class: "statement" })
     const describe = () => {
       effect.textContent =
         choice.value === "MONTH"
-          ? "Each finished day joins an ordinary Parquet file of up to 128 MiB for its month. This includes days that already exist. Versions before this setting cannot open the database afterwards, so make a backup first."
-          : "Each finished day gets files of its own. Files that already contain a month stay as they are."
+          ? "Each finished day joins an ordinary Parquet file of up to 128 MiB for its month. This includes days that already exist."
+          : "Each finished day gets a file of its own. Files that already contain a month stay as they are."
       statement.textContent =
-        "ALTER TABLE " + quote(t.name) + " SET (merge_period = '" + choice.value.toLowerCase() + "')"
+        "ALTER TABLE " +
+        quote(t.name) +
+        " SET (merge_period = '" +
+        choice.value.toLowerCase() +
+        "', merge_after = '" +
+        plural(Number(days.value), "day") +
+        "')"
     }
     choice.addEventListener("change", describe)
+    days.addEventListener("input", describe)
     describe()
-    dialog("Automatic merging", [field("Live data of finished days", choice), effect, statement], {
-      ok: "Save setting",
-      submit: async () => {
-        if (choice.value === period) return
-        const body = { databaseId: db.id, statement: statement.textContent, parameters: [], timeoutMs: 10000 }
-        await change("RunStatement", body, { reload: false })
-        toast("Setting saved")
-        await reload()
-      },
-    })
+    dialog(
+      "Automatic merging",
+      [
+        field("Live data of finished days", choice),
+        field(
+          "Wait this many days",
+          days,
+          "0 merges a day about an hour after it ends. Choose more if values of past days often arrive late."
+        ),
+        effect,
+        note(
+          "Version 0.7.0 and older cannot open the database once you use files per month or a waiting time. Make a backup first."
+        ),
+        statement,
+      ],
+      {
+        ok: "Save setting",
+        submit: async () => {
+          if (choice.value === period && Number(days.value) === after) return
+          const body = {
+            databaseId: db.id,
+            statement: statement.textContent,
+            parameters: [],
+            timeoutMs: 10000,
+          }
+          await change("RunStatement", body, { reload: false })
+          toast("Setting saved")
+          await reload()
+        },
+      }
+    )
   }
   return section(
     "Table settings",
@@ -85,7 +116,7 @@ function tableSettings(db, t, period, reload) {
           "How the server stores live data once a day is finished. Bulk uploads are not affected. To merge existing files yourself, open Parquet files below."
         )
       ),
-      span("setting-value", choices[period]),
+      div("setting-value", el("strong", null, choices[period]), note(age(after))),
       editable() && button("Change", edit, null, "small", { "aria-label": "Change automatic merging" })
     )
   )
@@ -705,7 +736,7 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ])
         )
       ),
-    summary.mergePeriod && tableSettings(db, t, summary.mergePeriod, reload),
+    summary.mergePeriod && tableSettings(db, t, summary, reload),
     files?.panel,
   ]
   target.replaceChildren(...sections.filter(Boolean))

@@ -6,7 +6,6 @@ use super::{
 use crate::{
     compact::{self, Mode, Order, Plan, Progress},
     engine::Token,
-    schema::DAY,
     sql::session::Backend,
     value,
 };
@@ -139,8 +138,7 @@ pub(super) async fn preview(app: &App, id: &Identity, args: &J) -> Result<J> {
                 "the files of an archive belong to its operator",
             ));
         }
-        let today = value::now().div_euclid(DAY);
-        let plan = compact::plan(&state, table, mode, size, days.as_ref(), today)?;
+        let plan = compact::plan(&state, table, mode, size, days.as_ref())?;
         let target = Target {
             owner: user.id,
             db: db.name.clone(),

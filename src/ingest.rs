@@ -543,8 +543,9 @@ mod tests {
         assert_eq!((files(&s, "m"), files(&s, "live")), (4, 3));
 
         // Recent files stay. Late data or a backfill may still follow.
-        s = reload(&s, d.path(), false);
-        assert_eq!(files(&s, "m"), 4);
+        let day = today.div_euclid(86_400);
+        let plan = |s: &State| s.plan_merge(std::time::SystemTime::now(), day, &[]);
+        assert!(plan(&s).is_none());
 
         let time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
         for item in std::fs::read_dir(d.path()).unwrap() {
@@ -554,11 +555,16 @@ mod tests {
                 .unwrap();
             file.set_modified(time).unwrap();
         }
-        // Loading reads the changed file times. Late data arriving while the
-        // checkpoint merges the day must win over the merged file.
+        // Loading reads the changed file times. Late data arriving while the day
+        // is merged must win over the merged file.
         s = reload(&s, d.path(), false);
         assert_eq!(files(&s, "m"), 4);
-        let (merged, _) = s.checkpoint(d.path(), false).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = plan(&s).unwrap().run(d.path(), 0, &stop).unwrap();
+        let mut merged = s.clone();
+        assert!(merged.swap(&done));
+        assert!(plan(&merged).is_none(), "the current day stays");
+        let (merged, _) = merged.checkpoint(d.path(), false).unwrap();
         assert_eq!((files(&merged, "m"), files(&merged, "live")), (1, 3));
         assert_eq!(s.fingerprint().unwrap(), merged.fingerprint().unwrap());
         write(&mut s, "m,k=late v=10i 9\nm v=4i 4");
@@ -570,8 +576,7 @@ mod tests {
         s = reload(&s, d.path(), false);
         assert_eq!(files(&s, "m"), 2);
         assert_eq!(s.table("lab", "m").unwrap().rows, 4);
-        s = reload(&s, d.path(), false);
-        assert_eq!(files(&s, "m"), 2);
+        assert!(plan(&s).is_none());
     }
     #[test]
     fn atomic_errors_and_retry() {

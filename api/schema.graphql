@@ -559,10 +559,11 @@ type ExportJob {
 enum CompactionMode {
   "Writes neighbouring bulk uploads as one Parquet file."
   MERGE_BULK
-  "Writes the small checkpoint files of a table or of each past UTC day as one file."
-  MERGE_CHECKPOINTS
-  "Writes the slices of each past UTC day as one slice, together with its checkpoint files."
-  MERGE_SLICES
+  """
+  Writes the slices and checkpoint files of each UTC day as one slice, also those of the current day.
+  The checkpoint files of an ordinary table become one file.
+  """
+  MERGE_LIVE
 }
 
 "An upload belongs to the period of its first row."
@@ -570,9 +571,9 @@ enum CompactionPeriod { DAY MONTH YEAR }
 
 type CompactionSkip {
   """
-  SINGLE has no neighbour to combine with. CURRENT_DAY still receives rows. TOO_LARGE are checkpoint
+  SINGLE has no neighbour to combine with. TOO_LARGE are checkpoint
   files with more than 1,048,576 rows or 64 MiB together, which do not fit in one file. SHARED is used more
-  than once on this node. SLICE needs MERGE_SLICES. MERGED is already combined into as few files as possible.
+  than once on this node. MERGED is already combined into as few files as possible.
   CROSSES_PERIOD is only partly within the chosen period.
   """
   reason: String!
@@ -665,6 +666,11 @@ type Table {
   month (MONTH). Change it with ALTER TABLE name SET (merge_period = 'month'). Null for other tables.
   """
   mergePeriod: MergePeriod
+  """
+  Days that a finished UTC day waits before it is merged. Change it with
+  ALTER TABLE name SET (merge_after = '7 days'). Null for other tables.
+  """
+  mergeAfterDays: Int
   revision: UInt64!
   columns: [Column!]!
   primaryKey: [ID!]!

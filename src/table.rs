@@ -52,36 +52,16 @@ pub(crate) const MINUTE: i64 = 60_000_000_000;
 /// Files of a past day must be this old before the day counts as finished.
 /// Late data and backfills would otherwise rewrite it again and again.
 const SETTLE: Duration = Duration::from_secs(3600);
-/// Files with late points that a large finished day keeps beside its full ones.
-const LATE_FILES: usize = 4;
 /// A finished day keeps small slices beside a large one for this long. Most late
 /// points arrive until then, and each rewrite writes the whole day.
 const LEFTOVER: Duration = Duration::from_secs(86400);
 /// Larger days keep them. A few late points are not worth that much work.
-const LEFTOVER_ROWS: u64 = 1 << 22;
+const LEFTOVER_ROWS: u64 = 1 << 25;
 /// Size of a file with the days of one month.
 const MONTH_BYTES: u64 = if cfg!(test) { 48 << 10 } else { 128 << 20 };
 /// More rows would cost too much memory for the footer.
 const MONTH_ROWS: u64 = 1 << 25;
 
-/// Row allowance for merging finished days in one checkpoint. A backlog is
-/// spread over several checkpoints instead of delaying pending writes.
-pub(crate) struct MergeBudget(AtomicUsize);
-impl Default for MergeBudget {
-    fn default() -> Self {
-        Self(AtomicUsize::new(1 << 20))
-    }
-}
-impl MergeBudget {
-    /// Any day fits while something is left. Charge a minimum for each file.
-    fn take(&self, rows: usize) -> bool {
-        self.0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                (left > 0).then(|| left.saturating_sub(rows.max(4096)))
-            })
-            .is_ok()
-    }
-}
 /// Memory of one indexed key besides its bytes: its entries in the ordered
 /// maps and the allocator. Measured with 100 and 10,000 series.
 const KEY_BYTES: usize = 200;
@@ -100,7 +80,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -388,15 +368,12 @@ impl Partition {
     /// rows need more files than their number suggests. Without them, a day
     /// that was just merged would look fragmented again.
     fn ideal_blocks(&self, limits: &Limits) -> usize {
-        self.blocks_of(limits.merge_rows, limits)
-    }
-    fn blocks_of(&self, file_rows: usize, limits: &Limits) -> usize {
         let rows = self.index.len();
         let bytes: u64 = self.blocks.iter().map(|b| b.meta.size).sum();
         // Files can also contain replaced rows, which a merge leaves out.
         let expected = u128::from(bytes) * rows as u128 / self.stored_rows().max(1) as u128;
         let by_size = expected.div_ceil(limits.file_bytes as u128) as usize;
-        rows.div_ceil(file_rows).max(by_size)
+        rows.div_ceil(limits.merge_rows).max(by_size)
     }
     /// Whether to merge a day with new rows, because it has too many files or
     /// too many replaced rows. A file counts by its rows for the latter, as a
@@ -411,21 +388,6 @@ impl Partition {
         self.blocks.len() > self.ideal_blocks(limits).saturating_mul(2).max(5)
             || (units >= 6 && replaced > self.index.len() / 3)
     }
-    /// Whether an unchanged day has avoidable files and none is recent.
-    /// It receives no more rows, so its files become as large as possible. Large
-    /// days tolerate a few extra files before a complete rewrite, because late
-    /// points can still arrive.
-    fn settled(&self, now: SystemTime, limits: &Limits) -> bool {
-        let full = self.blocks_of(limits.file_rows, limits);
-        let extra = (self.ideal_blocks(limits) / 4).min(LATE_FILES);
-        self.dirty.is_empty()
-            && self.blocks.len() > full + extra.max(full / 4)
-            && self.blocks.iter().all(|b| {
-                b.modified()
-                    .and_then(|time| now.duration_since(time).ok())
-                    .is_some_and(|age| age >= SETTLE)
-            })
-    }
 }
 /// Checkpoint files of one partition, for the choice of files to merge.
 pub(crate) struct Fragment {
@@ -434,14 +396,13 @@ pub(crate) struct Fragment {
     pub bytes: u64,
     /// Files of slices, which have their own background merge.
     pub cold: Vec<String>,
-    pub slices: usize,
     pub cold_bytes: u64,
     /// Rows in the index and in the slices.
     pub rows: u64,
     /// The fewest checkpoint files that hold the rows in the index.
     pub least: usize,
 }
-/// A pinned partition whose files become one.
+/// A pinned ordinary table whose files become one.
 pub(crate) struct Merging {
     table: Table,
     day: i64,
@@ -452,8 +413,6 @@ pub(crate) struct MergedFiles {
     id: String,
     day: i64,
     inputs: Vec<Weak<Block>>,
-    cold: Vec<Weak<Slice>>,
-    purges: Purges,
     keys: Vec<(SharedKey, u64)>,
     forgotten: Vec<(SharedKey, u64)>,
     pub file: Arc<Block>,
@@ -515,7 +474,7 @@ impl Merging {
         step: &dyn Fn(u64, u64) -> Result<()>,
     ) -> Result<std::result::Result<MergedFiles, Option<PathBuf>>> {
         let part = &self.table.parts[&self.day];
-        let old = |e: &Entry| !self.table.schema.series && e.deleted() && e.version <= self.horizon;
+        let old = |e: &Entry| e.deleted() && e.version <= self.horizon;
         let stored = || part.index.iter().filter(|(k, _)| !part.dirty.contains(*k));
         let keys = stored().filter(|(_, e)| !old(e)).map(|(k, _)| k);
         let keys = keys.collect::<Vec<_>>();
@@ -536,8 +495,6 @@ impl Merging {
             id: self.table.schema.id.clone(),
             day: self.day,
             inputs: part.blocks.iter().map(Arc::downgrade).collect(),
-            cold: part.cold.values().map(Arc::downgrade).collect(),
-            purges: self.table.purges.clone(),
             keys: versions.zip(entries.iter().map(|e| e.version)).collect(),
             forgotten: stored()
                 .filter(|(_, e)| old(e))
@@ -2241,13 +2198,14 @@ impl Table {
             })
             .collect()
     }
-    /// A range of neighbouring slices worth combining. A row takes part in few
-    /// merges because no slice may dominate the others. A finished day ends up
-    /// in one slice, with small leftovers once it has been quiet for long.
+    /// A range worth writing as one slice. Neighbouring slices are combined at any
+    /// time, and a row takes part in few of these merges because no slice may
+    /// dominate the others. A finished day ends up in one slice with all of its
+    /// rows. A few late points wait longer, because each time writes the day again.
     pub(crate) fn merge_range(&self, day: i64, today: i64, now: SystemTime) -> Option<(i64, i64)> {
         const FAN: usize = 8;
-        let slices = self.parts.get(&day)?.cold.values().collect::<Vec<_>>();
-        let range = |s: &[&Arc<Slice>]| (s[0].meta.start, s[s.len() - 1].meta.end);
+        let part = self.parts.get(&day)?;
+        let slices = part.cold.values().collect::<Vec<_>>();
         let size = |s: &[&Arc<Slice>]| {
             let rows = s.iter().map(|s| s.meta.rows);
             (rows.clone().max().unwrap_or(0), rows.sum::<u64>())
@@ -2256,44 +2214,26 @@ impl Table {
             let (largest, total) = size(w);
             largest * 2 <= total
         }) {
-            return Some(range(group));
+            return Some((group[0].meta.start, group[FAN - 1].meta.end));
         }
-        if day >= today {
+        let open = slices.len() > 1 || !part.index.is_empty();
+        if !open || day >= self.merge_before(today) || !part.dirty.is_empty() {
             return None;
         }
-        let part = &self.parts[&day];
-        if self.schema.extras.monthly {
-            // The file for the month takes days that are one slice. A few late
-            // points wait longer, because each time writes the day again.
-            let (largest, total) = size(&slices);
-            let rows = total + part.index.len() as u64;
-            let wait = if largest > rows / 10 * 9 {
-                LEFTOVER
-            } else {
-                SETTLE
-            };
-            let open = slices.len() > 1 || !part.index.is_empty();
-            return (open && part.dirty.is_empty() && part.quiet(now) >= wait)
-                .then(|| part.range())?;
-        }
-        if slices.is_empty() {
-            return None;
-        }
-        let age = part
-            .cold_files()
-            .chain(&part.blocks)
-            .map(|b| b.modified().and_then(|time| now.duration_since(time).ok()))
-            .min()
-            .flatten()?;
         let (largest, total) = size(&slices);
-        if slices.len() > 1 && largest <= total / 10 * 9 && age >= SETTLE {
-            return Some(range(&slices));
-        }
-        // Small slices and checkpoint files that are left beside a large slice.
-        let left = slices.len() > 1 || !part.blocks.is_empty();
         let rows = total + part.index.len() as u64;
-        (left && rows <= LEFTOVER_ROWS && age >= LEFTOVER && part.dirty.is_empty())
-            .then(|| part.range())?
+        let wait = if largest <= rows / 10 * 9 {
+            SETTLE
+        } else if rows <= LEFTOVER_ROWS {
+            LEFTOVER
+        } else {
+            return None;
+        };
+        (part.quiet(now) >= wait).then(|| part.range())?
+    }
+    /// Days before this one are old enough to be merged.
+    fn merge_before(&self, today: i64) -> i64 {
+        today.saturating_sub(self.schema.extras.merge_after_days.into())
     }
     /// Finished days of one month that should share a file. New ones join the
     /// last file until it is full. Files that late points have left with many
@@ -2309,7 +2249,10 @@ impl Table {
         if !self.schema.extras.monthly {
             return None;
         }
-        let months = self.parts.range(..today).collect::<Vec<_>>();
+        let months = self
+            .parts
+            .range(..self.merge_before(today))
+            .collect::<Vec<_>>();
         let month = |day: i64| crate::compact::Period::Month.of(day.saturating_mul(DAY));
         for days in months.chunk_by(|a, b| month(*a.0) == month(*b.0)) {
             let mut units = BTreeMap::<(i64, &str), Unit>::new();
@@ -2527,36 +2470,23 @@ impl Table {
     /// to this node. Keys, versions and tombstones stay the same, so replicas
     /// may merge at different times without diverging. Only an ordinary table
     /// forgets keys that were deleted at or before the horizon.
-    pub(crate) fn checkpoint(
-        &self,
-        dir: &Path,
-        compact: bool,
-        budget: &MergeBudget,
-        horizon: u64,
-    ) -> Result<Self> {
-        self.checkpoint_within(dir, compact, budget, &LIMITS, horizon)
+    pub(crate) fn checkpoint(&self, dir: &Path, compact: bool, horizon: u64) -> Result<Self> {
+        self.checkpoint_within(dir, compact, &LIMITS, horizon)
     }
     fn checkpoint_within(
         &self,
         dir: &Path,
         compact: bool,
-        budget: &MergeBudget,
         limits: &Limits,
         horizon: u64,
     ) -> Result<Self> {
         let mut out = self.clone();
         let old = |e: &Entry| !self.schema.series && e.deleted() && e.version <= horizon;
         let cols = self.columns();
-        let now = SystemTime::now();
-        let today = crate::value::now().div_euclid(DAY);
         for (&day, part) in &self.parts {
             // A large immutable partition naturally spans many files. Merge
-            // when deltas accumulate, never merely because it is large.
-            let finished = !compact
-                && self.schema.series
-                && day < today
-                && part.settled(now, limits)
-                && budget.take(part.index.len());
+            // when deltas accumulate, never merely because it is large. The
+            // finished days of a time series become slices in the background.
             if !part.superseded.is_empty() {
                 let mut part = (**part).clone();
                 part.superseded.clear();
@@ -2568,11 +2498,10 @@ impl Table {
             let bury = !self.schema.series
                 && dead > DEAD_KEYS.max(part.live as usize / 2)
                 && part.index.values().filter(|e| old(e)).count() > dead / 2;
-            if part.dirty.is_empty() && !compact && !finished && !bury {
+            if part.dirty.is_empty() && !compact && !bury {
                 continue;
             }
-            let merge =
-                !part.blocks.is_empty() && (compact || finished || bury || part.crowded(limits));
+            let merge = !part.blocks.is_empty() && (compact || bury || part.crowded(limits));
             if part.dirty.is_empty() && !merge {
                 continue;
             }
@@ -2627,7 +2556,6 @@ impl Table {
             hashes: p.blocks.iter().map(|b| b.meta.hash.clone()).collect(),
             bytes: p.blocks.iter().map(|b| b.meta.size).sum(),
             cold: p.cold_files().map(|b| b.meta.hash.clone()).collect(),
-            slices: p.cold.len(),
             cold_bytes: p
                 .cold
                 .values()
@@ -2650,7 +2578,6 @@ impl Table {
         let mut table = Self::new((*self.schema).clone());
         table.schema = self.schema.clone();
         table.widths = self.widths.clone();
-        table.purges = self.purges.clone();
         table.parts.insert(day, part.clone());
         Some(Merging {
             table,
@@ -2669,22 +2596,18 @@ impl Table {
     }
     /// Replace the files of a partition by the merged one. Rows that changed in
     /// the meantime keep their new values, and files of later checkpoints stay.
-    /// False if the old files or the slices beside them are not the same.
+    /// False if the old files are not the same.
     pub(crate) fn place_files(&mut self, done: &MergedFiles) -> bool {
-        fn same<T>(old: &[Weak<T>], new: impl Iterator<Item = *const T>) -> bool {
-            old.iter().map(Weak::as_ptr).eq(new)
-        }
         let Some(part) = self.parts.get(&done.day) else {
             return false;
         };
         let count = done.inputs.len();
         if self.schema.id != done.id
-            || self.purges != done.purges
-            || !same(
-                &done.inputs,
-                part.blocks.iter().take(count).map(Arc::as_ptr),
-            )
-            || !same(&done.cold, part.cold.values().map(Arc::as_ptr))
+            || !(done.inputs.iter().map(Weak::as_ptr)).eq(part
+                .blocks
+                .iter()
+                .take(count)
+                .map(Arc::as_ptr))
         {
             return false;
         }

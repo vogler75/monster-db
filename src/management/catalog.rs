@@ -83,6 +83,7 @@ pub(crate) fn table(db: &Database, t: &Table, dual: bool) -> J {
     });
     if s.series {
         result["mergePeriod"] = json!(if s.extras.monthly { "MONTH" } else { "DAY" });
+        result["mergeAfterDays"] = json!(s.extras.merge_after_days);
     }
     if dual {
         result["sharedWrites"] = json!(true);

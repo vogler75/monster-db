@@ -344,11 +344,17 @@ fn later(seconds: u64) -> std::time::SystemTime {
     std::time::SystemTime::now() + std::time::Duration::from_secs(seconds)
 }
 fn merge_by_month<const N: usize>(states: [&mut State; N], monthly: bool) {
+    change_merging(states, |e| e.monthly = monthly);
+}
+fn change_merging<const N: usize>(
+    states: [&mut State; N],
+    edit: impl Fn(&mut crate::schema::Extras),
+) {
     // One command for all, because its request ID is part of the state.
     let mut schema = (*table(states[0]).schema).clone();
     let expected = Some(schema.revision);
     schema.revision += 1;
-    schema.extras.monthly = monthly;
+    edit(&mut schema.extras);
     let change = Change::Schema {
         schema,
         expected,
@@ -459,6 +465,51 @@ fn finished_days_join_the_file_of_their_month() {
     merge_by_month([&mut s], false);
     assert_eq!(settle(&mut s, dir, 33), 0);
     assert_eq!(names(&s), before);
+}
+
+/// A finished day leaves the index and keeps one file. It can stay as it is for
+/// some days first, which also holds back the file for a month.
+#[test]
+fn finished_days_become_one_slice_once_they_are_old_enough() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut s = State::initial("lab");
+    for day in 0..4 {
+        // More rows than fit in one checkpoint file would also become one slice.
+        for part in 0..3 {
+            let lines = (0..10).map(|i| format!("m,a=a x={i} {}\n", day * 86_400 + part * 60 + i));
+            add(&mut s, &lines.collect::<String>());
+            save(&mut s, dir);
+        }
+    }
+    let dump = table(&s).dump();
+    assert_eq!((names(&s).len(), s.slice_totals().0), (12, 0));
+    assert!(s.plan_merge(later(1800), 3, &[]).is_none(), "too recent");
+    change_merging([&mut s], |e| e.merge_after_days = 2);
+    assert_eq!(settle(&mut s, dir, 2), 0);
+    assert_eq!(settle(&mut s, dir, 3), 1);
+    assert_eq!((names(&s).len(), s.slice_totals().0), (10, 1));
+    change_merging([&mut s], |e| e.merge_after_days = 0);
+    assert_eq!(settle(&mut s, dir, 3), 2);
+    assert_eq!((names(&s).len(), s.slice_totals().0), (6, 3));
+    assert_eq!(settle(&mut s, dir, 4), 1);
+    assert_eq!((names(&s).len(), s.index_size()), (4, 0));
+    let same = |s: &State| {
+        // The setting is a part of the schema.
+        let mut s = s.clone();
+        change_merging([&mut s], |e| *e = Default::default());
+        table(&s).rows == 120 && table(&s).dump() == dump
+    };
+    assert!(same(&s));
+
+    // The same with a file for the month, whose days are all single slices.
+    change_merging([&mut s], |e| (e.monthly, e.merge_after_days) = (true, 2));
+    assert_eq!(settle(&mut s, dir, 4), 1);
+    assert_eq!(names(&s).len(), 3, "two days wait");
+    assert_eq!(settle(&mut s, dir, 6), 1);
+    assert_eq!(names(&s).len(), 1);
+    let image = save(&mut s, dir);
+    assert!(same(&s) && same(&reload(&image, dir)));
 }
 
 #[test]

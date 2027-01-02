@@ -19,8 +19,19 @@ use std::ops::ControlFlow;
 pub struct Series {
     pub time: String,
     pub tags: Vec<String>,
-    /// Combine finished days by month.
-    pub monthly: bool,
+    pub merge: MergeOptions,
+}
+/// Table options for the files of finished days. None leaves them as they are.
+#[derive(Debug, Clone, Default)]
+pub struct MergeOptions {
+    pub monthly: Option<bool>,
+    pub after_days: Option<u32>,
+}
+impl MergeOptions {
+    pub fn apply(&self, extras: &mut crate::schema::Extras) {
+        extras.monthly = self.monthly.unwrap_or(extras.monthly);
+        extras.merge_after_days = self.after_days.unwrap_or(extras.merge_after_days);
+    }
 }
 /// A column with an optional table name.
 #[derive(Debug, Clone)]
@@ -401,7 +412,7 @@ fn parse_tokens(tokens: &[Token], spans: &[Span]) -> Result<Sql> {
             } else {
                 vec![]
             };
-            let monthly = t.accept("WITH") && {
+            let merge = if t.accept("WITH") {
                 let end = close(t.0, 0)?;
                 let options = t.0[..=end].to_vec();
                 t.0 = &t.0[end + 1..];
@@ -412,23 +423,20 @@ fn parse_tokens(tokens: &[Token], spans: &[Span]) -> Result<Sql> {
                     return Err(Error::syntax("expected table options"));
                 };
                 match &set.operations[..] {
-                    [ast::AlterTableOperation::SetOptionsParens { options }] => monthly(options)?,
+                    [ast::AlterTableOperation::SetOptionsParens { options }] => {
+                        merge_options(options)?
+                    }
                     _ => return Err(Error::syntax("expected table options")),
                 }
+            } else {
+                MergeOptions::default()
             };
             t.end()?;
             let Statement::CreateTable(create) = standard(&def, &vec![Span::empty(); def.len()])?
             else {
                 return Err(Error::syntax("expected CREATE TABLE"));
             };
-            return Ok(Sql::Series(
-                Box::new(create),
-                Series {
-                    time,
-                    tags,
-                    monthly,
-                },
-            ));
+            return Ok(Sql::Series(Box::new(create), Series { time, tags, merge }));
         }
     } else if t.tag_column() {
         t.0 = &t.0[2..];
@@ -689,19 +697,36 @@ pub fn value_kind(f: &str) -> Result<Kind> {
         Kind::from_name(t)
     }
 }
-/// The option merge_period of a time series, which is the only one.
-pub(super) fn monthly(options: &[ast::SqlOption]) -> Result<bool> {
-    let [ast::SqlOption::KeyValue { key, value }] = options else {
-        return Err(Error::unsupported("the only table option is merge_period"));
-    };
-    if ident(key) != "merge_period" {
-        return Err(Error::unsupported("the only table option is merge_period"));
+/// The options merge_period and merge_after of a time series.
+pub(super) fn merge_options(options: &[ast::SqlOption]) -> Result<MergeOptions> {
+    const MOST_DAYS: u32 = 3650;
+    let known = || Error::unsupported("the table options are merge_period and merge_after");
+    let mut out = MergeOptions::default();
+    for option in options {
+        let ast::SqlOption::KeyValue { key, value } = option else {
+            return Err(known());
+        };
+        let value = value.to_string().trim_matches('\'').trim().to_lowercase();
+        match ident(key).as_str() {
+            "merge_period" => {
+                out.monthly = Some(match value.as_str() {
+                    "day" => false,
+                    "month" => true,
+                    _ => return Err(Error::invalid("merge_period is 'day' or 'month'")),
+                });
+            }
+            "merge_after" => {
+                let days = value.strip_suffix("days").or(value.strip_suffix("day"));
+                let days = days.and_then(|n| n.trim().parse::<u32>().ok());
+                let days = days.filter(|n| *n <= MOST_DAYS).ok_or_else(|| {
+                    Error::invalid("merge_after is a number of days from '0 days' to '3650 days'")
+                })?;
+                out.after_days = Some(days);
+            }
+            _ => return Err(known()),
+        }
     }
-    match value.to_string().trim_matches('\'').to_lowercase().as_str() {
-        "day" => Ok(false),
-        "month" => Ok(true),
-        _ => Err(Error::invalid("merge_period is 'day' or 'month'")),
-    }
+    Ok(out)
 }
 struct Cursor<'a>(&'a [Token]);
 impl Cursor<'_> {

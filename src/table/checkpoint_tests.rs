@@ -99,7 +99,7 @@ impl Fixture {
         let old = self.blocks();
         self.table = self
             .table
-            .checkpoint_within(self.dir.path(), compact, &MergeBudget::default(), &SMALL, 0)
+            .checkpoint_within(self.dir.path(), compact, &SMALL, 0)
             .unwrap();
         let new = self.blocks();
         let missing = |b: &Arc<Block>, from: &[Arc<Block>]| !from.iter().any(|f| Arc::ptr_eq(f, b));
@@ -116,22 +116,6 @@ impl Fixture {
         let dir = self.dir.path();
         self.table =
             Table::load(&self.table.image(), self.version, &|meta| meta.verify(dir)).unwrap();
-    }
-    /// Restart after the files have not changed for two hours.
-    fn age(&mut self) {
-        let time = SystemTime::now() - Duration::from_secs(7200);
-        for block in self.blocks() {
-            let file = std::fs::File::options()
-                .write(true)
-                .open(&block.path)
-                .unwrap();
-            file.set_modified(time).unwrap();
-        }
-        self.reload();
-    }
-    fn settled(&self) -> bool {
-        let mut parts = self.table.parts.values();
-        parts.any(|p| p.settled(SystemTime::now(), &SMALL))
     }
     /// Every row has to be found by its key and by a scan, with the document
     /// that belongs to it. A wrong offset in a file would return another one.
@@ -259,41 +243,6 @@ fn full_files_of_large_rows_are_not_merged_again() {
     f.verify();
 }
 
-#[test]
-fn finished_days_with_large_rows_settle_once() {
-    let mut f = Fixture::new(true);
-    for id in 0..20 {
-        f.large(id);
-    }
-    f.checkpoint(false);
-    let schema = f.table.schema.clone();
-    assert!(f.blocks().iter().all(|b| b.time_bounds(&schema).is_some()));
-    let full = f.blocks().len();
-    f.age();
-    assert!(!f.settled(), "{full} full files count as avoidable");
-    let saved = f.checkpoint(false);
-    assert!(!saved.merged && saved.rows == 0);
-
-    // Late points add small files, which are merged once the day is quiet.
-    for id in 20..36 {
-        f.small(id);
-        assert!(!f.checkpoint(false).merged);
-    }
-    assert_eq!(f.blocks().len(), full + 16);
-    assert!(!f.checkpoint(false).merged, "merged recent files");
-    f.age();
-    assert!(f.settled());
-    assert!(f.checkpoint(false).merged);
-    assert!(f.blocks().len() <= full + 1);
-    f.verify();
-
-    f.age();
-    assert!(!f.settled(), "a merged day would be merged again");
-    let saved = f.checkpoint(false);
-    assert!(!saved.merged && saved.rows == 0);
-    f.verify();
-}
-
 /// Old versions must not pile up only because they are in fewer files now.
 #[test]
 fn replaced_rows_do_not_accumulate() {
@@ -339,39 +288,4 @@ fn small_tables_tolerate_replaced_rows() {
     assert!(f.checkpoint(false).merged);
     assert_eq!(f.stored_rows(), SMALL.merge_rows);
     f.verify();
-}
-
-/// While a day grows, a file per `merge_rows` rows is fine. Afterwards, they
-/// become files as large as possible, and a few late points change nothing.
-#[test]
-fn finished_days_become_full_files() {
-    let mut f = Fixture::new(true);
-    let step = SMALL.merge_rows as i64 + 2;
-    for i in 0..12 {
-        for id in i * step..(i + 1) * step {
-            f.small(id);
-        }
-        assert!(!f.checkpoint(false).merged);
-    }
-    assert_eq!(f.blocks().len(), 12);
-    assert!(!f.checkpoint(false).merged, "merged recent files");
-    f.age();
-    assert!(f.checkpoint(false).merged);
-    let rows = |f: &Fixture| f.blocks().iter().map(|b| b.meta.rows).collect::<Vec<_>>();
-    assert_eq!(rows(&f), [SMALL.file_rows, 12 * 10 - SMALL.file_rows]);
-    f.verify();
-
-    // 120 rows tolerate four more files, a fifth one is worth the work.
-    for late in 0..5 {
-        f.age();
-        assert!(!f.checkpoint(false).merged, "rewritten for {late} files");
-        f.small(12 * step + late);
-        assert!(!f.checkpoint(false).merged);
-    }
-    f.age();
-    assert!(f.checkpoint(false).merged);
-    assert_eq!(f.blocks().len(), 2);
-    f.verify();
-    f.age();
-    assert!(!f.settled(), "a merged day would be merged again");
 }

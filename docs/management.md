@@ -91,7 +91,7 @@ With more than 100 files, the section first groups them by year, then by month a
 Files with the same time range share one row with their number, total rows and total size. Select it to see the files. Such files are normal and hold different data:
 
 - Rows are sorted by series first and then by time, and are split into files by row count. The files of one checkpoint therefore cover the same period with different series.
-- Checkpoints merge older data into slices of a day. Each file of a slice shows the time range of the whole slice, not its own first and last point.
+- Finished days are merged into slices in the background. Each file of a slice shows the time range of the whole slice, not its own first and last point.
 
 You can page through the list while data is written. Files that are merged in the meantime can move or disappear. If a page cannot be loaded, the current one stays visible and **Reload files** starts again at the first page.
 
@@ -129,7 +129,7 @@ Each row represents a file reference on the responding node. The source is `chec
 
 Cluster administrators can [combine the small files](operations.md#combine-files-manually) of a table in the same section, for all periods or for the one that is open. **Merge now** lists each kind of file with its number now and after merging. **Merge…** asks for confirmation and starts a background job, and the section shows its progress. The responding node does the work.
 
-**Table settings** is a separate card for time series. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on, and starts no merge.
+**Table settings** is a separate card for time series. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on and [how many days it waits first](parquet-files.md#when-a-day-is-merged). It starts no merge.
 
 With GraphQL, pass the `id` of `previewCompaction` and a new request ID to `startCompaction`, then poll `compactionJob`. Repeat the same request ID after a lost reply. For bulk uploads, `maxFileBytes` and `filePeriod` of the preview set the size and the period of the new files. A changed table or an expired preview returns `REVISION_CONFLICT`, and a node that already runs a job returns `BUSY`. `compactionJobs` lists the recent jobs of all reachable nodes and `cancelCompaction` stops one. The [examples](../api/examples/dashboard.graphql) contain all five operations. Jobs are kept in memory until the node restarts.
 

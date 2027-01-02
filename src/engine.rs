@@ -1524,10 +1524,9 @@ impl State {
             .values_mut()
             .flat_map(|d| d.tables.values_mut())
             .collect::<Vec<_>>();
-        let budget = crate::table::MergeBudget::default();
         let horizon = self.horizon();
         let flush = |t: &mut Table| -> Result<()> {
-            *t = t.checkpoint(dir, compact, &budget, horizon)?;
+            *t = t.checkpoint(dir, compact, horizon)?;
             Ok(())
         };
         if tables.len() > 1 && workers > 1 {

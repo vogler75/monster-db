@@ -79,7 +79,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         id: "time",
-        syntax: "CREATE TIMESERIES TABLE name (time TIMESTAMPTZ NOT NULL, tag TEXT, field double precision, ...) TIME time [TAGS (tag, ...)] [WITH (merge_period = 'month')] | ALTER TABLE name ADD TAG COLUMN key | ALTER TABLE name SET (merge_period = 'day' | 'month')",
+        syntax: "CREATE TIMESERIES TABLE name (time TIMESTAMPTZ NOT NULL, tag TEXT, field double precision, ...) TIME time [TAGS (tag, ...)] [WITH (merge_period = 'month', merge_after = '7 days')] | ALTER TABLE name ADD TAG COLUMN key | ALTER TABLE name SET (merge_period = 'day' | 'month', merge_after = '0 days')",
         result: "Nanosecond UTC timestamps. Optional TEXT tags can be absent, required tags use NOT NULL. Numeric, boolean and text fields remain distinct. A time_bucket or date_bin group produces one row per nonempty bucket and tag combination. Explicit bounds determine the actual interval.",
         permissions: "Read with data.read. Write points with data.write. Schema changes require catalog.write. In active-active, add columns only through a supported schema migration.",
         related: &["query", "changes", "influx"],

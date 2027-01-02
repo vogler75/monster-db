@@ -9,15 +9,15 @@ All files are in `tables` inside the data directory. A file is never changed aft
 | Kind | Contents | Created |
 |---|---|---|
 | **Checkpoint** | New rows of time series, and all rows of ordinary tables | By each checkpoint, every 30 seconds by default while data arrives |
-| **Slice** | Older rows of time series that are no longer in the memory index | When the index reaches 75% of its limit |
+| **Slice** | Rows of time series that are no longer in the memory index | When a finished day is merged, or when the index reaches 75% of its limit |
 | **Bulk** | Historical data from [bulk uploads](bulk-import.md) | One file per upload |
 | **Archive** | Files of an attached read-only archive | Never written or merged by MonsterDB |
 
-**Checkpoint or slice?** Both contain live data. The difference is in memory. MonsterDB keeps the key of every row in a checkpoint file in its [memory index](operations.md#memory-for-time-series). When the index fills up, the oldest rows move to slices, which queries search without the index. A table with little data can therefore stay without slices for weeks.
+**Checkpoint or slice?** Both contain live data. The difference is in memory. MonsterDB keeps the key of every row in a checkpoint file in its [memory index](operations.md#memory-for-time-series). Slices are searched without the index. In short, a checkpoint file holds new data and a slice holds merged data. When the index fills up, the oldest rows of the current day can move to slices early.
 
 **One UTC day per file** is the default for time series, so each day with data has at least one file. With [monthly merging](#daily-or-monthly-files), finished days of a month share files. Checkpoint files still have one day each. Bulk files can span any period.
 
-**Merged files keep their kind.** Merged checkpoint files are still checkpoint files, and merged slices are still slices.
+**What merging creates:** live data of a time series becomes a slice. Ordinary tables have only checkpoint files, and merged bulk uploads stay bulk files.
 
 ### Read the files with other tools
 
@@ -36,16 +36,29 @@ A corrected or deleted row can still be in an older file until a merge removes i
 | Files | When | Result |
 |---|---|---|
 | Checkpoint files of the current day, or of an ordinary table | A checkpoint adds rows and there are more than 5 files and more than 2 per 32,768 rows, or many rows are old versions | As few files as possible |
-| Checkpoint files of a finished day | No file has changed for 1 hour | One file, or several of up to 1,048,576 rows or 64 MiB |
 | Slices, at any time | 8 neighbours have a similar size | One larger slice |
-| Slices of a finished day | No file has changed for 1 hour | One slice |
-| Small slices and checkpoint files beside a large slice | The day has not changed for 24 hours and has up to 4,194,304 rows | They join the large slice |
+| Checkpoint files and slices of a finished day | No file has changed for 1 hour, and the day is [old enough](#when-a-day-is-merged) | One slice |
+| Small slices and checkpoint files beside a large slice | The day has not changed for 24 hours and has up to 33,554,432 rows | They join the large slice |
 | Finished days of a table with [monthly files](#daily-or-monthly-files) | The day is one slice | Shared files of up to 128 MiB for the month |
 | Bulk files | Never | |
 
-- **Large days keep a few small files.** A finished day with many rows tolerates up to four small checkpoint files with late values. Above 4,194,304 rows, small slices with up to 10% of the rows also stay. Rewriting the whole day would cost more than these files.
-- **A large slice has several files.** One file ends at 2,097,152 rows or 256 MiB.
-- **An idle server** merges finished checkpoint files after the next write, because this work is part of a checkpoint.
+- **Very large days keep a few small files.** Above 33,554,432 rows, late values with up to 10% of the rows stay in files of their own. Rewriting the whole day would cost more than these files.
+- **A large slice has several files.** One file ends at 33,554,432 rows or 256 MiB.
+- **An idle server** merges finished days too.
+
+## When a day is merged
+
+A finished UTC day is merged about an hour after its last change. If values for past days often arrive late, let the table wait some days. Each day is then usually written only once.
+
+```sql
+ALTER TABLE readings SET (merge_after = '7 days');
+```
+
+- **The value** is a whole number of days from `'0 days'`, the default, to `'3650 days'`. With `'7 days'`, the last seven finished days keep their checkpoint files.
+- **Both settings** can be used together, for example `WITH (merge_period = 'month', merge_after = '7 days')` when you create the table.
+- **Waiting costs memory**, because the rows of checkpoint files stay in the memory index, about 250 bytes each. If the index reaches its limit, the oldest rows still move to slices early.
+- **A manual merge ignores this setting.**
+- **Older versions cannot open the database any more** once a table has a waiting time.
 
 ## Daily or monthly files
 
@@ -61,14 +74,14 @@ ALTER TABLE readings SET (merge_period = 'month');
 In the console, open the table and choose **Change** under **Table settings**. The setting applies from now on. It is not needed to [merge existing files yourself](#manual-merging).
 
 1. New data is written as before, in small files of the current day.
-2. When a finished day has not changed for an hour, it becomes one slice and leaves the memory index.
+2. When a finished day has not changed for an hour and is [old enough](#when-a-day-is-merged), it becomes one slice and leaves the memory index.
 3. The slice joins the file of its month. This happens every day, so you do not have to wait for the end of the month. A file holds up to about 128 MiB, then the month gets another one.
 
 | Table | Files per year with `day` | With `month` |
 |---|---|---|
 | Below 1 MB per day | 365 | 12 |
 | 7 MB per day | 365 | about 24 |
-| 28 MB per day | about 1,200 | about 85 |
+| 28 MB per day | 365 | about 85 |
 
 - **Choose `month`** for many tables, or for small amounts of data over years. A query for a single day still reads only the part of that day.
 - **Each day writes the current file again**, up to 128 MiB per table. Large tables gain little from this setting.
@@ -83,15 +96,14 @@ Open the table in the console, expand **Parquet files** and look at **Merge now*
 
 | Kind | What merging does | Choices |
 |---|---|---|
-| **Checkpoint files** | One file per finished day, or for a whole ordinary table, up to 1,048,576 rows and 64 MiB | |
-| **Slices** | One slice per finished day, from its slices and checkpoint files | |
+| **Live data** | One slice per day, also for the current day. An ordinary table becomes one checkpoint file of up to 1,048,576 rows and 64 MiB. | |
 | **Bulk uploads** | Neighbouring uploads become larger files | File size from 64 to 512 MiB, and a new file per day, month or year |
 
-Live data needs no manual work. Merge the first two only if you do not want to wait or want to combine the leftovers of a large day. Bulk uploads are the only files that always wait for you, usually once after an import. [Combine files manually](operations.md#combine-files-manually) describes the preview, progress, limits and the effect on older versions.
+Live data needs no manual work. Merge it only if you do not want to wait or want to combine the leftovers of a very large day. Bulk uploads are the only files that always wait for you, usually once after an import. [Combine files manually](operations.md#combine-files-manually) describes the preview, progress, limits and the effect on older versions.
 
 ## Example: 60 values per second for two months
 
-The numbers come from a simulation of the rules above with default settings, one table, no late values and about 240 bytes of index memory per row. The sizes assume about 5.5 bytes per row, as measured on a system with slowly changing values. Random values need more.
+The numbers follow from the rules above with default settings, one table, no late values and about 240 bytes of index memory per row. The sizes assume about 5.5 bytes per row, as measured on a system with slowly changing values. Random values need more.
 
 It matters how the 60 values are stored.
 
@@ -102,32 +114,29 @@ Sixty sensors each write one row per second, which gives 5.2 million rows per da
 | Day | Files after two months |
 |---|---|
 | Today | 1 to 125 small checkpoint files, later also a few slices |
-| Yesterday | A few slices, soon merged into a large one, and 3 checkpoint files that become slices by the afternoon. In the first hour after midnight UTC, its small checkpoint files are still there. |
-| Each older day | 1 slice in 3 files of about 11, 11 and 6 MB. About every second day has one more small slice. |
+| Yesterday | 1 slice, about an hour after midnight UTC. Until then, its small files are still there. |
+| Each older day | 1 slice in 1 file of about 28 MB |
 
 At noon UTC the list looks about like this:
 
 ```text
 2027-03-01  today        checkpoint  ~50 files   2.6 million rows
-2027-02-28  yesterday    slice         3 files   4.8 million rows
-                         checkpoint    3 files   0.4 million rows
-2027-02-27               slice         3 files   5.2 million rows   28 MB
-2027-02-26               slice         4 files   5.2 million rows   28 MB
+2027-02-28  yesterday    slice         1 file    5.2 million rows   28 MB
+2027-02-27               slice         1 file    5.2 million rows   28 MB
 ...
-2027-01-01               slice         3 files   5.2 million rows   28 MB
+2027-01-01               slice         1 file    5.2 million rows   28 MB
 ```
 
-In total these are about 200 files with 1.7 GB for the older days. Today and yesterday add about 15 to 200 more, depending on the time of day. That number rises and falls during the day and **does not grow over the months**, while each older day adds 3 or 4 files. To remove the additional small slices as well, run **Merge slices** now and then.
+In total these are about 60 files with 1.7 GB for the finished days, plus 1 to 125 for today. The number for today rises and falls during the day, while each finished day adds one file.
 
 ### One row with 60 values
 
-One device writes one row per second with 60 columns, which gives 86,400 rows per day. The index holds more than a month.
+One device writes one row per second with 60 columns, which gives 86,400 rows per day.
 
 | Day | Files after two months |
 |---|---|
 | Today | 1 to 7 checkpoint files |
-| Each of the last 4 to 6 weeks | 1 checkpoint file |
-| Each older day | 1 slice |
+| Each finished day | 1 slice |
 
 In total these are about 65 files. This layout also needs less memory and disk space, because the time and tags are stored once for all 60 values.
 

@@ -55,6 +55,8 @@ impl Limit {
 /// Size of combined slices that may wait for a checkpoint. The slices that they
 /// replace need about the same space until then.
 const WAITING_BYTES: u64 = 1 << 30;
+/// Each of them is compared with every further one.
+const WAITING: usize = 256;
 
 /// Rows of a minute can arrive this much later without a second slice.
 const LATE: i64 = 5_000_000_000;
@@ -134,7 +136,8 @@ impl Slices {
 /// writes no other files, and no regular checkpoint would follow.
 fn due(waiting: &[Arc<Finished>], quiet: bool, limit: u64) -> bool {
     let files = waiting.iter().flat_map(|f| f.done.blocks());
-    !waiting.is_empty() && (quiet || files.map(|b| b.meta.size).sum::<u64>() >= limit)
+    let many = waiting.len() >= WAITING;
+    !waiting.is_empty() && (quiet || many || files.map(|b| b.meta.size).sum::<u64>() >= limit)
 }
 fn places(finished: &[Arc<Finished>]) -> impl Iterator<Item = Place> {
     finished.iter().map(|f| f.place.clone())
@@ -505,12 +508,15 @@ pub async fn keep_limit(node: Replica) -> std::io::Result<()> {
     }
 }
 
-/// Combine small slices, one range at a time. The results wait for the next
-/// checkpoint, while other ranges can already be combined.
+/// Combine small slices and turn finished days into slices, one range at a time.
+/// The results wait for the next checkpoint, while other ranges can already be
+/// combined.
 pub async fn merge(node: Replica) -> std::io::Result<()> {
     let store = node.store.clone();
+    let mut pause = Duration::from_secs(1);
     loop {
-        sleep(Duration::from_secs(1)).await;
+        sleep(pause).await;
+        pause = Duration::from_secs(1);
         let waiting = store.slices.waiting();
         let (job, pending) = {
             let moving = store.slices.moving.lock();
@@ -541,7 +547,10 @@ pub async fn merge(node: Replica) -> std::io::Result<()> {
             && !store.slices.stop_merge.load(Ordering::Acquire)
         {
             tracing::warn!("cannot merge time slices: {e}");
-            sleep(Duration::from_secs(30)).await;
+            pause = Duration::from_secs(30);
+        } else {
+            // Many tables can have a finished day at the same time.
+            pause = Duration::from_millis(100);
         }
     }
 }

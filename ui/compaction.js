@@ -21,18 +21,17 @@ import {
   requestId,
 } from "./core.js"
 
-const modes = { MERGE_BULK: "Bulk uploads", MERGE_SLICES: "Slices", MERGE_CHECKPOINTS: "Checkpoint files" }
+const modes = { MERGE_LIVE: "Live data", MERGE_BULK: "Bulk uploads" }
 const origins = {
   MERGE_BULK: "Uploaded history. Merged only when you start it here.",
-  MERGE_SLICES: "Live data outside the memory index. Finished days are merged automatically.",
-  MERGE_CHECKPOINTS: "Live data. Finished days are merged automatically.",
+  MERGE_LIVE:
+    "Checkpoint files and slices. Each day becomes one slice, also without you once it is finished.",
 }
 const mib = 1024 * 1024
 const sizes = [64, 128, 256, 512].map((n) => [String(n * mib), "up to " + n + " MiB"])
 const periods = { DAY: "one per day", MONTH: "one per month", YEAR: "one per year", "": "any period" }
 const reasons = {
   SINGLE: "with no other file to merge with",
-  CURRENT_DAY: "of today, which still receives values",
   TOO_LARGE: "whose rows do not fit in one file (at most 1,048,576 rows or 64 MiB)",
   SHARED: "used more than once on this node",
   MERGED: "already merged as far as possible",
@@ -77,7 +76,7 @@ export function combineFiles(id, reload) {
     const asked = ++previews
     let found
     try {
-      found = await Promise.all((series ? Object.keys(modes) : ["MERGE_CHECKPOINTS"]).map(preview))
+      found = await Promise.all((series ? Object.keys(modes) : ["MERGE_LIVE"]).map(preview))
     } catch (error) {
       if (asked === previews) {
         plan.replaceChildren(note(error.message), button("Try again", refresh, null, "small"))
@@ -87,8 +86,7 @@ export function combineFiles(id, reload) {
     }
     // An answer for an earlier choice can still be on its way.
     if (asked !== previews) return
-    const sliced = found.some((p) => p.mode === "MERGE_SLICES" && p.groups > 0)
-    const rows = found.map((p) => row(p, sliced)).filter(Boolean)
+    const rows = found.map(row).filter(Boolean)
     plan.replaceChildren(
       rows.length
         ? table(["Files", "Now", "After merging", "New files", ""], rows, "merge-plan")
@@ -96,12 +94,8 @@ export function combineFiles(id, reload) {
     )
     panel.hidden = false
   }
-  function row(found, sliced) {
-    const { mode } = found
-    // Checkpoint files of a day with slices belong to the slices.
-    const skipped = found.skipped.filter(
-      ({ reason }) => reason !== "SLICE" && !(sliced && mode === "MERGE_CHECKPOINTS" && reason === "SINGLE")
-    )
+  function row(found) {
+    const { mode, skipped } = found
     const kept = skipped.reduce((sum, s) => sum + Number(s.files), 0)
     const waiting = Number(found.remainingFiles)
     const before = Number(found.filesBefore)
@@ -111,7 +105,7 @@ export function combineFiles(id, reload) {
       div(
         "merge-kind",
         el("strong", null, modes[mode]),
-        note(origins[mode]),
+        note(series ? origins[mode] : "All rows of this table."),
         skipped.map((s) => note("Stays: " + files(s.files) + " " + (reasons[s.reason] || s.reason) + ".")),
         waiting > 0 && note("Later: " + files(waiting) + " for another run.")
       ),

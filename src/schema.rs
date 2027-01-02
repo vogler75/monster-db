@@ -111,15 +111,41 @@ pub struct IndexColumn {
     pub column: usize,
     pub descending: bool,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Extras {
     pub key_name: Option<String>,
     pub checks: Vec<Check>,
     pub foreign: Vec<Foreign>,
     pub indexes: Vec<Index>,
     /// Combine the finished days of a time series into files for a month.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub monthly: bool,
+    /// Merge the finished days of a time series only once they are this old.
+    #[serde(default)]
+    pub merge_after_days: u32,
+}
+/// The log and checkpoints store fields by position. Unused fields at the end are
+/// left out, so that earlier versions can read the schema, but never one before
+/// a field that is used.
+impl Serialize for Extras {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let after = self.merge_after_days > 0;
+        let monthly = self.monthly || after;
+        let fields = 4 + usize::from(monthly) + usize::from(after);
+        let mut out = to.serialize_struct("Extras", fields)?;
+        out.serialize_field("key_name", &self.key_name)?;
+        out.serialize_field("checks", &self.checks)?;
+        out.serialize_field("foreign", &self.foreign)?;
+        out.serialize_field("indexes", &self.indexes)?;
+        if monthly {
+            out.serialize_field("monthly", &self.monthly)?;
+        }
+        if after {
+            out.serialize_field("merge_after_days", &self.merge_after_days)?;
+        }
+        out.end()
+    }
 }
 impl Extras {
     /// Names of constraints and indexes share one name space here.
@@ -418,13 +444,14 @@ impl Schema {
     }
     fn validate_extras(&self) -> Result<()> {
         let e = &self.extras;
-        if e.monthly && !self.series {
+        if (e.monthly || e.merge_after_days > 0) && !self.series {
             return Err(Error::unsupported(
-                "only a time series can merge its files by month",
+                "only a time series merges the files of finished days",
             ));
         }
         let other = Extras {
             monthly: false,
+            merge_after_days: 0,
             ..e.clone()
         };
         if self.series && !other.is_empty() {
@@ -766,6 +793,28 @@ impl View {
 mod tests {
     use super::*;
 
+    /// Every combination survives the log, and earlier versions can read a
+    /// schema that does not use the new fields.
+    #[test]
+    fn stored_extras_keep_their_positions() {
+        for (monthly, merge_after_days, fields) in
+            [(false, 0, 4), (true, 0, 5), (false, 3650, 6), (true, 7, 6)]
+        {
+            let extras = Extras {
+                key_name: Some("k".into()),
+                monthly,
+                merge_after_days,
+                ..Default::default()
+            };
+            let data = rmp_serde::to_vec(&extras).unwrap();
+            assert_eq!(data[0], 0x90 | fields, "length of the list");
+            assert_eq!(rmp_serde::from_slice::<Extras>(&data).unwrap(), extras);
+            let named = rmp_serde::to_vec_named(&extras).unwrap();
+            assert_eq!(rmp_serde::from_slice::<Extras>(&named).unwrap(), extras);
+            let json = serde_json::to_string(&extras).unwrap();
+            assert_eq!(serde_json::from_str::<Extras>(&json).unwrap(), extras);
+        }
+    }
     #[test]
     fn index_values_sort_like_sql() {
         let check = |kind: Kind, values: &[&str]| {

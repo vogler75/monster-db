@@ -142,8 +142,8 @@ async function single(lab, n) {
   for (const wrong of [
     sized("MERGE_BULK", { maxFileBytes: "1000" }),
     sized("MERGE_BULK", { maxFileBytes: String(2 ** 30) }),
-    sized("MERGE_CHECKPOINTS", { maxFileBytes: String(2 ** 26) }),
-    sized("MERGE_CHECKPOINTS", { filePeriod: "DAY" }),
+    sized("MERGE_LIVE", { maxFileBytes: String(2 ** 26) }),
+    sized("MERGE_LIVE", { filePeriod: "DAY" }),
   ])
     await refused(n, "CompactionPreview", wrong, "22023")
   const yearly = sized("MERGE_BULK", { maxFileBytes: String(2 ** 29), filePeriod: "YEAR" })
@@ -157,7 +157,7 @@ async function single(lab, n) {
   const job = await begin(n, plan, request)
   assert.equal(job.state, "RUNNING")
   assert.equal((await begin(n, plan, request)).id, job.id)
-  const other = await preview(n, live, "MERGE_CHECKPOINTS")
+  const other = await preview(n, live, "MERGE_LIVE")
   await refused(n, "StartCompaction", { planId: other.id, requestId: randomUUID() }, "BUSY")
   const started = Date.now()
   await n.lp(`live,k=t0 v=0 ${epoch}`)
@@ -213,7 +213,7 @@ async function single(lab, n) {
   // A cancelled job keeps the finished days. Each crash leaves a valid state.
   const replaced = (await listed(n, live)).items.map((f) => f.fileName)
   await n.control("slow-compact")
-  const merge = await begin(n, await preview(n, live, "MERGE_CHECKPOINTS", "2025-01"))
+  const merge = await begin(n, await preview(n, live, "MERGE_LIVE", "2025-01"))
   assert.equal(merge.totalGroups, 3)
   await call(n, "CancelCompaction", { id: merge.id })
   const stopped = await ended(n, merge)
@@ -230,7 +230,7 @@ async function single(lab, n) {
     await n.lp(`live,k=t${i} v=${i} ${epoch + i * DAY + i * 3600 + i}`)
     await n.persist()
     const files = (await listed(n, live, day(i))).totalCount
-    const plan = await preview(n, live, "MERGE_CHECKPOINTS", day(i))
+    const plan = await preview(n, live, "MERGE_LIVE", day(i))
     assert.equal(plan.groups, 1)
     await n.control(crash)
     await begin(n, plan).catch(() => {})
@@ -238,7 +238,7 @@ async function single(lab, n) {
     assert.deepEqual(await facts(n), before, crash)
     const now = (await listed(n, live, day(i))).totalCount
     assert.equal(now, i === 2 ? "1" : files, crash)
-    if (i < 2) await combine(n, live, "MERGE_CHECKPOINTS", day(i))
+    if (i < 2) await combine(n, live, "MERGE_LIVE", day(i))
     assert.equal((await listed(n, live, day(i))).totalCount, "1")
   }
   assert.deepEqual(await facts(n), before)
@@ -294,7 +294,7 @@ async function cluster(lab, leader) {
   await Promise.all(lab.nodes.map((n) => n.persist()))
   // The job belongs to one node. Every node can observe it.
   await combine(follower, history, "MERGE_BULK")
-  const merged = await combine(follower, live, "MERGE_CHECKPOINTS")
+  const merged = await combine(follower, live, "MERGE_LIVE")
   assert.equal(merged.ownerNodeId, String(follower.id))
   for (const n of lab.nodes) {
     const jobs = await call(n, "CompactionJobs", { id: live })
@@ -350,7 +350,7 @@ async function pair() {
     await passive.persist()
     for (const n of [passive, active]) {
       await combine(n, history, "MERGE_BULK")
-      await combine(n, live, "MERGE_CHECKPOINTS")
+      await combine(n, live, "MERGE_LIVE")
       assert.equal(await count(n, history), 1)
       assert.deepEqual(await facts(n), before)
     }
@@ -395,19 +395,16 @@ async function slices(lab, n) {
   assert((await sources()).slice >= 3 && (await sources()).checkpoint === 1, JSON.stringify(await sources()))
   const total = async () => (await query(n, "SELECT count(*)::int AS n, sum(v) AS s FROM live"))[0]
   const before = await total()
-  const kept = await preview(n, live, "MERGE_CHECKPOINTS")
-  assert.equal(kept.groups, 0)
-  assert(kept.skipped.some((s) => s.reason === "SLICE"))
 
   // A crash before the checkpoint leaves the old files in use.
   await n.control("crash-after-compact")
-  await begin(n, await preview(n, live, "MERGE_SLICES")).catch(() => {})
+  await begin(n, await preview(n, live, "MERGE_LIVE")).catch(() => {})
   await restarted(n)
   assert.deepEqual(await total(), before)
   assert((await sources()).slice >= 3)
 
   await n.control("slow-compact")
-  const job = await begin(n, await preview(n, live, "MERGE_SLICES", "2025-01"))
+  const job = await begin(n, await preview(n, live, "MERGE_LIVE", "2025-01"))
   await n.lp(`live,k=t1 v=1000 ${epoch + 660}\nlive,k=t1 v=8 ${epoch}`)
   const changed = await total()
   assert.equal(changed.n, before.n + 1)
@@ -417,7 +414,7 @@ async function slices(lab, n) {
   await removed(n, done)
   assert.equal((await sources()).slice, 1)
   assert.deepEqual(await total(), changed)
-  await combine(n, live, "MERGE_SLICES")
+  await combine(n, live, "MERGE_LIVE")
   assert.deepEqual(await sources(), { slice: 1 })
   await removed(n, done)
   assert(!(await names(n)).some((f) => old.includes(f)))
@@ -425,9 +422,38 @@ async function slices(lab, n) {
   await restarted(n)
   assert.deepEqual(await sources(), { slice: 1 })
   assert.deepEqual(await total(), changed)
-  const again = await preview(n, live, "MERGE_SLICES")
+  const again = await preview(n, live, "MERGE_LIVE")
   assert.deepEqual([again.groups, again.skipped[0].reason], [0, "SINGLE"])
   console.info("PASS slices and checkpoint files of a day become one slice, with later points and a crash")
+
+  // The current day too, while it still receives values.
+  await query(
+    n,
+    "CREATE TIMESERIES TABLE today (time TIMESTAMPTZ NOT NULL, k TEXT NOT NULL, v FLOAT8) TIME time TAGS (k)"
+  )
+  const today = await tableId(n, "today")
+  const start = Math.floor(Date.now() / 86400000) * 86400
+  for (let i = 0; i < 4; i++) {
+    await n.lp(`today,k=a v=${i} ${start + i}\ntoday,k=b v=${i} ${start + i}`)
+    await n.persist()
+  }
+  const open = await preview(n, today, "MERGE_LIVE")
+  assert.deepEqual([open.filesBefore, open.filesAfter, open.skipped], ["4", "1", []])
+  await n.control("slow-compact")
+  const current = await begin(n, open)
+  await n.lp(`today,k=a v=100 ${start}\ntoday,k=a v=7 ${start + 60}`)
+  await n.control("fast-compact")
+  assert.equal((await ended(n, current)).state, "SUCCEEDED")
+  await n.lp(`today,k=b v=50 ${start + 1}\ntoday,k=b v=7 ${start + 61}`)
+  await n.persist()
+  const sum = () => query(n, "SELECT count(*)::int AS n, sum(v) AS s FROM today")
+  const expected = [{ n: 10, s: 2 * 6 + 100 + 7 + 50 - 1 + 7 }]
+  assert.deepEqual(await sum(), expected)
+  assert((await listed(n, today)).items.some((f) => f.source === "slice" && Number(f.rowCount) >= 8))
+  await combine(n, today, "MERGE_LIVE")
+  assert.equal((await listed(n, today)).totalCount, "1")
+  assert.deepEqual(await sum(), expected)
+  console.info("PASS the current day becomes one slice and still receives values")
 }
 
 // Finished days of a table with merge_period = 'month', on three nodes.
@@ -439,7 +465,11 @@ async function months(lab, leader) {
     )
   await create("live", "WITH (merge_period = 'month')")
   await assert.rejects(create("wrong", "WITH (merge_period = 'week')"), /merge_period/)
+  // Tables that merge by day, at once and after ten years.
+  await create("daily", "")
+  await create("waits", "WITH (merge_after = '3650 days')")
   const live = await tableId(leader, "live")
+  const [daily, waits] = [await tableId(leader, "daily"), await tableId(leader, "waits")]
   const point = (d, i, v) => `live,k=t${i % 5} v=${v} ${epoch + d * DAY + i * 60}`
   // 20 days of January and 5 of February, in two files each.
   const days = [...Array(20).keys(), ...Array.from({ length: 5 }, (_, i) => 31 + i)]
@@ -447,6 +477,11 @@ async function months(lab, leader) {
     await leader.lp(
       days.flatMap((d) => Array.from({ length: 40 }, (_, i) => point(d, 2 * i + part, i))).join("\n")
     )
+    const other = (name) =>
+      [0, 1, 2].flatMap((d) =>
+        Array.from({ length: 5 }, (_, i) => `${name},k=a v=${i} ${epoch + d * DAY + 2 * i + part}`)
+      )
+    await leader.lp([...other("daily"), ...other("waits")].join("\n"))
     await settled()
     await Promise.all(lab.nodes.map((n) => n.persist()))
   }
@@ -481,6 +516,10 @@ async function months(lab, leader) {
       60000,
       "files for two months"
     )
+  const sources = async (n, id) => {
+    const { items } = await listed(n, id)
+    return items.map((f) => f.source).sort()
+  }
   let before = await all(leader)
   const crashed = lab.nodes.find((n) => n !== leader)
   assert.equal(Number((await listed(crashed, live)).totalCount), 50)
@@ -497,6 +536,16 @@ async function months(lab, leader) {
       assert.equal(new Set(prints.map((p) => p.hash)).size, 1)
   }
   await hashes()
+  const others = await query(leader, "SELECT count(*)::int AS n,sum(v) AS s FROM daily")
+  assert.equal(others[0].n, 30)
+  for (const n of lab.nodes) {
+    await until(async () => (await listed(n, daily)).totalCount === "3", 30000, "one file per day")
+    assert.deepEqual(await sources(n, daily), ["slice", "slice", "slice"])
+    assert.deepEqual(await sources(n, waits), Array(6).fill("checkpoint"))
+    assert.deepEqual(await query(n, "SELECT count(*)::int AS n,sum(v) AS s FROM daily"), others)
+    assert.deepEqual(await query(n, "SELECT count(*)::int AS n,sum(v) AS s FROM waits"), others)
+  }
+  console.info("PASS finished days become one slice each, and a table can wait longer")
   console.info("PASS 25 finished days become one file for each of two months on every node")
 
   // A late value has a file of its own until its day has been quiet. One node

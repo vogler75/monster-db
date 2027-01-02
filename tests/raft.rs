@@ -169,6 +169,19 @@ fn age(node: &Replica) {
     }
     state.fingerprint().unwrap();
 }
+/// Run the background merge of an idle node until `m` has a single file.
+async fn merge(node: &Replica) {
+    age(node);
+    let task = tokio::spawn(monsterdb::slices::merge(node.clone()));
+    timeout(Duration::from_secs(20), async {
+        while files(node).len() != 1 {
+            sleep(Duration::from_millis(50)).await
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn replicas_merge_finished_days_independently() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,9 +201,7 @@ async fn replicas_merge_finished_days_independently() {
     }
 
     // Only the leader merges. The logical contents stay equal.
-    age(&nodes[l]);
-    write(&nodes[l], "other v=1i 1").await;
-    nodes[l].checkpoint(false).await.unwrap();
+    merge(&nodes[l]).await;
     same(&nodes).await;
     assert_eq!(files(&nodes[l]).len(), 1);
     assert_eq!(files(&nodes[follower]).len(), 3);
@@ -235,13 +246,7 @@ async fn replicas_merge_finished_days_independently() {
     }
     for i in [follower, lagging] {
         nodes[i].checkpoint(false).await.unwrap();
-        age(&nodes[i]);
-    }
-    write(&nodes[l], "other v=2i 2").await;
-    same(&nodes).await;
-    for i in [follower, lagging] {
-        nodes[i].checkpoint(false).await.unwrap();
-        assert_eq!(files(&nodes[i]).len(), 1);
+        merge(&nodes[i]).await;
     }
     same(&nodes).await;
     nodes[l].net.isolated.store(true, Ordering::Release);

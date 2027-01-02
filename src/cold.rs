@@ -45,8 +45,9 @@ const PAGE_ROWS: usize = 2048;
 const GROUP_ROWS: usize = 128 * 1024;
 /// Large documents reach this size first. A transfer repeats at most one file.
 const FILE_BYTES: usize = 256 << 20;
-/// Rows in one file of a slice. More would cost more memory for its footer.
-const FILE_ROWS: usize = if cfg!(test) { 64 } else { 1 << 21 };
+/// Rows in one file of a slice. More would cost too much memory for its footer.
+/// Small rows need this many to fill a file that is worth opening.
+const FILE_ROWS: usize = if cfg!(test) { 64 } else { 1 << 25 };
 
 #[cfg(test)]
 mod tests;

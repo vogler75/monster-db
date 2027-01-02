@@ -372,7 +372,9 @@ pub fn create_schema(
     }
     let mut schema = Schema::new(table, series.is_some(), cols, primary)?;
     schema.extras = extras;
-    schema.extras.monthly = series.is_some_and(|s| s.monthly);
+    if let Some(series) = series {
+        series.merge.apply(&mut schema.extras);
+    }
     schema.validate()?;
     Ok(schema)
 }
@@ -623,14 +625,16 @@ fn alter(state: &State, db: &str, a: &ast::AlterTable) -> Result<Option<Command>
                 }
             }
             AlterTableOperation::SetOptionsParens { options } => {
-                schema.extras.monthly = syntax::monthly(options)?;
                 if !old.series {
-                    return Err(Error::unsupported("merge_period needs a time series"));
+                    return Err(Error::unsupported(
+                        "merge_period and merge_after need a time series",
+                    ));
                 }
+                syntax::merge_options(options)?.apply(&mut schema.extras);
             }
             _ => {
                 return Err(Error::unsupported(
-                    "ALTER TABLE supports ADD COLUMN, ADD CONSTRAINT, DROP CONSTRAINT and SET (merge_period)",
+                    "ALTER TABLE supports ADD COLUMN, ADD CONSTRAINT, DROP CONSTRAINT and SET (merge_period, merge_after)",
                 ));
             }
         }
@@ -1107,5 +1111,58 @@ mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    /// How finished days are merged is a setting of a time series.
+    #[test]
+    fn merge_options_of_a_time_series() {
+        let mut state = State::initial("lab");
+        let run = |state: &mut State, sql: &str| -> Result<bool> {
+            let (_, cmd) = prepare(state, "lab", &syntax::one(sql)?)?;
+            let changed = cmd.is_some();
+            if let Some(cmd) = cmd {
+                state.apply(&cmd, state.index + 1)?;
+            }
+            Ok(changed)
+        };
+        let series = |name: &str, options: &str| {
+            format!(
+                "CREATE TIMESERIES TABLE {name} (time TIMESTAMPTZ NOT NULL, v FLOAT8) TIME time {options}"
+            )
+        };
+        let merging = |state: &State, name: &str| {
+            let extras = &state.table("lab", name).unwrap().schema.extras;
+            (extras.monthly, extras.merge_after_days)
+        };
+        run(&mut state, &series("a", "")).unwrap();
+        assert_eq!(merging(&state, "a"), (false, 0));
+        let both = "WITH (merge_period = 'month', merge_after = '7 days')";
+        run(&mut state, &series("b", both)).unwrap();
+        assert_eq!(merging(&state, "b"), (true, 7));
+        // Each option changes alone, and the same value changes nothing.
+        for (set, expected, changed) in [
+            ("merge_after = '1 day'", (true, 1), true),
+            ("merge_period = 'day'", (false, 1), true),
+            ("merge_period = 'DAY'", (false, 1), false),
+            ("merge_after = '0 days'", (false, 0), true),
+        ] {
+            let sql = format!("ALTER TABLE b SET ({set})");
+            assert_eq!(run(&mut state, &sql).unwrap(), changed, "{set}");
+            assert_eq!(merging(&state, "b"), expected, "{set}");
+        }
+        for wrong in [
+            "merge_period = 'week'",
+            "merge_after = '7'",
+            "merge_after = '-1 days'",
+            "merge_after = '3651 days'",
+            "fillfactor = 70",
+        ] {
+            assert!(run(&mut state, &format!("ALTER TABLE b SET ({wrong})")).is_err());
+            assert!(run(&mut state, &series("c", &format!("WITH ({wrong})"))).is_err());
+        }
+        run(&mut state, "CREATE TABLE t (id BIGINT PRIMARY KEY)").unwrap();
+        let ordinary = "ALTER TABLE t SET (merge_after = '7 days')";
+        assert!(run(&mut state, ordinary).is_err());
+        assert_eq!(merging(&state, "b"), (false, 0));
     }
 }
