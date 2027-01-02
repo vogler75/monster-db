@@ -1,5 +1,7 @@
 # Manual consolidation of MonsterDB files
 
+> **Changed on 2027-01-02:** bulk uploads are merged into ordinary Parquet files (`MERGE_BULK`), not packed. Packs would have been unreadable for other tools. The sections about `PACK_BULK`, `.mdbbulk` files and the pack map are obsolete. See [combine files manually](../docs/operations.md#combine-files-manually).
+
 [Issue 37](https://github.com/vogler75/monster-db/issues/37) proposes a preview and a manual action for a cluster administrator working on one table on one node. Start with immutable bulk imports. They can account for most files, and no existing merge touches them. Add a separate action for small checkpoint files. Leave automatic maintenance and the operating system filesystem in place.
 
 ## What can improve

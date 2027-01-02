@@ -30,22 +30,39 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
+pub(crate) mod merge;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub segment: Segment,
     pub start: i64,
     pub end: i64,
     pub version: u64,
 }
+/// Rows of a merged file whose times are read at once to find the first or last
+/// ones, about those of one large upload.
+const BOUND_ROWS: usize = 1 << 19;
+
+/// Several uploads in one file of this node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Merged {
+    pub segment: Segment,
+    /// The uploads in time order. Repeated requests, closed time ranges and the
+    /// comparison of nodes depend on them and not on the file.
+    pub uploads: Vec<Meta>,
+}
+/// Sealed rows of one file. Runs never overlap, although time between two
+/// uploads of the same file stays open for other rows.
 #[derive(Debug)]
 pub struct Run {
+    /// The file, the time range of the uploads and their last version.
     pub meta: Meta,
+    /// Empty if the file is the upload itself.
+    merged: Vec<Meta>,
     pub block: Arc<Block>,
     /// Rows per UTC day, counted on first use. The run itself never changes.
     pub(crate) days: std::sync::OnceLock<Vec<(i64, u64)>>,
@@ -217,7 +234,6 @@ pub(crate) fn validate(schema: &Schema, data: Bytes) -> Result<Import> {
         size: data.len() as u64,
         rows: rows as usize,
         columns,
-        place: None,
     };
     Ok(Import {
         table: schema.name.clone(),
@@ -249,7 +265,7 @@ pub async fn inventory(
     let state = app.node.read().await?;
     let t = state.table(&target.db, &target.table)?;
     Ok(Json(
-        json!({"rows":t.rows,"index":state.index,"runs":t.runs.values().map(|r|&r.meta).collect::<Vec<_>>()}),
+        json!({"rows":t.rows,"index":state.index,"runs":t.runs.values().flat_map(|r|r.uploads()).collect::<Vec<_>>()}),
     ))
 }
 pub async fn import(
@@ -286,130 +302,94 @@ pub async fn import(
         json!({"hash":hash,"affected":result.affected,"index":result.index}),
     ))
 }
-impl Run {
-    /// Whether a time lies within this run, so that a part of it is older.
+impl Meta {
+    /// Whether a time lies within this upload, so that a part of it is older.
     pub(crate) fn starts_before(&self, before: i64) -> bool {
-        self.meta.start < before && self.meta.end >= before
+        self.start < before && self.end >= before
     }
     pub(crate) fn uncut(&self) -> Error {
-        let start = crate::value::Value::Time(self.meta.start);
+        let start = crate::value::Value::Time(self.start);
         Error::unsupported(format!(
             "the limit is within imported history, which is only deleted as a whole, use {start}"
         ))
     }
 }
-/// Uploads to put into one pack. Their files stay open to readers.
-pub(crate) struct Packing {
-    table: String,
-    runs: Vec<Arc<Run>>,
-}
-/// The same uploads in their pack, which is not part of the table yet.
-pub(crate) struct PackedRuns {
-    table: String,
-    runs: Vec<(Weak<Run>, Arc<Run>)>,
-    pub path: PathBuf,
-    pub size: u64,
-}
-impl Packing {
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.runs.iter().map(|r| r.block.path.clone()).collect()
+impl Run {
+    pub(crate) fn new(meta: Meta, block: Arc<Block>) -> Self {
+        Self {
+            meta,
+            merged: vec![],
+            block,
+            days: Default::default(),
+        }
     }
-    pub fn run(self, dir: &Path, step: &dyn Fn(u64, u64) -> Result<()>) -> Result<PackedRuns> {
-        let total = self.runs.iter().map(|r| r.meta.segment.size).sum();
-        let copied = std::cell::Cell::new(0);
-        let mut members = vec![];
-        for r in &self.runs {
-            r.block.confirm()?;
-            members.push((r.meta.segment.clone(), r.block.checked_file(false)?));
+    /// Consecutive uploads of a merged file, at least one.
+    fn of(block: Arc<Block>, uploads: Vec<Meta>) -> Self {
+        let meta = Meta {
+            segment: block.meta.clone(),
+            start: uploads[0].start,
+            end: uploads[uploads.len() - 1].end,
+            version: uploads.iter().map(|m| m.version).max().unwrap_or(0),
+        };
+        Self {
+            merged: uploads,
+            ..Self::new(meta, block)
         }
-        let (path, placed) = crate::pack::write(dir, &members, &|bytes| {
-            copied.set(copied.get() + bytes);
-            step(copied.get(), total)
-        })?;
-        let mut runs = vec![];
-        let mut size = 0;
-        for (old, segment) in self.runs.iter().zip(placed) {
-            size = segment.place.as_ref().map_or(0, |p| p.pack.size);
-            let run = Run {
-                block: Block::verified_block(path.clone(), segment.clone())?,
-                meta: Meta {
-                    segment,
-                    ..old.meta.clone()
-                },
-                days: old.days.clone(),
-            };
-            runs.push((Arc::downgrade(old), Arc::new(run)));
+    }
+    pub(crate) fn uploads(&self) -> &[Meta] {
+        if self.merged.is_empty() {
+            std::slice::from_ref(&self.meta)
+        } else {
+            &self.merged
         }
-        Ok(PackedRuns {
-            table: self.table,
-            runs,
-            path,
-            size,
+    }
+    pub(crate) fn merged(&self) -> Option<Merged> {
+        (!self.merged.is_empty()).then(|| Merged {
+            segment: self.meta.segment.clone(),
+            uploads: self.merged.clone(),
         })
+    }
+    /// Live rows. The file can have more.
+    pub(crate) fn rows(&self) -> usize {
+        self.uploads().iter().map(|m| m.segment.rows).sum()
+    }
+    /// The file also has rows of uploads that are deleted or in another run.
+    fn partial(&self) -> bool {
+        self.rows() != self.meta.segment.rows
+    }
+    /// Identifies these rows in the tag index.
+    pub(crate) fn label(&self) -> String {
+        let Meta { start, end, .. } = self.meta;
+        if self.partial() {
+            format!("{}:{start}:{end}", self.meta.segment.hash)
+        } else {
+            self.meta.segment.hash.clone()
+        }
+    }
+    /// The last upload that touches a time range.
+    fn touching(&self, start: i64, end: i64) -> Option<&Meta> {
+        let uploads = self.uploads();
+        let next = uploads.partition_point(|m| m.start <= end);
+        uploads[..next].last().filter(|m| m.end >= start)
+    }
+    /// Without the uploads before a time. Nothing if none is left.
+    pub(crate) fn after(&self, before: i64) -> Option<Self> {
+        let first = self.uploads().partition_point(|m| m.end < before);
+        let rest = self.uploads()[first..].to_vec();
+        (!rest.is_empty()).then(|| Self::of(self.block.clone(), rest))
     }
 }
 impl Table {
-    /// Pin uploads by start and hash. Nothing if one is gone or already packed.
-    pub(crate) fn packing(&self, wanted: &[(i64, String)]) -> Option<Packing> {
-        let find = |(start, hash): &(i64, String)| {
-            let run = self.runs.get(start)?;
-            let segment = &run.meta.segment;
-            (&segment.hash == hash && segment.place.is_none()).then(|| run.clone())
-        };
-        Some(Packing {
-            table: self.schema.id.clone(),
-            runs: wanted.iter().map(find).collect::<Option<_>>()?,
-        })
-    }
-    /// Read uploads from their pack from now on. Some can have been deleted in
-    /// the meantime. False if the pack would not save a file.
-    pub(crate) fn place_runs(&mut self, packed: &PackedRuns) -> bool {
-        if self.schema.id != packed.table {
-            return false;
-        }
-        let live = packed
-            .runs
-            .iter()
-            .filter(|(old, new)| {
-                let run = self.runs.get(&new.meta.start);
-                run.is_some_and(|run| std::ptr::eq(Arc::as_ptr(run), old.as_ptr()))
-            })
-            .map(|(_, new)| new.clone())
-            .collect::<Vec<_>>();
-        if live.len() < 2 {
-            return false;
-        }
-        for run in live {
-            self.runs.insert(run.meta.start, run);
-        }
-        true
-    }
-    /// Take the places of uploads from a checkpoint.
-    pub(crate) fn adopt_runs(&mut self, older: &Table) {
-        if self.runs.ptr_eq(&older.runs) {
-            return;
-        }
-        for (start, run) in &older.runs {
-            let segment = &run.meta.segment;
-            if segment.place.is_some()
-                && self.runs.get(start).is_some_and(|current| {
-                    !Arc::ptr_eq(current, run)
-                        && current.meta.segment == *segment
-                        && current.meta.version == run.meta.version
-                })
-            {
-                self.runs.insert(*start, run.clone());
-            }
-        }
-    }
     fn available(&self, m: &Meta) -> Result<bool> {
         if m.start > m.end || !self.schema.series || m.segment.columns > self.schema.columns.len() {
             return Err(Error::invalid("invalid run"));
         }
-        if let Some((_, r)) = self.runs.range(..=m.end).next_back()
-            && r.meta.end >= m.start
-        {
-            if r.meta.segment == m.segment && r.meta.start == m.start && r.meta.end == m.end {
+        let mut runs = self.runs.range(..=m.end).rev();
+        while let Some((_, r)) = runs.next().filter(|(_, r)| r.meta.end >= m.start) {
+            let Some(r) = r.touching(m.start, m.end) else {
+                continue;
+            };
+            if r.segment == m.segment && r.start == m.start && r.end == m.end {
                 return Ok(false);
             }
             return Err(Error::invalid("overlapping history"));
@@ -425,7 +405,7 @@ impl Table {
                 self.runs
                     .range(..=t)
                     .next_back()
-                    .is_some_and(|(_, r)| r.meta.end >= t)
+                    .is_some_and(|(_, r)| r.touching(t, t).is_some())
             })
     }
     pub(crate) fn attach(&mut self, meta: Meta, block: Arc<Block>) -> Result<u64> {
@@ -436,15 +416,46 @@ impl Table {
         self.rows += n;
         self.last_write = meta.version;
         self.directory = Default::default();
-        self.runs.insert(
-            meta.start,
-            Arc::new(Run {
-                meta,
-                block,
-                days: Default::default(),
-            }),
-        );
+        // Runs stay disjoint if this is between two uploads of one file.
+        let around = self.runs.range(..meta.start).next_back();
+        if let Some(run) = around.map(|(_, r)| r.clone())
+            && run.meta.end > meta.end
+        {
+            let at = run.uploads().partition_point(|m| m.start < meta.start);
+            for uploads in [&run.uploads()[..at], &run.uploads()[at..]] {
+                let part = Run::of(run.block.clone(), uploads.to_vec());
+                self.runs.insert(part.meta.start, Arc::new(part));
+            }
+        }
+        self.runs
+            .insert(meta.start, Arc::new(Run::new(meta, block)));
         Ok(n)
+    }
+    /// Restore a merged file from a checkpoint.
+    pub(crate) fn attach_merged(&mut self, merged: &Merged, block: Arc<Block>) -> Result<()> {
+        let uploads = &merged.uploads;
+        let rows: usize = uploads.iter().map(|m| m.segment.rows).sum();
+        let columns = uploads.iter().map(|m| m.segment.columns).max();
+        if columns.is_none_or(|n| n > merged.segment.columns)
+            || merged.segment.columns > self.schema.columns.len()
+            || rows > merged.segment.rows
+            || uploads.iter().any(|m| m.start > m.end)
+            || !uploads.is_sorted_by(|a, b| a.end < b.start)
+        {
+            return Err(Error::internal("invalid merged uploads"));
+        }
+        let run = Run::of(block, uploads.clone());
+        let last = self.runs.range(..=run.meta.end).next_back();
+        if last.is_some_and(|(_, r)| r.meta.end >= run.meta.start) {
+            return Err(Error::internal("overlapping merged uploads"));
+        }
+        for m in uploads {
+            self.available(m)?;
+        }
+        self.rows += rows as u64;
+        self.directory = Default::default();
+        self.runs.insert(run.meta.start, Arc::new(run));
+        Ok(())
     }
     fn run_days<'a>(&self, run: &'a Run) -> Result<&'a [(i64, u64)]> {
         if let Some(days) = run.days.get() {
@@ -522,7 +533,7 @@ impl Table {
                 return Err(Error::new("57014", "query cancelled"));
             }
             if days.contains(&first) && days.contains(&last) && period(first) == period(last) {
-                add(first, run.meta.segment.rows as u64);
+                add(first, run.rows() as u64);
                 continue;
             }
             for &(day, rows) in self.run_days(run)? {
@@ -594,41 +605,74 @@ impl Table {
             if !probe.by_tag()
                 && probe.start == run.meta.start
                 && probe.end == run.meta.end
-                && run.meta.segment.rows < need
+                && run.rows() < need
             {
-                need -= run.meta.segment.rows;
+                need -= run.rows();
                 continue;
             }
-            let mut times = Vec::new();
-            self.held_batches(
-                &probe,
-                holding.as_ref(),
-                &mut opened,
-                &[self
-                    .schema
-                    .time()
-                    .ok_or_else(|| Error::internal("missing time"))?],
-                |batch| {
-                    let a = batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .ok_or_else(|| Error::internal("bad time column"))?;
-                    times.extend_from_slice(a.values());
-                    Ok(!cancel())
-                },
-            )?;
-            if times.len() >= need {
-                let pos = if asc { need - 1 } else { times.len() - need };
-                let cutoff = *times.select_nth_unstable(pos).1;
+            // Continue with a part of the uploads in a large file, so that the
+            // first or last rows do not need the times of all others.
+            let mut left = run.uploads();
+            while !left.is_empty() {
+                let mut rows = 0;
+                let fits = |m: &&Meta| {
+                    let more = rows < BOUND_ROWS;
+                    rows += m.segment.rows;
+                    more
+                };
+                let part;
                 if asc {
-                    f.end = cutoff
+                    let n = left.iter().take_while(fits).count();
+                    (part, left) = left.split_at(n);
                 } else {
-                    f.start = cutoff
+                    let n = left.iter().rev().take_while(fits).count();
+                    (left, part) = left.split_at(left.len() - n);
                 }
-                break;
+                let (first, last) = (part[0].start, part[part.len() - 1].end);
+                probe.start = f.start.max(first);
+                probe.end = f.end.min(last);
+                if probe.start > probe.end {
+                    continue;
+                }
+                let rows: usize = part.iter().map(|m| m.segment.rows).sum();
+                if !probe.by_tag() && (probe.start, probe.end) == (first, last) && rows < need {
+                    need -= rows;
+                    continue;
+                }
+                if cancel() {
+                    return Ok(());
+                }
+                let mut times = Vec::new();
+                self.held_batches(
+                    &probe,
+                    holding.as_ref(),
+                    &mut opened,
+                    &[self
+                        .schema
+                        .time()
+                        .ok_or_else(|| Error::internal("missing time"))?],
+                    |batch| {
+                        let a = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<TimestampNanosecondArray>()
+                            .ok_or_else(|| Error::internal("bad time column"))?;
+                        times.extend_from_slice(a.values());
+                        Ok(!cancel())
+                    },
+                )?;
+                if times.len() >= need {
+                    let pos = if asc { need - 1 } else { times.len() - need };
+                    let cutoff = *times.select_nth_unstable(pos).1;
+                    if asc {
+                        f.end = cutoff
+                    } else {
+                        f.start = cutoff
+                    }
+                    return Ok(());
+                }
+                need -= times.len();
             }
-            need -= times.len();
         }
         Ok(())
     }
@@ -672,8 +716,6 @@ impl Table {
             .schema
             .time()
             .ok_or_else(|| Error::internal("missing time"))?;
-        // Neighbours are often in the same pack. Keep its handle between them.
-        let mut _handle = None;
         for (_, r) in self
             .runs
             .range(..=f.end)
@@ -681,7 +723,10 @@ impl Table {
             .take_while(|(_, r)| r.meta.end >= f.start)
             .filter(|(start, _)| holding.is_none_or(|h| h.contains(start)))
         {
-            let time = f.start > r.meta.start || f.end < r.meta.end;
+            // Rows of a file outside its run are not part of the table.
+            let from = f.start.max(r.meta.start);
+            let to = f.end.min(r.meta.end);
+            let time = (from, to) != (r.meta.start, r.meta.end) || r.partial();
             let tags = f.by_tag();
             // Columns added after this import have no values in it.
             let stored = r.meta.segment.columns;
@@ -695,7 +740,7 @@ impl Table {
                 continue;
             }
             if cols.is_empty() && !time && !tags {
-                let options = RecordBatchOptions::new().with_row_count(Some(r.meta.segment.rows));
+                let options = RecordBatchOptions::new().with_row_count(Some(r.rows()));
                 if !emit(
                     RecordBatch::try_new_with_options(schema.clone(), vec![], &options)
                         .map_err(Error::internal)?,
@@ -706,7 +751,6 @@ impl Table {
             }
             opened(r.meta.start);
             let file = r.block.checked_file(false)?;
-            _handle = Some(file.clone());
             #[cfg(feature = "test-controls")]
             let file = crate::scan_stats::Source(file, true);
             let reader = ParquetRecordBatchReaderBuilder::try_new(file).map_err(Error::internal)?;
@@ -729,8 +773,8 @@ impl Table {
                     if time
                         && let Some(parquet::file::statistics::Statistics::Int64(s)) =
                             g.column(time_idx).statistics()
-                        && (s.min_opt().is_some_and(|&v| v > f.end)
-                            || s.max_opt().is_some_and(|&v| v < f.start))
+                        && (s.min_opt().is_some_and(|&v| v > to)
+                            || s.max_opt().is_some_and(|&v| v < from))
                     {
                         return None;
                     }
@@ -805,7 +849,7 @@ impl Table {
                             if a.is_null(j) { "" } else { a.value(j) }
                         };
                         Some(
-                            times.is_none_or(|t| (f.start..=f.end).contains(&t.value(j)))
+                            times.is_none_or(|t| (from..=to).contains(&t.value(j)))
                                 && f.tags.iter().all(|(&i, v)| label(i) == v)
                                 && f.patterns
                                     .iter()

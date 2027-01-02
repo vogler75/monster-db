@@ -202,7 +202,7 @@ impl Disk {
             let checkpoint = meta
                 .get("checkpoint")
                 .map_err(err)?
-                .map(|v| super::machine::Manifest::decode(v.value()))
+                .map(|v| decode::<super::machine::Manifest>(v.value()))
                 .transpose()?
                 .and_then(|m| m.meta.last_log_id);
             let committed = meta
@@ -335,14 +335,6 @@ impl Disk {
             .map(|v| decode(v.value()))
             .transpose()
     }
-    pub(super) fn checkpoint(&self) -> io::Result<Option<super::machine::Manifest>> {
-        let tx = self.db.begin_read().map_err(err)?;
-        let meta = tx.open_table(META).map_err(err)?;
-        meta.get("checkpoint")
-            .map_err(err)?
-            .map(|v| super::machine::Manifest::decode(v.value()))
-            .transpose()
-    }
     /// Switch to a checkpoint. In the same transaction remember the names of
     /// files that it no longer needs. An uploaded Parquet file looks like any
     /// other, so a listing after a restart could not tell that it is ours.
@@ -351,7 +343,7 @@ impl Disk {
         manifest: &super::machine::Manifest,
         obsolete: &[String],
     ) -> io::Result<()> {
-        let record = manifest.encode()?;
+        let record = encode(manifest)?;
         let obsolete = (!obsolete.is_empty())
             .then(|| encode(&obsolete))
             .transpose()?;
@@ -704,10 +696,10 @@ impl Disk {
                 .tempdir_in(&root)?;
             let tables = tmp.path().join("tables");
             fs::create_dir(&tables)?;
-            // Uploads and packs have no system columns, but the checkpoint
-            // names those that it needs.
+            // Uploads have no system columns, but the checkpoint names those
+            // that it needs.
             let dir = self.tables();
-            let manifest = self.checkpoint()?;
+            let manifest = self.read::<super::machine::Manifest>("checkpoint")?;
             let needed = manifest
                 .iter()
                 .flat_map(|m| m.image.files())

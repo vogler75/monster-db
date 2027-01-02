@@ -1,8 +1,8 @@
 //! Storage details of one table: row counts over time, file layout and download.
 use super::{Error, Identity, J, Result, State, catalog, json, pagination, str_field};
 use crate::{
-    auth, engine::Database, pack::Piece, schema::DAY, server::App, sql::session::Backend,
-    table::SegmentInfo, table::Table, value,
+    auth, engine::Database, schema::DAY, server::App, sql::session::Backend, table::SegmentInfo,
+    table::Table, value,
 };
 use axum::{
     body::Body,
@@ -12,8 +12,8 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, NaiveDate};
 use futures::TryStreamExt;
-use std::{cmp::Reverse, ops::RangeInclusive, sync::Arc};
-use tokio_util::sync::CancellationToken;
+use std::{cmp::Reverse, fs::File, ops::RangeInclusive, sync::Arc};
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 const MAX_BUCKETS: usize = 1000;
 
@@ -108,11 +108,7 @@ fn listing(files: &[SegmentInfo], items: Vec<J>, info: J) -> J {
         .filter_map(|f| f.bounds)
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
     let (min, max) = times(bounds);
-    let packs = files.iter().filter_map(|f| f.pack.as_ref());
-    let packs = packs.collect::<std::collections::HashSet<_>>().len();
-    let loose = files.iter().filter(|f| f.pack.is_none()).count();
     json!({
-        "storageFileCount": (packs + loose).to_string(),
         "items": items, "pageInfo": info, "totalCount": files.len().to_string(),
         "totalBytes": files.iter().map(|f| f.bytes).sum::<u64>().to_string(),
         "totalRows": files.iter().map(|f| f.rows as u64).sum::<u64>().to_string(),
@@ -293,7 +289,7 @@ pub(super) async fn histogram(app: &App, id: &Identity, args: &J) -> Result<J> {
 
 /// A file listed for a visible table. The block keeps it alive while in use.
 struct Stored {
-    file: Piece,
+    file: File,
     _block: Option<Arc<crate::storage::Block>>,
 }
 fn open(s: &State, id: &Identity, table: &str, name: &str) -> Result<Stored> {
@@ -316,15 +312,13 @@ fn open(s: &State, id: &Identity, table: &str, name: &str) -> Result<Stored> {
             "this node no longer uses that file, reload the file list",
         )
     })?;
-    Ok(Stored {
-        file: Piece::whole(file).map_err(Error::internal)?,
-        _block: None,
-    })
+    Ok(Stored { file, _block: None })
 }
 fn layout(name: &str, stored: &Stored) -> Result<J> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
-    let size = stored.file.size();
-    let reader = SerializedFileReader::new(stored.file.clone()).map_err(Error::internal)?;
+    let file = stored.file.try_clone().map_err(Error::internal)?;
+    let size = file.metadata().map_err(Error::internal)?.len();
+    let reader = SerializedFileReader::new(file).map_err(Error::internal)?;
     let meta = reader.metadata();
     let info = meta.file_metadata();
     let columns = (0..info.schema_descr().num_columns())
@@ -391,12 +385,13 @@ pub async fn download(
     })
     .await
     .map_err(Error::internal)??;
-    let size = stored.file.size();
+    let size = stored.file.metadata().map_err(Error::internal)?.len();
     tracing::info!(%actor, file=%name, size, "table file download");
     let Stored { file, _block } = stored;
-    let stream = file.stream(256 << 10).inspect_ok(move |_| {
-        let _pinned = &_block;
-    });
+    let stream = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 256 << 10)
+        .inspect_ok(move |_| {
+            let _pinned = &_block;
+        });
     Ok((
         [
             (

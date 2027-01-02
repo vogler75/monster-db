@@ -15,8 +15,6 @@ pub(crate) struct SegmentInfo {
     pub rows: usize,
     pub bytes: u64,
     pub bounds: Option<(i64, i64)>,
-    /// The pack that holds this upload, if it has no file of its own.
-    pub pack: Option<String>,
 }
 
 impl SegmentInfo {
@@ -27,7 +25,6 @@ impl SegmentInfo {
             rows: meta.rows,
             bytes: meta.size,
             bounds,
-            pack: meta.place.as_ref().map(|p| p.pack.hash.clone()),
         }
     }
 }
@@ -557,12 +554,17 @@ pub struct TableImage {
     pub cold: BTreeMap<i64, cold::Day>,
     #[serde(default)]
     purges: Purges,
+    /// Files with several uploads each.
+    #[serde(default)]
+    pub merged: Vec<crate::bulk::Merged>,
 }
 // Fields are stored by position, so one that is used needs all before it.
 impl Serialize for TableImage {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let len = if self.purges != Purges::default() {
+        let len = if !self.merged.is_empty() {
+            9
+        } else if self.purges != Purges::default() {
             8
         } else if !self.cold.is_empty() {
             7
@@ -581,6 +583,9 @@ impl Serialize for TableImage {
         }
         if len >= 8 {
             out.serialize_field("purges", &self.purges)?;
+        }
+        if len >= 9 {
+            out.serialize_field("merged", &self.merged)?;
         }
         out.end()
     }
@@ -959,8 +964,8 @@ impl Table {
         if self.purges != Purges::default() {
             hash.update(rmp_serde::to_vec(&self.purges).map_err(Error::internal)?);
         }
-        for r in self.runs.values() {
-            hash.update(rmp_serde::to_vec(&r.meta).map_err(Error::internal)?);
+        for m in self.runs.values().flat_map(|r| r.uploads()) {
+            hash.update(rmp_serde::to_vec(m).map_err(Error::internal)?);
         }
         for (&part, p) in &self.parts {
             let digests = if scan.reuse {
@@ -1798,7 +1803,13 @@ impl Table {
     }
     pub fn image(&self) -> TableImage {
         TableImage {
-            runs: self.runs.values().map(|r| r.meta.clone()).collect(),
+            runs: self
+                .runs
+                .values()
+                .filter(|r| r.merged().is_none())
+                .map(|r| r.meta.clone())
+                .collect(),
+            merged: self.runs.values().filter_map(|r| r.merged()).collect(),
             schema: self.schema.clone(),
             widths: self.widths.clone(),
             last_write: self.last_write,
@@ -1968,18 +1979,30 @@ impl Table {
         verify: &(dyn Fn(&Segment) -> Result<PathBuf> + Sync),
     ) -> Result<()> {
         use rayon::prelude::*;
+        let merged = image.merged.iter().flat_map(|r| &r.uploads);
+        if image
+            .runs
+            .iter()
+            .chain(merged)
+            .any(|r| r.version == 0 || r.version > image.last_write || r.version > height)
+        {
+            return Err(Error::internal("bad segment version"));
+        }
         let blocks = image
             .runs
             .par_iter()
-            .map(|r| {
-                if r.version == 0 || r.version > image.last_write || r.version > height {
-                    return Err(Error::internal("bad segment version"));
-                }
-                Block::verified_block(verify(&r.segment)?, r.segment.clone())
-            })
+            .map(|r| Block::verified_block(verify(&r.segment)?, r.segment.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let files = image
+            .merged
+            .par_iter()
+            .map(|r| Block::verified_block(verify(&r.segment)?, r.segment.clone()))
             .collect::<Result<Vec<_>>>()?;
         for (r, block) in image.runs.iter().zip(blocks) {
             self.attach(r.clone(), block)?;
+        }
+        for (r, block) in image.merged.iter().zip(files) {
+            self.attach_merged(r, block)?;
         }
         self.last_write = image.last_write;
         Ok(())
@@ -2205,8 +2228,9 @@ impl Table {
     /// at once, only files of the last day have to be read.
     pub(crate) fn purge(&mut self, before: i64, index: u64) -> Result<u64> {
         let last = before.div_euclid(DAY);
-        if let Some(run) = self.runs.values().find(|r| r.starts_before(before)) {
-            return Err(run.uncut());
+        let mut uploads = self.runs.values().flat_map(|r| r.uploads());
+        if let Some(upload) = uploads.find(|m| m.starts_before(before)) {
+            return Err(upload.uncut());
         }
         if self.purges.0.iter().filter(|p| p.0 > before).count() >= Purges::MOST {
             return Err(Error::limit("too many deletions with an earlier end"));
@@ -2236,8 +2260,14 @@ impl Table {
             self.directory = Default::default();
         }
         for start in runs {
-            let run = self.runs.remove(&start);
-            rows += run.map_or(0, |r| r.meta.segment.rows as u64);
+            let Some(run) = self.runs.remove(&start) else {
+                continue;
+            };
+            rows += run.rows() as u64;
+            if let Some(rest) = run.after(before) {
+                rows -= rest.rows() as u64;
+                self.runs.insert(rest.meta.start, Arc::new(rest));
+            }
         }
         self.rows -= rows;
         self.purges.add(before, index);

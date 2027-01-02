@@ -30,6 +30,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio_util::io::ReaderStream;
 
 /// Every internal request and response names the build of its sender.
 pub const VERSION: &str = "x-monster-version";
@@ -285,10 +286,10 @@ impl Link {
             let b = pieces
                 .get(&hash)
                 .ok_or_else(|| err("peer requested unknown snapshot segment"))?;
-            let file = crate::pack::Piece::open(&b.path, &b.meta).map_err(err)?;
+            let file = tokio::fs::File::open(&b.path).await?;
             let rate = self.net.config.snapshot_bytes_per_second;
             let clock = self.net.next_snapshot_chunk.clone();
-            let stream = file.stream(128 * 1024).then(move |chunk| {
+            let stream = ReaderStream::with_capacity(file, 128 * 1024).then(move |chunk| {
                 let clock = clock.clone();
                 async move {
                     let bytes = chunk?;

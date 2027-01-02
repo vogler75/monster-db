@@ -3,7 +3,6 @@
 use crate::{
     columnar::{array, arrow_field, decode},
     error::{Error, Result},
-    pack::{self, Piece, Place},
     schema::{MAX_KEY, Schema},
     value::{Row, Value},
 };
@@ -20,13 +19,13 @@ use parquet::{
     },
     basic::{Compression, Encoding, ZstdLevel},
     file::metadata::{KeyValue, PageIndexPolicy},
-    file::properties::{EnabledStatistics, WriterProperties},
+    file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -39,26 +38,14 @@ pub(crate) const SYSTEM: usize = 3;
 #[cfg(feature = "test-controls")]
 pub(crate) type ParquetSource = crate::scan_stats::Source;
 #[cfg(not(feature = "test-controls"))]
-pub(crate) type ParquetSource = Piece;
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) type ParquetSource = File;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub hash: String,
     pub size: u64,
     pub rows: usize,
     pub columns: usize,
-    /// Set if the bytes are within a pack of this node instead of a file of
-    /// their own. Never part of replicated data, snapshots and backups.
-    #[serde(skip)]
-    pub(crate) place: Option<Place>,
 }
-/// Where the bytes are stored makes no difference.
-impl PartialEq for Segment {
-    fn eq(&self, other: &Self) -> bool {
-        (&self.hash, self.size, self.rows, self.columns)
-            == (&other.hash, other.size, other.rows, other.columns)
-    }
-}
-impl Eq for Segment {}
 #[derive(Debug)]
 pub struct Block {
     pub meta: Segment,
@@ -139,13 +126,19 @@ pub(crate) fn is_stage(name: &str) -> bool {
         .and_then(|s| s.strip_suffix(".tmp"))
         .is_some_and(|id| id.len() == 12 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
+pub(crate) fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit())
+}
+/// Footer entry of merged uploads. They have no system columns, so this tells
+/// them from files of others.
+pub(crate) const MERGED: &str = "monsterdb.merged";
+/// Whether this node has written the file, apart from uploads.
 pub(crate) fn is_segment(path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
     path.extension().is_some_and(|s| s == "parquet")
-        && stem.len() == 64
-        && stem.bytes().all(|c| c.is_ascii_hexdigit())
+        && is_hash(stem)
         && digest(path).is_ok_and(|hash| hash == stem)
         && File::open(path)
             .ok()
@@ -157,22 +150,24 @@ pub(crate) fn is_segment(path: &Path) -> bool {
                     .take(SYSTEM)
                     .map(|c| c.name().as_str())
                     .eq(["__mdb_key", "__mdb_version", "__mdb_deleted"])
+                    || b.metadata()
+                        .file_metadata()
+                        .key_value_metadata()
+                        .is_some_and(|entries| entries.iter().any(|e| e.key == MERGED))
             })
 }
 impl Segment {
     pub fn path(&self, dir: &Path) -> Result<PathBuf> {
-        if !pack::is_hash(&self.hash) {
+        if !is_hash(&self.hash) {
             return Err(Error::internal("invalid segment ID"));
-        }
-        if let Some(place) = &self.place {
-            return Ok(dir.join(place.pack.file_name()));
         }
         Ok(dir.join(format!("{}.parquet", self.hash)))
     }
     pub fn verify(&self, dir: &Path) -> Result<PathBuf> {
         let path = self.path(dir)?;
-        let intact = Piece::open(&path, self).and_then(|p| p.digest());
-        if intact.as_ref() != Ok(&self.hash) {
+        if std::fs::metadata(&path).map_err(Error::internal)?.len() != self.size
+            || digest(&path)? != self.hash
+        {
             return Err(Error::internal(format!(
                 "segment {} failed integrity check",
                 self.hash
@@ -184,10 +179,6 @@ impl Segment {
     /// have the checksum verified later, see [`Block::defer`].
     pub(crate) fn check_size(&self, dir: &Path) -> Result<PathBuf> {
         let path = self.path(dir)?;
-        if self.place.is_some() {
-            Piece::open(&path, self)?;
-            return Ok(path);
-        }
         let found = std::fs::metadata(&path)
             .map_err(|e| Error::internal(format!("segment {} is not readable: {e}", self.hash)))?
             .len();
@@ -251,6 +242,53 @@ impl Checked {
     }
 }
 
+/// Encoding of all files with rows of a table.
+pub(crate) fn properties(schema: &Schema, params: &Options) -> WriterPropertiesBuilder {
+    let mut props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(params.rows))
+        .set_max_row_group_bytes(Some(16 << 20))
+        .set_compression(params.compression)
+        .set_statistics_enabled(EnabledStatistics::Page);
+    // Nanoseconds are monotonic within each series. Delta coding avoids
+    // allocating a dictionary for nearly-unique timestamps.
+    for column in schema
+        .columns
+        .iter()
+        .filter(|c| c.role == crate::schema::Role::Time)
+    {
+        let path = column.name.as_str();
+        props = props
+            .set_column_dictionary_enabled(path.into(), false)
+            .set_column_encoding(path.into(), Encoding::DELTA_BINARY_PACKED);
+    }
+    // A dictionary of distinct documents can be larger than any page.
+    // Keep pages independently readable for sparse document selections.
+    for column in schema
+        .columns
+        .iter()
+        .filter(|c| c.kind.document() || c.kind == crate::value::Kind::Bytes)
+    {
+        props = props.set_column_dictionary_enabled(column.name.as_str().into(), false);
+    }
+    if let Some(rows) = params.page {
+        props = props.set_data_page_row_count_limit(rows);
+    }
+    // A sparse read still decodes the dictionary for the entire row
+    // group. Keep dictionaries for repeated readings, but switch to
+    // plain pages early for high-cardinality floating point fields.
+    if schema.series {
+        for col in &schema.columns {
+            if matches!(col.kind, crate::value::Kind::F32 | crate::value::Kind::F64) {
+                let path = col.name.as_str();
+                props = props
+                    .set_column_dictionary_page_size_limit(path.into(), 16 << 10)
+                    .set_column_data_page_row_count_limit(path.into(), params.page.unwrap_or(2048));
+            }
+        }
+    }
+    props
+}
+
 /// Writes one segment. The number of rows does not have to be known up front.
 pub(crate) struct SegmentWriter {
     tmp: tempfile::NamedTempFile,
@@ -280,51 +318,7 @@ impl SegmentWriter {
         ];
         fields.extend(schema.columns.iter().map(|c| arrow_field(c, true)));
         let arrow = Arc::new(ArrowSchema::new(fields));
-        let mut props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(params.rows))
-            .set_max_row_group_bytes(Some(16 << 20))
-            .set_compression(params.compression)
-            .set_statistics_enabled(EnabledStatistics::Page);
-        // Nanoseconds are monotonic within each series. Delta coding avoids
-        // allocating a dictionary for nearly-unique timestamps.
-        for column in schema
-            .columns
-            .iter()
-            .filter(|c| c.role == crate::schema::Role::Time)
-        {
-            let path = column.name.as_str();
-            props = props
-                .set_column_dictionary_enabled(path.into(), false)
-                .set_column_encoding(path.into(), Encoding::DELTA_BINARY_PACKED);
-        }
-        // A dictionary of distinct documents can be larger than any page.
-        // Keep pages independently readable for sparse document selections.
-        for column in schema
-            .columns
-            .iter()
-            .filter(|c| c.kind.document() || c.kind == crate::value::Kind::Bytes)
-        {
-            props = props.set_column_dictionary_enabled(column.name.as_str().into(), false);
-        }
-        if let Some(rows) = params.page {
-            props = props.set_data_page_row_count_limit(rows);
-        }
-        // A sparse read still decodes the dictionary for the entire row
-        // group. Keep dictionaries for repeated readings, but switch to
-        // plain pages early for high-cardinality floating point fields.
-        if schema.series {
-            for col in &schema.columns {
-                if matches!(col.kind, crate::value::Kind::F32 | crate::value::Kind::F64) {
-                    let path = col.name.as_str();
-                    props = props
-                        .set_column_dictionary_page_size_limit(path.into(), 16 << 10)
-                        .set_column_data_page_row_count_limit(
-                            path.into(),
-                            params.page.unwrap_or(2048),
-                        );
-                }
-            }
-        }
+        let props = properties(schema, params);
         let tmp = stage(dir).map_err(Error::internal)?;
         let file = tmp.as_file().try_clone().map_err(Error::internal)?;
         let writer = ArrowWriter::try_new(file, arrow.clone(), Some(props.build()))
@@ -399,7 +393,6 @@ impl SegmentWriter {
             size: tmp.as_file().metadata().map_err(Error::internal)?.len(),
             rows: self.rows,
             columns: schema.columns.len(),
-            place: None,
         };
         let path = meta.publish(tmp, dir)?;
         #[cfg(feature = "test-controls")]
@@ -477,14 +470,19 @@ impl Block {
     // sweep also checks files whose size and timestamps have not changed.
     // Report failure to this replica, including for queries pinned to an
     // older generation. Never fall back to another generation in a query.
-    pub(crate) fn checked_file(&self, sweep: bool) -> Result<Piece> {
-        let check = || -> Result<Piece> {
-            let file = Piece::open(&self.path, &self.meta)?;
-            let stamp = file.modified();
+    pub(crate) fn checked_file(&self, sweep: bool) -> Result<File> {
+        let check = || -> Result<File> {
+            let mut file = File::open(&self.path).map_err(Error::internal)?;
+            let metadata = file.metadata().map_err(Error::internal)?;
+            let stamp = metadata.modified().ok();
+            if metadata.len() != self.meta.size {
+                return Err(Error::internal("segment length changed"));
+            }
             if sweep || stamp.is_none() || stamp != *self.verified.lock() {
-                if file.digest()? != self.meta.hash {
+                if digest_file(&mut file)? != self.meta.hash {
                     return Err(Error::internal("segment checksum mismatch"));
                 }
+                file.rewind().map_err(Error::internal)?;
                 *self.verified.lock() = stamp;
                 self.deferred.store(false, Ordering::Release);
             }

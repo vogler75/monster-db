@@ -19,7 +19,7 @@ import {
 
 const modes = {
   MERGE_CHECKPOINTS: "Merge checkpoint files",
-  PACK_BULK: "Pack bulk uploads",
+  MERGE_BULK: "Merge bulk uploads",
 }
 const reasons = {
   SINGLE: "without another file to combine with",
@@ -27,7 +27,7 @@ const reasons = {
   TOO_LARGE: "too large for a single file",
   SHARED: "used more than once on this node",
   SLICE: "in time slices, which merge on their own",
-  PACKED: "already in a pack",
+  MERGED: "already combined",
   CROSSES_PERIOD: "only partly within this period",
 }
 const phases = {

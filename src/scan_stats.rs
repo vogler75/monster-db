@@ -6,7 +6,8 @@ use parquet::file::reader::{ChunkReader, Length};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    io::Read,
+    fs::File,
+    io::{BufReader, Read},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -207,28 +208,28 @@ pub fn bulk_decoded(rows: usize) {
 
 // Count bytes consumed at the Parquet ChunkReader boundary. This does not
 // estimate physical disk traffic when the OS page cache is warm.
-pub struct Source<F = crate::pack::Piece>(pub F, pub bool);
-pub struct Meter<R>(R, bool);
+pub struct Source(pub File, pub bool);
+pub struct Meter(BufReader<File>, bool);
 fn count(n: usize, series: bool) {
     if recording(series) {
         BYTES.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
-impl<R: Read> Read for Meter<R> {
+impl Read for Meter {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.0.read(b)?;
         count(n, self.1);
         Ok(n)
     }
 }
-impl<F: Length> Length for Source<F> {
+impl Length for Source {
     fn len(&self) -> u64 {
         self.0.len()
     }
 }
-impl<F: ChunkReader> ChunkReader for Source<F> {
-    type T = Meter<F::T>;
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+impl ChunkReader for Source {
+    type T = Meter;
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Meter> {
         self.0.get_read(start).map(|r| Meter(r, self.1))
     }
     fn get_bytes(&self, start: u64, n: usize) -> parquet::errors::Result<bytes::Bytes> {

@@ -41,7 +41,7 @@ try {
         await folder.getByText("60 files ·").first().waitFor()
         await folder.locator("summary").click()
         await folder.getByText("60 files · 60 stored rows").waitFor()
-        await mode.selectOption("PACK_BULK")
+        await mode.selectOption("MERGE_BULK")
         await button("Preview", folder).click()
         await folder.getByText("No files to combine on node 1.").waitFor()
 

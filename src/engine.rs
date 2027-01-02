@@ -786,12 +786,10 @@ impl Image {
                 let cold = cold.flat_map(|s| s.files.iter().map(|f| &f.segment));
                 t.parts.values().flatten().chain(cold)
             })
-            .chain(
-                self.databases
-                    .iter()
-                    .flat_map(|d| &d.tables)
-                    .flat_map(|t| t.runs.iter().map(|r| &r.segment)),
-            )
+            .chain(self.databases.iter().flat_map(|d| &d.tables).flat_map(|t| {
+                let merged = t.merged.iter().map(|r| &r.segment);
+                t.runs.iter().map(|r| &r.segment).chain(merged)
+            }))
     }
     pub fn files(&self) -> impl Iterator<Item = &Segment> {
         self.table_files()

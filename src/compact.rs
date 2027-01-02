@@ -5,10 +5,9 @@
 //! place if the files are still there. Neither queries nor writes wait for it,
 //! and values written in the meantime take precedence as always.
 use crate::{
-    bulk::{PackedRuns, Packing},
+    bulk::merge::{self, MergedRun},
     engine::State,
     error::{Error, Result},
-    pack,
     replication::{cluster::Replica, machine::Store},
     schema::DAY,
     table::{MergedFiles, Merging, Table},
@@ -35,20 +34,20 @@ const RESERVE: u64 = 256 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Put complete uploads into larger files, without changing their bytes.
-    PackBulk,
+    /// Write consecutive uploads as one file.
+    MergeBulk,
     /// Write the checkpoint files of a partition as one file.
     MergeCheckpoints,
 }
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
-            Self::PackBulk => "PACK_BULK",
+            Self::MergeBulk => "MERGE_BULK",
             Self::MergeCheckpoints => "MERGE_CHECKPOINTS",
         }
     }
     pub fn parse(name: &str) -> Result<Self> {
-        [Self::PackBulk, Self::MergeCheckpoints]
+        [Self::MergeBulk, Self::MergeCheckpoints]
             .into_iter()
             .find(|m| m.name() == name)
             .ok_or_else(|| Error::invalid("unknown compaction mode"))
@@ -64,7 +63,7 @@ pub(crate) struct Group {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Source {
-    /// Start and hash of each upload.
+    /// Start and hash of each file with uploads.
     Runs(Vec<(i64, String)>),
     /// Partition and the hashes of its files.
     Files(i64, Vec<String>),
@@ -72,10 +71,7 @@ enum Source {
 impl Group {
     /// Space for the new file. Merged rows can compress less well.
     pub fn space(&self) -> u64 {
-        match self.source {
-            Source::Runs(_) => self.bytes + pack::MAGIC.len() as u64,
-            Source::Files(..) => self.bytes + self.bytes / 2,
-        }
+        self.bytes + self.bytes / 2
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -101,6 +97,19 @@ impl Plan {
             *self.skipped.entry(reason).or_default() += files;
         }
     }
+    fn close(&mut self, open: &mut Open) {
+        let open = std::mem::take(open);
+        match open.files.len() {
+            0 => {}
+            1 if open.uploads > 1 => self.skip("MERGED", 1),
+            1 => self.skip("SINGLE", 1),
+            files => self.add(Group {
+                source: Source::Runs(open.files),
+                files,
+                bytes: open.bytes,
+            }),
+        }
+    }
     fn add(&mut self, group: Group) {
         let full = self.groups.len() >= MAX_GROUPS || self.bytes() + group.bytes > MAX_BYTES;
         if full || self.left.0 > 0 {
@@ -110,6 +119,16 @@ impl Plan {
             self.groups.push(group);
         }
     }
+}
+
+/// Neighbouring files that are to become one.
+#[derive(Default)]
+struct Open {
+    files: Vec<(i64, String)>,
+    uploads: usize,
+    /// Size of the uploads, and of the files that they are in now.
+    size: u64,
+    bytes: u64,
 }
 
 /// Select files from metadata only, the oldest first.
@@ -131,46 +150,38 @@ pub(crate) fn plan(
     let inside = |day: i64| within.is_none_or(|days| days.contains(&day));
     let mut plan = Plan::default();
     match mode {
-        Mode::PackBulk => {
-            let mut open = vec![];
-            let mut size = pack::MAGIC.len() as u64;
-            let close = |plan: &mut Plan, open: &mut Vec<(i64, String)>, size: &mut u64| {
-                let bytes = std::mem::replace(size, pack::MAGIC.len() as u64);
-                let runs = std::mem::take(open);
-                match runs.len() {
-                    0 => {}
-                    1 => plan.skip("SINGLE", 1),
-                    files => plan.add(Group {
-                        source: Source::Runs(runs),
-                        files,
-                        bytes: bytes - pack::MAGIC.len() as u64,
-                    }),
-                }
-            };
+        Mode::MergeBulk => {
+            // The original sizes decide, so that a file which compresses better
+            // than its uploads is not written again and again.
+            let mut open = Open::default();
             for run in table.runs.values() {
                 let segment = &run.meta.segment;
                 let days = [run.meta.start, run.meta.end].map(|t| inside(t.div_euclid(DAY)));
-                let reason = if segment.place.is_some() {
-                    days.contains(&true).then_some("PACKED")
-                } else if days != [true; 2] {
+                let reason = if days != [true; 2] {
                     days.contains(&true).then_some("CROSSES_PERIOD")
                 } else if shared(&segment.hash) {
                     Some("SHARED")
                 } else {
-                    if open.len() == pack::MAX_MEMBERS || size + segment.size > pack::MAX_BYTES {
-                        close(&mut plan, &mut open, &mut size);
+                    let uploads = run.uploads();
+                    let size = uploads.iter().map(|m| m.segment.size).sum::<u64>();
+                    if open.uploads + uploads.len() > merge::MAX_UPLOADS
+                        || open.size + size > merge::MAX_BYTES
+                    {
+                        plan.close(&mut open);
                     }
-                    open.push((run.meta.start, segment.hash.clone()));
-                    size += segment.size;
+                    open.files.push((run.meta.start, segment.hash.clone()));
+                    open.uploads += uploads.len();
+                    open.size += size;
+                    open.bytes += segment.size;
                     continue;
                 };
-                // A pack only has neighbours.
-                close(&mut plan, &mut open, &mut size);
+                // A file only has neighbours.
+                plan.close(&mut open);
                 if let Some(reason) = reason {
                     plan.skip(reason, 1);
                 }
             }
-            close(&mut plan, &mut open, &mut size);
+            plan.close(&mut open);
         }
         Mode::MergeCheckpoints => {
             for part in table.fragments() {
@@ -205,11 +216,11 @@ pub(crate) fn plan(
 }
 
 enum Pinned {
-    Runs(Packing),
+    Runs(merge::Merging),
     Files(Merging),
 }
 enum Output {
-    Runs(PackedRuns),
+    Runs(MergedRun),
     Files(MergedFiles),
 }
 /// A new file for the next checkpoint.
@@ -224,13 +235,13 @@ pub(crate) struct Done {
 impl Done {
     pub fn path(&self) -> &Path {
         match &self.output {
-            Output::Runs(r) => &r.path,
+            Output::Runs(r) => &r.file().path,
             Output::Files(f) => &f.file.path,
         }
     }
     fn size(&self) -> u64 {
         match &self.output {
-            Output::Runs(r) => r.size,
+            Output::Runs(r) => r.file().meta.size,
             Output::Files(f) => f.file.meta.size,
         }
     }
@@ -301,7 +312,7 @@ fn pin(state: &State, order: &Order, group: &Group) -> Option<(Pinned, Vec<PathB
     }
     match &group.source {
         Source::Runs(runs) => {
-            let job = table.packing(runs)?;
+            let job = table.merging_runs(runs)?;
             let paths = job.paths();
             Some((Pinned::Runs(job), paths))
         }

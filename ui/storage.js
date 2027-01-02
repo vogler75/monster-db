@@ -364,7 +364,6 @@ export function parquetFiles(id) {
         files(totalCount),
         number(totalRows) + " stored rows",
         bytes(totalBytes),
-        page.storageFileCount !== totalCount && "stored in " + files(page.storageFileCount) + " on disk",
         minTime && clock(minTime) + " to " + clock(maxTime),
         undated && files(undated) + " without time bounds",
       ]

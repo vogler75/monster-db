@@ -44,34 +44,7 @@ pub struct Manifest {
     pub meta: Meta,
     pub image: Image,
 }
-/// Marks a checkpoint with a map of packs. A version that does not know packs
-/// expects a number here and refuses to start, instead of missing files.
-const PACKED: &str = "packs-v1";
 impl Manifest {
-    /// The record of a checkpoint. Without packs it is the plain manifest that
-    /// earlier versions write.
-    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
-        let map = crate::pack::Map::of(&self.image);
-        if map.is_empty() {
-            return super::log::encode(self);
-        }
-        super::log::encode(&(PACKED, self, map))
-    }
-    pub(crate) fn decode(record: &[u8]) -> io::Result<Self> {
-        // The content is an array, of three elements with a map and of five in
-        // a plain manifest.
-        const WITH_MAP: u8 = 0x93;
-        if record.get(36) != Some(&WITH_MAP) {
-            return super::log::decode(record);
-        }
-        let (kind, mut manifest, map): (String, Self, crate::pack::Map) =
-            super::log::decode(record)?;
-        if kind != PACKED {
-            return Err(err("unknown kind of checkpoint"));
-        }
-        map.apply(&mut manifest.image).map_err(err)?;
-        Ok(manifest)
-    }
     pub fn check(&self, disk: &Disk) -> io::Result<()> {
         if self.format != FORMAT
             || self.cluster != disk.cluster
@@ -217,7 +190,7 @@ impl Store {
     ) -> io::Result<Arc<Self>> {
         let begun = Instant::now();
         let current = disk
-            .checkpoint()?
+            .read::<Manifest>("checkpoint")?
             .map(|m| m.load_reporting(&disk, mode, startup))
             .transpose()?;
         let (meta, mut state) = current
@@ -280,9 +253,7 @@ impl Store {
                 .is_some_and(crate::storage::is_stage)
             {
                 std::fs::remove_file(path)?;
-            } else if !live.contains(&path)
-                && (crate::storage::is_segment(&path) || crate::pack::is_pack(&path))
-            {
+            } else if !live.contains(&path) && crate::storage::is_segment(&path) {
                 retired.insert(path, vec![]);
             }
         }
@@ -292,7 +263,7 @@ impl Store {
         for name in obsolete {
             let path = disk.tables().join(&name);
             let hash = name.strip_suffix(".parquet").unwrap_or_default();
-            if crate::pack::is_hash(hash)
+            if crate::storage::is_hash(hash)
                 && !live.contains(&path)
                 && !retired.contains_key(&path)
                 && path.is_file()
@@ -580,8 +551,8 @@ impl RaftStateMachine<Types> for Machine {
                             .await
                             .map_err(err)??,
                         );
-                        // A repeated upload that is already in a pack leaves
-                        // this file without a use.
+                        // A repeated upload that is already in a merged file
+                        // leaves this one without a use.
                         if let Some(block) = &b.block {
                             let mut h = self.0.header.lock();
                             let refs = h.retired.entry(block.path.clone()).or_default();

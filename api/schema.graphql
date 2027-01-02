@@ -449,8 +449,6 @@ type SegmentPage {
   items: [Segment!]!
   pageInfo: PageInfo!
   totalCount: UInt64!
-  "Files on disk that hold them. Bulk uploads in one pack share a file."
-  storageFileCount: UInt64!
   totalBytes: UInt64!
   totalRows: UInt64!
   minTime: Instant
@@ -462,8 +460,6 @@ type SegmentGroupPage {
   pageInfo: PageInfo!
   "Files in all groups, not the number of groups."
   totalCount: UInt64!
-  "Files on disk that hold them. Bulk uploads in one pack share a file."
-  storageFileCount: UInt64!
   totalBytes: UInt64!
   totalRows: UInt64!
   minTime: Instant
@@ -553,8 +549,8 @@ type ExportJob {
 }
 
 enum CompactionMode {
-  "Puts complete bulk uploads into larger files without changing their bytes."
-  PACK_BULK
+  "Writes neighbouring bulk uploads as one Parquet file."
+  MERGE_BULK
   "Writes the small checkpoint files of a table or of each past UTC day as one file."
   MERGE_CHECKPOINTS
 }
@@ -562,7 +558,7 @@ enum CompactionMode {
 type CompactionSkip {
   """
   SINGLE has no neighbour to combine with. CURRENT_DAY still receives rows. TOO_LARGE exceeds one file.
-  SHARED is used more than once on this node. SLICE has its own background merge. PACKED is already in a pack.
+  SHARED is used more than once on this node. SLICE has its own background merge. MERGED has already been combined.
   CROSSES_PERIOD is only partly within the chosen period.
   """
   reason: String!

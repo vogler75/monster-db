@@ -361,7 +361,7 @@ Background merges leave small files behind when a day is large, when it changed 
 | Choice | Files | Result |
 |---|---|---|
 | **Merge checkpoint files** (`MERGE_CHECKPOINTS`) | Two or more checkpoint files of a past UTC day, or of an ordinary table | One Parquet file per day or table. It keeps every stored key, version and deletion marker. |
-| **Pack bulk uploads** (`PACK_BULK`) | Neighbouring bulk uploads | One `.mdbbulk` file with up to 128 complete uploads and 64 MiB. The uploads keep their bytes, checksums and closed time ranges. |
+| **Merge bulk uploads** (`MERGE_BULK`) | Neighbouring bulk uploads | One Parquet file for up to 64 MiB and 1,024 uploads, with the columns of the table. It can be combined again with later uploads. |
 
 For a time series, the period opened in the file list also limits the work to that UTC year, month or day. An ordinary table has no periods and is always combined as a whole. **Preview** changes nothing. It shows the files before and after, the free space needed and the files that stay as they are. The current day, files in [time slices](#memory-for-time-series) and groups above 1,048,576 rows or 64 MiB are left alone. A preview is valid for ten minutes and for the node that created it.
 
@@ -373,7 +373,9 @@ For a time series, the period opened in the file list also limits the work to th
 
 In a cluster, repeat the job on each node that needs it. Replicas keep their own file layout with equal contents. Do not combine files as routine maintenance, because finished days already merge on their own.
 
-**Before packing, take a [verified backup](#backup-and-restore).** A version without support for packs refuses to open a data directory that uses them. To go back, restore a backup, which always contains the original uploads. Merged checkpoint files have no such restriction.
+**Merged uploads keep their identity.** The table still records the checksum, time range and row count of every upload. A repeated upload affects zero rows, its time range stays closed, and the gaps between uploads stay open. Small uploads are sorted together by tags and time. Larger ones keep their own row groups, so a query for a short period still reads only a part of the file. The node reads each new file back and compares all rows before it replaces the uploads. The uploaded files themselves are then deleted, so keep the source files if you need their exact bytes.
+
+**There is no way back to an older version once a node has merged uploads.** It refuses the data directory, and backups with merged uploads. Take a [verified backup](#backup-and-restore) before the first merge. Merged checkpoint files have no such restriction.
 
 ### Memory for time series
 

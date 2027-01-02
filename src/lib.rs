@@ -20,7 +20,6 @@ pub mod influx;
 pub mod ingest;
 pub mod management;
 mod mcp;
-mod pack;
 pub mod password;
 pub mod postgres;
 pub mod prometheus;

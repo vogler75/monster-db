@@ -133,7 +133,7 @@ With GraphQL, pass the `id` of `previewCompaction` and a new request ID to `star
 
 `publishedGroups`, `filesBefore` and `filesAfter` count only files that a checkpoint already uses. `filesAwaitingRemoval` counts replaced files that still have readers.
 
-Packed uploads remain separate entries in `segments` and in `monsterdb.segments`, with their own names, sizes and downloads. `totalCount` counts these entries. `storageFileCount` counts the files on disk, which the console shows when it differs.
+After merging bulk uploads, `segments` and `monsterdb.segments` list the new file instead of the uploads. `GET /bulk` still returns every upload.
 
 ### File details and download
 

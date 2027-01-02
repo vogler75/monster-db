@@ -31,9 +31,9 @@ const query = async (n, sql) => {
 const epoch = 1735689600
 const DAY = 86400
 const names = async (n) => (await readdir(join(n.dir, "data", "tables"))).sort()
-const packs = async (n) => (await names(n)).filter((name) => name.endsWith(".mdbbulk"))
 const inventory = async (n) => (await fetch(n.admin + "/bulk?db=lab&table=history")).json()
 const listed = (n, id, within) => call(n, "TableSegments", { id, within })
+const count = async (n, id) => Number((await listed(n, id)).totalCount)
 const tableId = async (n, name) =>
   (await n.data('{tables(databaseId:"db-lab",first:100){items{id name}}}')).tables.items.find(
     (t) => t.name === name
@@ -134,11 +134,12 @@ async function single(lab, n) {
   const runs = (await inventory(n)).runs
 
   // Nothing changes before the start, and only a valid plan starts.
-  const plan = await preview(n, history, "PACK_BULK")
+  const plan = await preview(n, history, "MERGE_BULK")
   assert.deepEqual([plan.groups, plan.filesBefore, plan.filesAfter], [1, "6", "1"])
   await refused(n, "StartCompaction", { planId: "plan-1-unknown", requestId: "x" }, "REVISION_CONFLICT")
-  await refused(n, "CompactionPreview", { id: history, mode: "PACK_BULK", within: "2025-13" }, "22023")
-  assert.equal((await packs(n)).length, 0)
+  await refused(n, "CompactionPreview", { id: history, mode: "MERGE_BULK", within: "2025-13" }, "22023")
+  assert.equal(await count(n, history), 6)
+  const originals = (await listed(n, history)).items.map((f) => f.fileName)
 
   // Queries and writes finish while a slow job works, also on the same files.
   await n.control("slow-compact")
@@ -166,25 +167,25 @@ async function single(lab, n) {
   )
   assert(seen.size > 2, "progress: " + [...seen])
   await n.control("fast-compact")
-  const packed = await ended(n, job)
-  assert.deepEqual([packed.state, packed.filesBefore, packed.filesAfter], ["SUCCEEDED", "6", "1"])
-  await removed(n, packed)
-  console.info("PASS one pack with progress, concurrent queries and writes, a retry and a busy node")
+  const merged = await ended(n, job)
+  assert.deepEqual([merged.state, merged.filesBefore, merged.filesAfter], ["SUCCEEDED", "6", "1"])
+  await removed(n, merged)
+  console.info(
+    "PASS one file from six uploads with progress, concurrent queries and writes, a retry and a busy node"
+  )
 
-  // Uploads keep their names, bytes, versions and closed ranges.
+  // The table still knows every upload, but has one ordinary Parquet file.
   assert.deepEqual((await inventory(n)).runs, runs)
   const page = await listed(n, history)
-  assert.deepEqual([page.totalCount, page.storageFileCount], ["6", "1"])
-  const [pack] = await packs(n)
+  const rows = runs.reduce((sum, r) => sum + r.segment.rows, 0)
+  assert.deepEqual([page.totalCount, page.totalRows], ["1", String(rows)])
+  const [{ fileName }] = page.items
   const disk = await names(n)
-  for (const { fileName, sizeBytes } of page.items) {
-    assert(!disk.includes(fileName))
-    const r = await fetch(`${n.admin}/tables/${encodeURIComponent(history)}/files/${fileName}`)
-    const data = Buffer.from(await r.arrayBuffer())
-    assert.equal(data.length, Number(sizeBytes))
-    assert.equal(createHash("sha256").update(data).digest("hex") + ".parquet", fileName)
-    assert(files.some((f) => f.equals(data)))
-  }
+  assert(disk.includes(fileName) && !disk.some((f) => originals.includes(f)))
+  const r = await fetch(`${n.admin}/tables/${encodeURIComponent(history)}/files/${fileName}`)
+  const data = Buffer.from(await r.arrayBuffer())
+  assert.equal(data.subarray(0, 4).toString() + data.subarray(-4).toString(), "PAR1PAR1")
+  assert.equal(createHash("sha256").update(data).digest("hex") + ".parquet", fileName)
   for (const file of files) assert.equal(await upload(n, file), 0)
   await assert.rejects(query(n, "INSERT INTO history VALUES ('2025-01-01T00:05:00Z','t1',1)"))
   assert.deepEqual(await facts(n), before)
@@ -193,15 +194,11 @@ async function single(lab, n) {
   await n.start()
   await until(async () => (await n.status()).ready, 30000, "restart")
   assert.deepEqual(await facts(n), before)
-  assert.deepEqual(await packs(n), [pack])
+  assert.equal((await listed(n, history)).items[0].fileName, fileName)
   // The repeated uploads have no use, also after a restart.
-  await until(
-    async () => !(await names(n)).some((f) => page.items.some((i) => i.fileName === f)),
-    15000,
-    "cleanup"
-  )
+  await until(async () => !(await names(n)).some((f) => originals.includes(f)), 15000, "cleanup")
   await refused(n, "StartCompaction", { planId: other.id, requestId: randomUUID() }, "REVISION_CONFLICT")
-  console.info("PASS identity of packed uploads, downloads, closed ranges and a restart")
+  console.info("PASS identity of merged uploads, download, closed ranges and a restart")
 
   // A cancelled job keeps the finished days. Each crash leaves a valid state.
   const replaced = (await listed(n, live)).items.map((f) => f.fileName)
@@ -239,14 +236,14 @@ async function single(lab, n) {
   const old = replaced.filter((f) => !kept.has(f))
   assert(old.length >= 9)
   await until(async () => !(await names(n)).some((f) => old.includes(f)), 15000, "removed inputs")
-  assert((await packs(n)).includes(pack))
+  assert((await names(n)).includes(fileName))
   console.info("PASS cancellation, three crash points and cleanup after each")
 
-  // A backup has the original uploads and restores without packs.
-  const r = await fetch(n.admin + "/cluster/backup", { method: "POST" })
-  assert.equal(r.status, 200)
+  // A backup has the merged files and still knows every upload.
+  const answer = await fetch(n.admin + "/cluster/backup", { method: "POST" })
+  assert.equal(answer.status, 200)
   const backup = join(lab.dir, "backup.mdbpack")
-  await writeFile(backup, Buffer.from(await r.arrayBuffer()))
+  await writeFile(backup, Buffer.from(await answer.arrayBuffer()))
   const cli = (...args) => promisify(execFile)(binary, args, { windowsHide: true, timeout: 60000 })
   assert(JSON.parse((await cli("verify", "--backup", backup)).stdout).verified)
   const target = await Lab.create({ size: 1 })
@@ -260,12 +257,12 @@ async function single(lab, n) {
     await target.ready()
     assert.deepEqual(await facts(copy), before)
     assert.deepEqual((await inventory(copy)).runs, runs)
-    assert.equal((await packs(copy)).length, 0)
-    assert.equal((await listed(copy, history)).storageFileCount, "6")
+    assert.equal(await count(copy, history), 1)
+    for (const file of files) assert.equal(await upload(copy, file), 0)
   } finally {
     await target.close()
   }
-  console.info("PASS backup and restore of packed uploads")
+  console.info("PASS backup and restore of merged uploads")
 }
 
 async function cluster(lab, leader) {
@@ -286,7 +283,7 @@ async function cluster(lab, leader) {
   await until(async () => (await inventory(follower)).runs.length === 3, 20000, "uploads")
   await Promise.all(lab.nodes.map((n) => n.persist()))
   // The job belongs to one node. Every node can observe it.
-  await combine(follower, history, "PACK_BULK")
+  await combine(follower, history, "MERGE_BULK")
   const merged = await combine(follower, live, "MERGE_CHECKPOINTS")
   assert.equal(merged.ownerNodeId, String(follower.id))
   for (const n of lab.nodes) {
@@ -295,13 +292,13 @@ async function cluster(lab, leader) {
       jobs.map((j) => j.id),
       [merged.id]
     )
-    assert.equal((await packs(n)).length, n === follower ? 1 : 0)
+    assert.equal(await count(n, history), n === follower ? 1 : 3)
     assert.deepEqual(await facts(n), before)
   }
   await same()
   console.info("PASS one follower combines files, equal contents on all nodes")
 
-  // The node with the pack becomes the source of a snapshot.
+  // The node with the merged file becomes the source of a snapshot.
   await lagging.kill()
   await call(leader, "TransferLeadership", {
     input: {
@@ -318,10 +315,11 @@ async function cluster(lab, leader) {
   await lab.ready()
   assert.deepEqual(await facts(lagging), before)
   await same()
-  assert.equal((await packs(follower)).length, 1)
-  await combine(lagging, history, "PACK_BULK")
+  // It has the files of its source now. The other one still has its own.
+  assert.deepEqual([await count(lagging, history), await count(leader, history)], [1, 3])
+  await combine(leader, history, "MERGE_BULK")
   await same()
-  console.info("PASS a node with a pack brings another one up to date")
+  console.info("PASS a node with a merged file brings another one up to date")
 }
 
 // Both nodes of a pair have files of their own, also the one that is read-only.
@@ -341,9 +339,9 @@ async function pair() {
     await until(async () => (await inventory(passive)).runs.length === 3, 20000, "uploads")
     await passive.persist()
     for (const n of [passive, active]) {
-      await combine(n, history, "PACK_BULK")
+      await combine(n, history, "MERGE_BULK")
       await combine(n, live, "MERGE_CHECKPOINTS")
-      assert.equal((await packs(n)).length, 1)
+      assert.equal(await count(n, history), 1)
       assert.deepEqual(await facts(n), before)
     }
     await active.lp(`live,k=t1 v=5 ${epoch + 5}`)

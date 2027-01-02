@@ -11,7 +11,7 @@ use datafusion::arrow::array::{Array, StringArray};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Write,
     path::Path,
     sync::{Arc, OnceLock},
@@ -21,7 +21,7 @@ use std::{
 type Series = Vec<String>;
 pub(crate) type Directory = Arc<OnceLock<Option<Index>>>;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Index {
     // Exact tag tuples, plus the IDs present in each disjoint time segment.
     series: Vec<Series>,
@@ -50,6 +50,53 @@ fn load(path: &Path) -> Option<Index> {
     Some(index)
 }
 impl Table {
+    /// Postings of the leading runs that an earlier index also has, in any
+    /// order. Series of other runs are left out.
+    fn reusable(&self, old: &Index) -> Index {
+        let postings = old.runs.iter().map(|(label, ids)| (label.as_str(), ids));
+        let postings = postings.collect::<HashMap<_, _>>();
+        let mut ids = vec![None; old.series.len()];
+        let mut index = Index::default();
+        for run in self.runs.values() {
+            let label = run.label();
+            let Some(found) = postings.get(label.as_str()) else {
+                break;
+            };
+            let found = found.iter().map(|&id| {
+                *ids[id as usize].get_or_insert_with(|| {
+                    index.series.push(old.series[id as usize].clone());
+                    index.series.len() as u32 - 1
+                })
+            });
+            let mut found = found.collect::<Vec<_>>();
+            found.sort_unstable();
+            index.runs.push((label, found));
+        }
+        index
+    }
+    /// Keep a complete index when whole runs have moved to merged files. Each
+    /// new run has the series of the earlier ones in its time range.
+    pub(crate) fn regroup_tags(&self, starts: &[i64]) -> Directory {
+        let Some(Some(old)) = self.directory.get() else {
+            return self.directory.clone();
+        };
+        if old.runs.len() != starts.len() {
+            return Default::default();
+        }
+        let mut next = 0;
+        let mut runs = Vec::with_capacity(self.runs.len());
+        for run in self.runs.values() {
+            let first = next;
+            while starts.get(next).is_some_and(|&t| t <= run.meta.end) {
+                next += 1;
+            }
+            let ids = old.runs[first..next].iter().flat_map(|(_, ids)| ids);
+            let ids = ids.copied().collect::<BTreeSet<_>>();
+            runs.push((run.label(), ids.into_iter().collect()));
+        }
+        let series = old.series.clone();
+        Arc::new(OnceLock::from(Some(Index { series, runs })))
+    }
     pub(crate) fn build_tags(&self, mut progress: impl FnMut(usize)) -> Result<()> {
         if self.runs.is_empty() || self.directory.get().is_some() {
             return Ok(());
@@ -86,9 +133,9 @@ impl Table {
                 .runs
                 .iter()
                 .zip(self.runs.values())
-                .any(|((hash, _), run)| hash != &run.meta.segment.hash)
+                .any(|((label, _), run)| label != &run.label())
         {
-            index = Index::default()
+            index = self.reusable(&index)
         }
         let cached = index.runs.len();
         if cached < self.runs.len() {
@@ -162,9 +209,7 @@ impl Table {
                     self.directory.set(None).ok();
                     return Ok(());
                 }
-                index
-                    .runs
-                    .push((run.meta.segment.hash.clone(), unique.into_iter().collect()));
+                index.runs.push((run.label(), unique.into_iter().collect()));
                 progress(index.runs.len());
             }
             let bytes = rmp_serde::to_vec(&index).map_err(Error::internal)?;
