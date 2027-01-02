@@ -1,7 +1,7 @@
 // Ephemeral, separate client and node trust roots for isolated TLS labs.
 import { execFile } from "node:child_process"
-import { createHash, X509Certificate } from "node:crypto"
-import { writeFile, readFile } from "node:fs/promises"
+import { createHash, randomBytes, X509Certificate } from "node:crypto"
+import { mkdir, rm, writeFile, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -87,4 +87,50 @@ export async function provisionTLS(lab) {
       peer_fingerprints,
     }
   }
+}
+
+/**
+ * Writes `<name>.crt` and `<name>.key` for servers on this machine and the `ca.crt` that signed them.
+ * Clients that trust this CA accept it for loopback only. Its key is deleted, so it signs nothing else.
+ */
+export async function loopbackCertificates(cwd, names, days = 1) {
+  await mkdir(cwd, { recursive: true })
+  const openssl = (...args) =>
+    promisify(execFile)("openssl", args, { cwd, windowsHide: true, timeout: 30000 })
+  await writeFile(
+    join(cwd, "issuer.cnf"),
+    [
+      "[req]",
+      "distinguished_name=names",
+      "[names]",
+      "[ca]",
+      "basicConstraints=critical,CA:TRUE",
+      "keyUsage=critical,keyCertSign,cRLSign",
+      "nameConstraints=critical,permitted;IP:127.0.0.1/255.255.255.255,permitted;DNS:localhost",
+      "subjectKeyIdentifier=hash",
+      "[leaf]",
+      "basicConstraints=critical,CA:FALSE",
+      "keyUsage=critical,digitalSignature,keyEncipherment",
+      "extendedKeyUsage=serverAuth",
+      "subjectAltName=IP:127.0.0.1,DNS:localhost",
+      "subjectKeyIdentifier=hash",
+      "authorityKeyIdentifier=keyid,issuer",
+    ].join("\n")
+  )
+  const gen = (name, ...flags) =>
+    openssl(
+      ...["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc"],
+      ...["-config", "issuer.cnf", "-subj", "/CN=MCP-test-" + name, "-keyout", name + ".key", ...flags]
+    )
+  await gen("ca", "-x509", "-days", String(days + 1), "-extensions", "ca", "-out", "ca.crt")
+  for (const name of names) {
+    await gen(name, "-out", name + ".csr")
+    await openssl(
+      ...["x509", "-req", "-in", name + ".csr", "-CA", "ca.crt", "-CAkey", "ca.key"],
+      ...["-set_serial", "0x" + randomBytes(8).toString("hex"), "-days", String(days)],
+      ...["-extfile", "issuer.cnf", "-extensions", "leaf", "-out", name + ".crt"]
+    )
+    await rm(join(cwd, name + ".csr"))
+  }
+  await rm(join(cwd, "ca.key"))
 }

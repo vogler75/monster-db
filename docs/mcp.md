@@ -133,6 +133,8 @@ The client can discover the issuer and external scopes through `/.well-known/oau
 
 The issuer must serve its OpenID configuration and a same-origin HTTPS JWKS endpoint. For a private issuer CA set `mcp.auth.ca_file`. The resource must be the canonical HTTPS URL for this listener including `/mcp`. Use RS256 or ES256 access tokens with `kid`, `typ: at+jwt` or `application/at+jwt`, `iss`, `aud`, `sub`, `iat`, `exp` and a space-separated `scope` string. The node checks `nbf` when present. ID tokens and opaque access tokens are refused. Discovery and key reads have a five-second timeout and a 256 KiB response limit each. Keys are cached for five minutes. An unknown key can trigger refresh at most once every two seconds. Assign a new `kid` when rotating keys. Use short token lifetimes because a signed token can remain valid until expiry.
 
+To try this mode without an identity provider, use the [test login server](testing.md#try-oauth-with-a-real-ai-client).
+
 ## Permissions and tools
 
 `get_status` and `get_sql_help` are available to every authorized caller. Tool discovery reflects the caller's grants. The server checks authorization again for every call. Include the exact **native database name** in `database`. Supplying an Influx alias in `influxDatabase` selects a mapping owned by the same native database.

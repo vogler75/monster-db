@@ -37,6 +37,7 @@
     "test:graph-samples": "node graph-compat.mjs && node graph-fanout.mjs && node graph-many.mjs && node graph-scale.mjs && node graph-scada.mjs --sample",
     "test:graphs:scada": "node graph-scada.mjs",
     "demo:graphs": "node graphs.mjs --demo",
+    "demo:mcp-oauth": "node mcp-login.mjs",
     "test:startup": "node startup.mjs",
     "test:reference": "node suite.mjs reference",
     "test:password": "node password-access.mjs",

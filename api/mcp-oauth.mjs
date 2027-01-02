@@ -1,15 +1,15 @@
 // Real HTTPS OIDC provider and signed, audience-restricted access tokens.
 // No external identity provider, browser profile or system trust-store changes.
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import { createServer } from "node:https"
 import { join } from "node:path"
 import { setDefaultCACertificates } from "node:tls"
 import { setTimeout as delay } from "node:timers/promises"
 import { Provider } from "oidc-provider"
 import { Lab, ports } from "./lab.mjs"
+import { loopbackCertificates } from "./lab-tls.mjs"
 import {
   call,
   connect,
@@ -21,74 +21,6 @@ import {
   startChecked,
   writer,
 } from "./mcp-client.mjs"
-
-async function certificates(cwd) {
-  await mkdir(cwd, { recursive: true })
-  const file = (name) => join(cwd, name)
-  const openssl = (...args) => execFileSync("openssl", args, { cwd, windowsHide: true, stdio: "pipe" })
-  await writeFile(
-    file("issuer.cnf"),
-    [
-      "[req]",
-      "distinguished_name=names",
-      "[names]",
-      "[ca]",
-      "basicConstraints=critical,CA:TRUE",
-      "keyUsage=critical,keyCertSign,cRLSign",
-      "subjectKeyIdentifier=hash",
-      "[leaf]",
-      "basicConstraints=critical,CA:FALSE",
-      "keyUsage=critical,digitalSignature,keyEncipherment",
-      "extendedKeyUsage=serverAuth",
-      "subjectAltName=IP:127.0.0.1,DNS:localhost",
-      "subjectKeyIdentifier=hash",
-      "authorityKeyIdentifier=keyid,issuer",
-    ].join("\n")
-  )
-  const gen = (name, ...flags) =>
-    openssl(
-      "req",
-      "-new",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-noenc",
-      "-config",
-      "issuer.cnf",
-      "-subj",
-      "/CN=MCP-test-" + name,
-      "-keyout",
-      name + ".key",
-      ...flags
-    )
-  gen("ca", "-x509", "-days", "2", "-extensions", "ca", "-out", "ca.crt")
-  for (const [index, name] of ["login", "mdb"].entries()) {
-    gen(name, "-out", name + ".csr")
-    openssl(
-      "x509",
-      "-req",
-      "-in",
-      name + ".csr",
-      "-CA",
-      "ca.crt",
-      "-CAkey",
-      "ca.key",
-      "-days",
-      "1",
-      "-set_serial",
-      String(index + 1),
-      "-extfile",
-      "issuer.cnf",
-      "-extensions",
-      "leaf",
-      "-out",
-      name + ".crt"
-    )
-  }
-  setDefaultCACertificates([await readFile(file("ca.crt"), "utf8")])
-  return { cert: await readFile(file("login.crt")), key: await readFile(file("login.key")) }
-}
 
 const client_id = "monsterdb-test",
   redirect_uri = "http://127.0.0.1:12345/callback"
@@ -224,7 +156,10 @@ try {
   const origin = "https://console.example.org"
 
   let oidc = provider(issuer, resource)
-  const issuerTLS = await certificates(n.dir)
+  const file = (name) => readFile(join(n.dir, name), "utf8")
+  await loopbackCertificates(n.dir, ["login", "mdb"])
+  setDefaultCACertificates([await file("ca.crt")])
+  const issuerTLS = { cert: await file("login.crt"), key: await file("login.key") }
   login = createServer(issuerTLS, (req, res) => oidc.handler(req, res))
   await new Promise((ok, fail) => login.once("error", fail).listen(authorityPort, "127.0.0.1", ok))
   await listener(n, null, {

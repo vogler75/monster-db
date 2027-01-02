@@ -84,6 +84,34 @@ cargo build --locked
 
 The first suite checks access control, direct SQL and HTTP results, help examples, 243-table view composition, OAuth with PKCE and all replication modes. The strict test pauses the second node's durable flush, disconnects a client during a submitted change, resolves the receipt and expires jobs and plans. Use a normal build for the [release checks](#release-and-benchmark-checks). Package verification also runs the help and composition fixture against the extracted binary.
 
+### Try OAuth with a real AI client
+
+The [test login server](../api/mcp-login.mjs) keeps running so that you can connect a client by hand. It accepts **any user name and password** and listens on loopback only. Use it with a test node on the same machine and never with real data.
+
+1. Start the login server. It needs OpenSSL on PATH for its test certificates, which it keeps for up to 30 days in `.local/mcp-login`. It prints an `mcp` block for the node.
+
+```sh
+npm --prefix api run demo:mcp-oauth
+```
+
+2. In a second terminal, create a test node, add the printed block to `.local/lab-oauth/node.yaml` and start the node.
+
+```sh
+monsterdb init --dir .local/lab-oauth --database lab --base-port 18180
+monsterdb serve --config .local/lab-oauth/node.yaml --bootstrap
+```
+
+3. Connect the client to `https://127.0.0.1:18184/mcp`. It must trust `.local/mcp-login/ca.crt`. Claude Code reads the absolute path of this file from the environment variable `NODE_EXTRA_CA_CERTS`, which must be set each time it starts.
+
+```sh
+claude mcp add --transport http monsterdb-test https://127.0.0.1:18184/mcp
+claude mcp login monsterdb-test
+```
+
+4. The browser warns about the test certificate. Continue, enter any user name and password and confirm the access. The login server prints each user and client that signed in.
+
+To test another user, run `claude mcp logout monsterdb-test` and sign in again. To change the permissions, edit `grants` in the node YAML and restart the node. Without a grant for `lab.access` the sign-in succeeds and MonsterDB answers HTTP 403. Stopping the login server forgets all sign-ins and registered clients. For other ports, append `-- --port 18285 --mcp-port 18284` to the first command.
+
 ### Optional MCP LAN HTTP test
 
 Run `npm --prefix api run test:mcp-lan -- 192.168.1.7` with a private IPv4 address assigned to this machine. The [test](../api/mcp-lan.mjs) starts a disposable node on an ephemeral port with a random token and a /32 grant. It exercises authenticated SQL writes and reads through the LAN address, invalid credentials, host isolation, forwarded headers and browser origins. It restarts with a different CIDR to verify rejection even with the correct token. No live node or SCADA data is needed.
