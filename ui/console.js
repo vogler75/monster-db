@@ -316,6 +316,7 @@ function currentRoute() {
 }
 async function render() {
   if (!state.status) return
+  state.hash = location.hash
   const id = currentRoute()
   const same = id === state.route
   if (!same) $("#toast").replaceChildren()

@@ -291,6 +291,19 @@ export function combineFiles(id, reload) {
         published = job.publishedGroups
         reload()
         if (ended) refresh()
+        // Another tab of the table can be open.
+        if (ended && !status.getClientRects().length) {
+          const failed = job.state === "FAILED"
+          const merged =
+            Number(job.publishedGroups) > 0 &&
+            ": " + files(job.filesBefore) + " became " + number(job.filesAfter)
+          toast(
+            failed
+              ? "Merge failed: " + (job.issue?.message ?? "unknown reason")
+              : "Merge " + (results[job.state] || words(job.state)).toLowerCase() + (merged || "") + ".",
+            failed
+          )
+        }
       }
     }
   }

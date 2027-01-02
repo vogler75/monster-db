@@ -358,7 +358,7 @@ Raise both `checkpoint_seconds` and `checkpoint_interval` to write fewer files a
 
 ### Combine files manually
 
-Background merges leave small files behind when a day is large, when it changed recently or when history arrived in many [bulk uploads](bulk-import.md). A cluster administrator can combine the files of one table on one node. Open the table under **Databases**, expand **Parquet files**. **Merge now** lists the kinds of files in the open period, how many there are and how many remain after merging. Choose **Merge…** beside one of them.
+Background merges leave small files behind when a day is large, when it changed recently or when history arrived in many [bulk uploads](bulk-import.md). A cluster administrator can combine the files of one table on one node. Open the table under **Databases**, select **Storage** and expand **Parquet files**. **Merge now** lists the kinds of files in the open period, how many there are and how many remain after merging. Choose **Merge…** beside one of them.
 
 | Kind | Files | Result |
 |---|---|---|

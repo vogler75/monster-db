@@ -2,7 +2,7 @@
 
 MonsterDB stores every table in ordinary Parquet files. This guide explains which kinds exist, which ones MonsterDB merges on its own and what you can merge yourself. It ends with an [example of two months](#example-60-values-per-second-for-two-months).
 
-All files are in `tables` inside the data directory. A file is never changed after it was written. Merging writes new files and then deletes the old ones. The names are checksums of the contents, such as `00033b85…622f.parquet`, so they say nothing about the table or the day. To see the files of a table with their kind, period, rows and size, open it under **Databases** in the console and expand **Parquet files**.
+All files are in `tables` inside the data directory. A file is never changed after it was written. Merging writes new files and then deletes the old ones. The names are checksums of the contents, such as `00033b85…622f.parquet`, so they say nothing about the table or the day. To see the files of a table with their kind, period, rows and size, open it under **Databases** in the console, select **Storage** and expand **Parquet files**.
 
 ## Kinds of files
 
@@ -48,7 +48,7 @@ A corrected or deleted row can still be in an older file until a merge removes i
 
 ### Watch the progress
 
-Open a time series in the console. **Automatic merging** under **Table settings** shows:
+Open a time series in the console. **Automatic merging** under **Table settings** in the **Storage** tab shows:
 
 - the day or month that is being merged, with a progress bar
 - how many finished days still wait for their turn
@@ -82,7 +82,7 @@ CREATE TIMESERIES TABLE readings (time TIMESTAMPTZ NOT NULL, sensor TEXT, value 
 ALTER TABLE readings SET (merge_period = 'month');
 ```
 
-In the console, open the table and choose **Change** under **Table settings**. The setting applies from now on. It is not needed to [merge existing files yourself](#manual-merging).
+In the console, open the table, select **Storage** and choose **Change** under **Table settings**. The setting applies from now on. It is not needed to [merge existing files yourself](#manual-merging).
 
 1. New data is written as before, in small files of the current day.
 2. When a finished day has not changed for an hour and is [old enough](#when-a-day-is-merged), it becomes one slice and leaves the memory index.
@@ -103,7 +103,7 @@ In the console, open the table and choose **Change** under **Table settings**. T
 
 ## Manual merging
 
-Open the table in the console, expand **Parquet files** and look at **Merge now**. It lists the kinds of files that exist, with their number now and after merging. A year, month or day opened in the list limits the work to that period.
+Open the table in the console, select **Storage**, expand **Parquet files** and look at **Merge now**. It lists the kinds of files that exist, with their number now and after merging. A year, month or day opened in the list limits the work to that period.
 
 | Kind | What merging does | Choices |
 |---|---|---|

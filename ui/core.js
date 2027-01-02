@@ -298,6 +298,8 @@ export const state = {
   // The database of the address, if it cannot be opened.
   missing: null,
   route: "overview",
+  // The address that the open page was loaded for, or has set itself.
+  hash: null,
   page: 0,
 }
 export const can = (permission) =>
@@ -377,8 +379,11 @@ export function visit(page, params, replace = false) {
 }
 /** Describes the open page without loading it again. `push` lets Back return to what it showed before. */
 export function setAddress(params, push = false) {
+  // Another link has just been opened, and its event is still on its way.
+  if (location.hash !== state.hash) return
   const next = href(state.route, params)
   if (next !== location.hash) history[push ? "pushState" : "replaceState"](null, "", next)
+  state.hash = location.hash
   window.dispatchEvent(new Event("address"))
 }
 /** Applies the database of the address. Without one, the current database stays. */

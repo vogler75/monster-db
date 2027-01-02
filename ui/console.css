@@ -1026,6 +1026,50 @@ tbody tr:hover {
   align-self: start;
   min-width: 0;
 }
+.tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+}
+.button.tab {
+  flex: none;
+  padding: 9px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+}
+.button.tab:hover {
+  color: var(--hover);
+  background: var(--soft);
+}
+.button.tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--hover);
+}
+.button.tab:focus-visible {
+  outline-offset: -3px;
+}
+@media (forced-colors: active) {
+  .button.tab {
+    border-bottom-color: Canvas;
+  }
+  .button.tab[aria-selected="true"] {
+    border-bottom-color: Highlight;
+  }
+}
+/* Long lists of columns must not push the actions out of view. */
+.measurements td:is(:nth-child(3), :nth-child(4)) {
+  min-width: 160px;
+  white-space: normal;
+}
+.tab-count {
+  color: var(--muted);
+  font-size: 12px;
+}
 .detail-head h2 {
   font-size: 21px;
   overflow-wrap: anywhere;

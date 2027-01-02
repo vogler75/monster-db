@@ -68,7 +68,7 @@ The address contains the database and what is open, so reload, Back and shared l
 
 | Page | Address |
 |---|---|
-| Databases | `#databases?db=lab&table=readings`, or `influx=` with an Influx database name |
+| Databases | `#databases?db=lab&table=readings`, optionally with `tab=storage`, `tab=structure` or `tab=measurements`, or `influx=` with an Influx database name |
 | Graphs | `#graphs?db=lab&graph=home`, optionally with `node`, `asOf`, `start` and `end` to open a node and a time range once |
 | Query editor | `#query?db=lab`, optionally with `table` to start with an example for it |
 
@@ -100,7 +100,19 @@ A resolved SQL template covers all qualifying signals. Keep its parameters separ
 
 For [external tables](external-parquet.md), select **External** under **Databases**. The detail panel shows the file path and status on this node. Use **Check again** after a repair. In GraphQL, filter the items from `tables` by `kind: EXTERNAL` and call `externalFile(tableId: ...)` on each node for its local status. Use the query editor to register a file with SQL.
 
-Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. **Influx databases** lists the names created with `CREATE INFLUX DATABASE`. Select one to see its table or query. A table shows the names that use it, which must be dropped before the table. The table list shows compressed Parquet bytes. The **Parquet files** section at the bottom is collapsed and shows the number of files and their size. Open it to browse them.
+Open **Databases** and select a table. **Time series** and **Relational** above the table list show only that kind of table. **Influx databases** lists the names created with `CREATE INFLUX DATABASE`. Select one to see its table or query. A table shows the names that use it, which must be dropped before the table. The table list shows compressed Parquet bytes.
+
+The details of a table are in three tabs:
+
+| Tab | Content |
+|---|---|
+| **Storage** | [Rows over time](#rows-over-time) and [Table settings](#combine-files) of a time series, and the Parquet files |
+| **Structure** | Columns and indexes |
+| **Measurements** | Measurements that read the table, and Influx databases that use it |
+
+A time series opens with **Storage** and an ordinary table with **Structure**. The tab you choose stays when you select another table. External tables have no tabs.
+
+For a time series, the **Parquet files** section is collapsed and shows the number of files and their size. Open it to browse them.
 
 With more than 100 files, the section first groups them by year, then by month and day, with files, stored rows and size per period. A period with up to 100 files lists them, newest first, with their UTC time range, stored rows, size and source. **List files** skips the grouping. A period opened in **Rows over time** also applies here. Hover over a start time for the file name and over a size for exact bytes.
 
@@ -145,7 +157,7 @@ Each row represents a file reference on the responding node. The source is `chec
 
 Cluster administrators can [combine the small files](operations.md#combine-files-manually) of a table in the same section, for all periods or for the one that is open. **Merge now** lists each kind of file with its number now and after merging. **Merge…** asks for confirmation and starts a background job, and the section shows its progress. The responding node does the work.
 
-**Table settings** is a separate card for time series. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on and [how many days it waits first](parquet-files.md#when-a-day-is-merged). It starts no merge. The card also shows the [progress of automatic merging](parquet-files.md#watch-the-progress), from the GraphQL query `automaticMerge`.
+**Table settings** is a separate card for time series, in the same tab. It decides whether the server [stores finished days by day or by month](parquet-files.md#daily-or-monthly-files) from now on and [how many days it waits first](parquet-files.md#when-a-day-is-merged). It starts no merge. The card also shows the [progress of automatic merging](parquet-files.md#watch-the-progress), from the GraphQL query `automaticMerge`.
 
 With GraphQL, pass the `id` of `previewCompaction` and a new request ID to `startCompaction`, then poll `compactionJob`. Repeat the same request ID after a lost reply. For bulk uploads, `maxFileBytes` and `filePeriod` of the preview set the size and the period of the new files. A changed table or an expired preview returns `REVISION_CONFLICT`, and a node that already runs a job returns `BUSY`. `compactionJobs` lists the recent jobs of all reachable nodes and `cancelCompaction` stops one. The [examples](../api/examples/dashboard.graphql) contain all five operations. Jobs are kept in memory until the node restarts.
 

@@ -38,6 +38,8 @@ import { exportRange, parquetFiles, rowsOverTime } from "./storage.js"
 
 let shown,
   current,
+  // The tab that the user has opened last, also for the next table.
+  view = null,
   search = "",
   shownKind = "ALL"
 const targets = { DATABASE: "Whole database", TABLE: "One table", QUERY: "Read-only query" }
@@ -51,6 +53,69 @@ const droppable = (external = false) => {
 }
 const identifier = (placeholder, value = "") =>
   input({ placeholder, value, required: true, maxlength: 128, spellcheck: false })
+
+/** Shows one of several groups of sections. A group is built when it first opens, and then stays. */
+function tabbed(list, active, onPick) {
+  const built = new Map()
+  const panels = div("")
+  const bar = div("tabs")
+  bar.setAttribute("role", "tablist")
+  bar.setAttribute("aria-label", "Table details")
+  function show(id) {
+    if (!built.has(id)) {
+      const panel = div(
+        "stack",
+        ...list
+          .find((t) => t.id === id)
+          .build()
+          .filter(Boolean)
+      )
+      panel.id = "tab-panel-" + id
+      panel.setAttribute("role", "tabpanel")
+      panel.setAttribute("aria-labelledby", "tab-" + id)
+      built.set(id, panel)
+      panels.append(panel)
+    }
+    for (const [key, panel] of built) panel.hidden = key !== id
+    for (const tab of bar.children) {
+      const selected = tab.id === "tab-" + id
+      tab.setAttribute("aria-selected", String(selected))
+      tab.tabIndex = selected ? 0 : -1
+      // Only an open panel exists for certain.
+      if (selected) tab.setAttribute("aria-controls", "tab-panel-" + id)
+      else tab.removeAttribute("aria-controls")
+    }
+  }
+  function pick(id) {
+    show(id)
+    onPick(id)
+  }
+  bar.append(
+    ...list.map(({ id, name, count }) =>
+      button([name, count > 0 && span("tab-count", number(count))], () => pick(id), null, "tab", {
+        id: "tab-" + id,
+        role: "tab",
+      })
+    )
+  )
+  bar.addEventListener("keydown", (e) => {
+    // Such as Alt and an arrow for Back.
+    if (e.altKey || e.ctrlKey || e.metaKey) return
+    const at = list.findIndex((t) => "tab-" + t.id === document.activeElement?.id)
+    const to = {
+      ArrowRight: (at + 1) % list.length,
+      ArrowLeft: (at + list.length - 1) % list.length,
+      Home: 0,
+      End: list.length - 1,
+    }[e.key]
+    if (at < 0 || to === undefined) return
+    e.preventDefault()
+    pick(list[to].id)
+    bar.children[to].focus()
+  })
+  show(active)
+  return [bar, panels]
+}
 
 /** Settings of a time series. They apply from now on and start no merge. */
 function tableSettings(db, t, { mergePeriod: period, mergeAfterDays: after }, reload, merged) {
@@ -589,7 +654,7 @@ function externalFile(t) {
   return section("Read-only Parquet file", mono(t.externalLocation), status)
 }
 
-async function inspect(target, db, summary, { views, tables, influx }, reload, open) {
+async function inspect(target, db, summary, { views, tables, influx }, reload, open, tab) {
   const { table: t } = await api("InspectTable", { id: summary.id })
   if (!t) throw Error("This table changed. Refresh the catalog and try again.")
   Object.assign(t, { id: summary.id, kind: summary.kind })
@@ -662,10 +727,62 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
     can("DATA_EXPORT") &&
       t.columns.some((c) => c.dataType === "TIMESTAMP_NS") &&
       button("Export", () => exportRange(t), "download"),
+    !external && can("DATA_READ") && graphLink(t.name),
     droppable(external) && tool("Drop table", () => drop(t, reload), "trash", "destructive")
   )
-  const files = external ? null : parquetFiles(t.id)
-  if (!external && can("DATA_READ")) actions.append(graphLink(t.name))
+  const columns = () =>
+    section(
+      "Columns",
+      table(["Name", "Type", "Role", "Nullable", "Generated from"], rows),
+      !external &&
+        !state.status.activeActive &&
+        editable() &&
+        button("Add column", () => defineTable(db, t, reload), "add", "small")
+    )
+  const influxNames = () =>
+    names.length > 0 &&
+    section(
+      "Influx databases",
+      table(
+        ["Name", "Target", "Access"],
+        names.map((n) => [
+          button(n.name, () => open(n), "link", "small"),
+          targets[n.target],
+          n.readOnly ? "Read only" : "Read and write",
+        ])
+      )
+    )
+  function storage() {
+    const series = t.kind === "TIME_SERIES"
+    // An ordinary table has nothing else in this tab.
+    const files = parquetFiles(t.id, !series)
+    return [
+      series && rowsOverTime(t, files.show),
+      summary.mergePeriod && tableSettings(db, t, summary, reload, () => files.reload()),
+      files.panel,
+    ]
+  }
+  const structure = () => [
+    columns(),
+    section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
+  ]
+  const measurements = () => [
+    section(
+      "Measurements",
+      mapped.length
+        ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows, "measurements")
+        : empty("No measurements published."),
+      !state.status.activeActive &&
+        editable() &&
+        button(
+          t.kind === "TIME_SERIES" ? "Join with lookup table" : "Publish measurement",
+          () => publish(t, tables, reload),
+          "link",
+          "small"
+        )
+    ),
+    influxNames(),
+  ]
   const sections = [
     div(
       "detail-head",
@@ -693,46 +810,18 @@ async function inspect(target, db, summary, { views, tables, influx }, reload, o
           ? "Both nodes accept SQL writes. The newest whole row or delete wins per primary key."
           : "Both nodes accept timestamped observations. The newest value wins per field."
       ),
-    external && externalFile(t),
-    t.kind === "TIME_SERIES" && rowsOverTime(t, files.show),
-    section(
-      "Columns",
-      table(["Name", "Type", "Role", "Nullable", "Generated from"], rows),
-      !external &&
-        !state.status.activeActive &&
-        editable() &&
-        button("Add column", () => defineTable(db, t, reload), "add", "small")
-    ),
-    !external && section("Indexes", table(["Name", "Kind", "Columns", "Status"], indexes)),
-    !external &&
-      section(
-        "Measurements",
-        mapped.length
-          ? table(["Measurement", "Time", "Tags", "Fields", ""], viewRows)
-          : empty("No measurements published."),
-        !state.status.activeActive &&
-          editable() &&
-          button(
-            t.kind === "TIME_SERIES" ? "Join with lookup table" : "Publish measurement",
-            () => publish(t, tables, reload),
-            "link",
-            "small"
-          )
-      ),
-    names.length > 0 &&
-      section(
-        "Influx databases",
-        table(
-          ["Name", "Target", "Access"],
-          names.map((n) => [
-            button(n.name, () => open(n), "link", "small"),
-            targets[n.target],
-            n.readOnly ? "Read only" : "Read and write",
-          ])
-        )
-      ),
-    summary.mergePeriod && tableSettings(db, t, summary, reload, () => files.reload()),
-    files?.panel,
+    // An external file has little to show.
+    ...(external
+      ? [externalFile(t), columns(), influxNames()]
+      : tabbed(
+          [
+            { id: "storage", name: "Storage", build: storage },
+            { id: "structure", name: "Structure", build: structure },
+            { id: "measurements", name: "Measurements", count: mapped.length, build: measurements },
+          ],
+          tab.active,
+          tab.pick
+        )),
   ]
   target.replaceChildren(...sections.filter(Boolean))
 }
@@ -810,13 +899,35 @@ export async function catalog(root, reload) {
   const choose = (t) => pick(t, true)
   async function pick(t, push = false) {
     current = t.id
-    setAddress({ db: db.name, [t.target ? "influx" : "table"]: t.name }, push)
+    const usual = t.kind === "TIME_SERIES" ? "storage" : "structure"
+    const tabs = t.target || t.kind === "EXTERNAL" ? [] : ["storage", "structure", "measurements"]
+    // A link names the tab, unless it is the usual one. Elsewhere the last choice stays.
+    const asked = push || !kind ? view : params.get("tab")
+    if (tabs.includes(asked)) view = asked
+    const active = tabs.includes(asked) ? asked : usual
+    const place = (tab, push) =>
+      setAddress(
+        {
+          db: db.name,
+          [t.target ? "influx" : "table"]: t.name,
+          tab: tabs.length && tab !== usual ? tab : null,
+        },
+        push
+      )
+    place(active, push)
     showInflux()
     showTables()
     const next = div("stack")
     detail.replaceChildren(next)
     if (t.target) inspectInflux(next, db, t, tables, choose)
-    else await inspect(next, db, t, { views, tables, influx }, reload, choose)
+    else
+      await inspect(next, db, t, { views, tables, influx }, reload, choose, {
+        active,
+        pick(tab) {
+          view = tab
+          place(tab)
+        },
+      })
   }
   function showInflux() {
     influxList.replaceChildren(

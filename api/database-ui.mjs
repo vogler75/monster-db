@@ -192,6 +192,17 @@ try {
       await page.locator(".graph-heading h2").waitFor()
       assert.equal(await label("Property graph").inputValue(), "functions")
 
+      // A page that finishes loading does not replace the address of a link opened just before.
+      await page.evaluate(async () => {
+        const { setAddress } = await import("./core.js")
+        location.hash = "#graphs?db=lab&graph=home"
+        setAddress({ db: "lab", graph: "functions" })
+      })
+      await at("#graphs?db=lab&graph=home")
+      await page.waitForFunction(
+        () => document.querySelector('[aria-label="Property graph"]')?.value === "home"
+      )
+
       // Unknown names are reported, and nothing else opens instead.
       for (const name of ["databases", "graphs", "query"]) {
         await go("#" + name + "?" + new URLSearchParams({ db: odd }))
@@ -394,8 +405,101 @@ try {
       await click("Run query")
       await shown("spare statement", page.locator(".results .data"))
       assert.equal(await text(origin), "Database lab")
-      assert.deepEqual(errors, [])
       console.info("PASS statements of the query log with their database")
+
+      // The details of a table are in tabs, which load when they open.
+      await node.lp("levels,tank=A value=1 1735689600\nflows,pump=B value=2 1735689600")
+      const tab = (name, target = page) => target.getByRole("tab", { name: new RegExp("^" + name) })
+      const opened = (name, target = page) =>
+        target.getByRole("tab", { name: new RegExp("^" + name), selected: true }).waitFor()
+      const heading = (name) =>
+        page.locator(".table-detail .card h2:visible").getByText(name, { exact: true }).first()
+      const loaded = []
+      const record = (r) => r.url().endsWith("/graphql") && loaded.push(r.postDataJSON().operationName)
+      await go("#databases?db=lab&table=levels&tab=structure")
+      page.on("request", record)
+      await page.reload()
+      await opened("Structure")
+      await heading("Columns").waitFor()
+      await heading("Indexes").waitFor()
+      assert.equal(await heading("Rows over time").count(), 0)
+      for (const name of ["RowsOverTime", "TableSegmentGroups", "AutomaticMerge"])
+        assert(!loaded.includes(name), name + " must wait for its tab")
+      // The tab of a link stays for the next table too.
+      await click("flows")
+      await opened("Structure")
+      await click("levels")
+      await opened("Structure")
+      await tab("Storage").click()
+      await at("#databases?db=lab&table=levels")
+      for (const name of ["Rows over time", "Table settings", "Parquet files"]) await heading(name).waitFor()
+      assert.equal(await heading("Columns").count(), 0)
+      assert(loaded.includes("RowsOverTime"))
+      page.off("request", record)
+      // Measurements counts its entries. The arrow keys move between the tabs.
+      assert.match(await tab("Measurements").innerText(), /Measurements\s*1/)
+      await tab("Storage").press("ArrowLeft")
+      await opened("Measurements")
+      await heading("Measurements").waitFor()
+      assert(await tab("Measurements").evaluate((e) => e === document.activeElement))
+      await at("#databases?db=lab&table=levels&tab=measurements")
+      const ids = await tab("Measurements").getAttribute("aria-controls")
+      assert.equal(await page.locator("#" + ids).getAttribute("role"), "tabpanel")
+      // The next table opens with the same tab, and Back returns to the one of the address.
+      await click("flows")
+      await at("#databases?db=lab&table=flows&tab=measurements")
+      await opened("Measurements")
+      await tab("Structure").click()
+      await page.goBack()
+      await table("levels")
+      await opened("Measurements")
+      // Alt and an arrow belong to the browser, and a chosen period to its own table.
+      await tab("Measurements").press("Alt+ArrowLeft")
+      await page.waitForTimeout(300)
+      assert.equal(await page.getByRole("tab", { name: "Storage", selected: true }).count(), 0)
+      await go("#databases?db=lab&table=levels")
+      await table("levels")
+      await label("Count rows").selectOption("MONTH")
+      await page.getByText("2025-01 UTC", { exact: true }).waitFor()
+      await page.locator(".bars svg").press("Enter")
+      await page.getByText("2025-01-01 UTC", { exact: true }).waitFor()
+      const from = label("From (UTC)Included")
+      await click("Export")
+      assert.equal(await from.inputValue(), "2025-01-01T00:00")
+      await click("Close", dialog)
+      await tab("Structure").click()
+      await click("flows")
+      await table("flows")
+      await click("Export")
+      assert.notEqual(await from.inputValue(), "2025-01-01T00:00")
+      await click("Close", dialog)
+      // An ordinary table starts with its structure and has only files in the other tab.
+      await go("#databases?db=lab&table=machines&tab=unknown")
+      await table("machines")
+      await opened("Structure")
+      await at("#databases?db=lab&table=machines")
+      await tab("Storage").click()
+      await at("#databases?db=lab&table=machines&tab=storage")
+      assert(await page.locator("details.files").evaluate((e) => e.open))
+      assert.equal(await heading("Rows over time").count(), 0)
+      const narrow = await open(phone)
+      await narrow.goto(node.admin + "/ui/#databases?db=lab&table=levels")
+      await opened("Storage", narrow)
+      const bar = await narrow.locator(".tabs").boundingBox()
+      for (const name of ["Storage", "Structure", "Measurements"]) {
+        const box = await tab(name, narrow).boundingBox()
+        assert(box.x >= bar.x && box.x + box.width <= bar.x + bar.width + 1, name + " fits")
+      }
+      await narrow.screenshot({ path: join(shots, "database-tabs-390.png"), fullPage: true })
+      await narrow.close()
+      for (const name of ["Storage", "Structure", "Measurements"]) {
+        await click("levels")
+        await tab(name).click()
+        await page.waitForTimeout(300)
+        await snap("tab-" + name.toLowerCase())
+      }
+      assert.deepEqual(errors, [])
+      console.info("PASS tabs of a table in the address, with the keyboard and on a narrow screen")
     },
     { size: 1, controls: false }
   )

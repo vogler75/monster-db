@@ -90,7 +90,7 @@ export function rowsOverTime(t, onPeriod) {
       const { rowHistogram: result } = await api("RowsOverTime", { id: t.id, interval, within })
       if (revision !== run) return
       const { buckets, totalRows } = result
-      shown = within
+      shown = within && { t, within }
       onPeriod(within)
       summary.textContent = (within ? within + " · " : "") + number(totalRows) + " rows"
       if (!buckets.length) {
@@ -172,7 +172,8 @@ const clock = (time) => (time ? time.slice(0, 19).replace("T", " ").replace("Z",
 const until = ({ minTime, maxTime }) =>
   clock(maxTime).slice(minTime && minTime.slice(0, 10) === maxTime.slice(0, 10) ? 11 : 0)
 
-export function parquetFiles(id) {
+/** `alone` opens the files at once, if there is nothing else to see. */
+export function parquetFiles(id, alone = false) {
   const body = div("", note("Loading files…"))
   // Also on the passive node of a pair, which has files of its own.
   const admin = state.status?.viewer?.permissions.includes("CONFIG_WRITE")
@@ -181,7 +182,7 @@ export function parquetFiles(id) {
   const head = div("")
   const panel = el(
     "details",
-    { class: "card files", open: opened === id },
+    { class: "card files", open: alone || opened === id },
     el("summary", { class: "section-head" }, el("h2", null, "Parquet files"), summary),
     head,
     combine && combine.panel,
@@ -418,7 +419,7 @@ export function parquetFiles(id) {
   }
   panel.addEventListener("toggle", () => {
     if (panel.open) {
-      opened = id
+      if (!alone) opened = id
       open()
     } else if (opened === id) opened = null
   })
@@ -442,6 +443,8 @@ export function parquetFiles(id) {
 
 export function exportRange(t) {
   const series = t.kind === "TIME_SERIES"
+  // The chart of another table can have been the last one.
+  const period = shown?.t === t && shown.within
   const times = t.columns.filter((c) => c.dataType === "TIMESTAMP_NS")
   const column = select(
     times.map((c) => [c.id, c.name]),
@@ -450,8 +453,8 @@ export function exportRange(t) {
   const local = (ms) => new Date(ms).toISOString().slice(0, 19)
   const now = new Date()
   const range =
-    series && shown
-      ? [start(shown), start(following(shown))]
+    series && period
+      ? [start(period), start(following(period))]
       : [
           Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1),
           Date.UTC(now.getUTCFullYear(), now.getUTCMonth()),
